@@ -155,8 +155,18 @@ run with `--no-store`, or written to another store, does not tag the app's trace
 those tags with the per-query summaries, so the app must be recording the load. Remember
 [sampling](production.md#sampling): in a profile that keeps 5% of requests you still get
 enough traces at high rps, but at 5 rps you may get none. Requests tagged with a run that
-is registered in the app's store and running are always kept (`sampled_by` is `run`), so a
-low-rate step still produces traces without changing `sample_rate`.
+is registered in the app's store and running are kept (`sampled_by` is `run`), so a low-rate
+step still produces traces without changing `sample_rate`. They are kept at `run_sample_rate`
+(default 1.0) and at most `run_sample_max_per_s` a second (default 50) in each app process,
+so a high-rps run does not make the recorder the bottleneck. Each process has its own budget.
+Slow and failed requests and the probe are kept whatever the budget says.
+
+The header takes a `rec=` part as well, set by `redline load --recording`: `sampled` (the
+default, the budget above), `full` (every request is kept, no cap: measures the recorder at
+full load) or `off` (the app captures nothing for that run: the application's own latency
+without Redline). The bottleneck table scales each step's counts by the sampling ratio
+(requests seen over requests kept), so counts stay comparable to the generator's; the
+means are not scaled, and a step with nothing kept shows no sample.
 
 The run itself (its steps and latency histograms) is written to the same store the app
 uses. The default is `.redline/redline.db` in the working directory, and `--store` points

@@ -137,6 +137,14 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--name", help="run name (default: the scenario's)")
     p.add_argument(
+        "--recording",
+        choices=("full", "sampled", "off"),
+        default="sampled",
+        help="how the application records this run's requests: sampled (its run_sample_rate "
+        "and run_sample_max_per_s), full (every request, no cap: the recorder at full load) "
+        "or off (no capture: the application without the recorder)",
+    )
+    p.add_argument(
         "--store",
         default=DEFAULT_STORE,
         metavar="PATH",
@@ -614,6 +622,7 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             agent_verify=args.agent_ca or True,
             run_id=run_id,
             name=args.name,
+            recording=args.recording,
             on_event=printer,
             probe=_make_probe(args, scenario, run_id, sinks, err),
         )

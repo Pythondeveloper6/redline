@@ -118,10 +118,20 @@ harmless. Outside a recorded request the wrappers do nothing. It is not enabled 
 
 Limits:
 
-- Work still running when the request finishes is **not** recorded. The trace is closed, so
-  later spans are dropped; they are not attached to a finished request and are not turned
-  into a separate job the way [background tasks](fastapi.md#in-process-background-tasks)
-  are. Wait for the futures before returning if you want them counted.
+- Work still running when the request finishes is recorded as a **job trace** of its own. The
+  first span it records after the response becomes a trace with method `TASK`, route
+  `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
+  `late_thread_work` with the number of thread tasks still running when it ended, so the
+  request page can show that work continued. Late jobs are kept when their request was kept,
+  stop `late_thread_job_max_s` (300 s) after the request ended, and are off with
+  `late_thread_jobs = False`. A thread that never returns never produces a stored job. Wait
+  for the futures before returning if you want the work in the request's own trace.
+
+The timeline groups the spans of a request into one **lane per thread** when work ran on more
+than one thread, the main thread first. Time that only pool threads covered does not count
+as covered for the [unattributed-time](detectors.md#unattributed-time) check, so a parallel
+pool cannot hide a gap on the request thread; the finding reports `thread_ms`, the time only
+other threads covered.
 - Only threads started *inside* a recorded request get its context. Long-lived pool workers
   created earlier keep a clean context between tasks; each task gets its own copy.
 - Threads whose name starts with `redline` (the store's writer, the loop watchdog) are never

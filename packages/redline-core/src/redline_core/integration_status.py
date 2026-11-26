@@ -55,12 +55,16 @@ def integration_status() -> list[dict[str, bool | str]]:
     for name, provider, contrib, state in _INTEGRATIONS:
         provider_module = sys.modules.get(provider)
         contrib_module = sys.modules.get(contrib)
+        missing = list(getattr(contrib_module, "_missing", None) or [])
         statuses.append(
             {
                 "name": name,
                 "installed": _installed(provider),
                 "module_loaded": provider_module is not None,
                 "instrumented": _is_instrumented(contrib_module, state),
+                # patch targets the installed library does not have: active, but incomplete
+                "partial": bool(missing),
+                "missing": missing,
             }
         )
     statuses += _dbapi_status()
@@ -82,6 +86,8 @@ def _dbapi_status() -> list[dict[str, bool | str]]:
             "module_loaded": True,
             "instrumented": getattr(sys.modules[name], "_redline_original_connect", None)
             is not None,
+            "partial": False,
+            "missing": [],
         }
         for name in _DBAPI_DRIVERS
         if name in sys.modules

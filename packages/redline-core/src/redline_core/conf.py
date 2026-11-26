@@ -333,6 +333,18 @@ class Settings:
     #: for the load run's "server workers saturated" verdict. ``None`` = unknown, so the
     #: verdict cannot name the workers.
     server_concurrency: int | None = None
+    #: Share of the requests tagged with a registered, running load run that is kept (0..1).
+    #: Slow and failed requests are kept whatever this says.
+    run_sample_rate: float = 1.0
+    #: Most tagged requests kept per second in each process (``0`` = no cap). Each worker
+    #: process has its own budget. Slow and failed requests and the probe are never capped.
+    run_sample_max_per_s: int = 50
+    #: Work a request started on a thread that outlives it is recorded as a job trace linked to
+    #: the request (route ``thread:<name>``, tag ``parent_trace_id``), when instrument_threads()
+    #: is on. Off: such spans are dropped as before.
+    late_thread_jobs: bool = True
+    #: Seconds after the request ended during which late work is still recorded (0 drops it).
+    late_thread_job_max_s: float = 300.0
     #: Start refactor-check runs (baseline / compare) from the UI; ``"auto"`` = only while
     #: the framework is in debug mode (``CONTRACT.md`` §19.5).
     checks_from_ui: bool | str = "auto"
@@ -585,6 +597,7 @@ def _validate(s: Settings) -> None:
         "load_from_ui",
         "accept_remote_runs",
         "run_metrics",
+        "late_thread_jobs",
         "read_only",
         "ui_enabled",
         "trust_unix_socket",
@@ -659,6 +672,7 @@ def _validate(s: Settings) -> None:
             raise SettingsError(f"Redline setting {name!r} is too small: {getattr(s, name)}.")
     for name in (
         "sample_rate",
+        "run_sample_rate",
         "profile_sample_rate",
         "always_keep_slower_than_ms",
         "round_trip_ms",
@@ -687,7 +701,18 @@ def _validate(s: Settings) -> None:
         value = getattr(s, name)
         if isinstance(value, float) and not math.isfinite(value):
             raise SettingsError(f"Redline setting {name!r} must be finite.")
-    for name in ("sample_rate", "profile_sample_rate", "unattributed_time_ratio"):
+    _check_type(s, "late_thread_job_max_s", (int, float), "a number")
+    if not math.isfinite(s.late_thread_job_max_s) or s.late_thread_job_max_s < 0:
+        raise SettingsError("Redline setting 'late_thread_job_max_s' must be a finite number >= 0.")
+    _check_type(s, "run_sample_max_per_s", (int,), "a whole number")
+    if s.run_sample_max_per_s < 0:
+        raise SettingsError("Redline setting 'run_sample_max_per_s' must not be negative.")
+    for name in (
+        "sample_rate",
+        "profile_sample_rate",
+        "unattributed_time_ratio",
+        "run_sample_rate",
+    ):
         if not 0.0 <= getattr(s, name) <= 1.0:
             raise SettingsError(f"Redline setting {name!r} must be between 0 and 1.")
     if s.explain_url is not None:

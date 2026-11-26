@@ -43,6 +43,24 @@ version is below `1.0` the public API may change between minor versions.
 - Store backends by URL scheme: a package registers a `redline.stores` entry point, and
   `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
 
+- `redline load --recording sampled|full|off` sends the `rec=` part of `X-Redline-Run`.
+  `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a
+  known run's requests capture nothing (the application's latency without Redline).
+- Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
+  store queue, the recorder's own milliseconds per request, and the sampling ratio.
+
+- Work a request started on a thread that outlives it is recorded as a job trace
+  (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
+  `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
+- The timeline shows one lane per thread when a request ran work on several threads.
+
+- Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
+  integrations run against the real libraries in the integration CI job. They check that each
+  patched method still exists and that one call yields one span.
+- `integration_status()` and `redline doctor` report `partial` with the `missing` patch targets
+  when an installed library lacks a method an integration patches. The docs table lists the
+  library version the contract tests ran against.
+
 ### Changed
 
 - `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
@@ -55,6 +73,22 @@ version is below `1.0` the public API may change between minor versions.
   No live SQL Server run has verified it yet, so the plan and catalog support stays
   "Experimental" in the README.
 
+
+- The task-queue integration is tested against a real Redis broker and a two-process pre-fork
+  worker in the integration CI job: linked jobs, one job per retry, spans recorded in a child
+  process, a store every child writes to, a warm restart without lost or doubled jobs, and
+  scheduled tasks as root jobs.
+- The unattributed-time check counts only the request thread's spans as coverage, so parallel
+  pool work no longer hides a gap on the request thread. Its finding reports `thread_ms`.
+- Requests tagged with a running load run are no longer all kept. The new settings
+  `run_sample_rate` (default 1.0) and `run_sample_max_per_s` (default 50, per process) cap
+  them; slow and failed requests and the probe are never capped. Set
+  `run_sample_max_per_s = 0` to keep every tagged request as before. Each worker process has
+  its own budget.
+- The bottleneck table scales each step's query and route counts by the sampling ratio
+  (requests seen over requests kept) and reports `sampling_ratio` per step. Means are not
+  scaled. Traces kept for another reason (error, slow, sample rate) are counted as they are.
+
 ### Fixed
 
 - The raw-cursor proxy forwards `execute`, `executemany` and `callproc` arguments exactly as
@@ -63,6 +97,13 @@ version is below `1.0` the public API may change between minor versions.
 - SQL that an application ran through a direct driver connection was recorded twice when an
   engine on the same driver was also instrumented.
 - `note_pool_wait` updates its counter under the same lock the sampler reads it with.
+
+
+- The Celery integration recorded no jobs in a worker that starts its pre-fork children with
+  the spawn method (the macOS default): a spawned child rebuilds the app object when it
+  unpickles a task, so the identity check dropped every task. It now compares the app's main
+  name as well.
+
 
 ## 0.5.0b2 (2026-11-26)
 

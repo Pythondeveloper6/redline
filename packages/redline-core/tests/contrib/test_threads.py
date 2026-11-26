@@ -135,7 +135,7 @@ def test_threads_named_redline_are_left_alone(tracer):
     assert seen == [None]
 
 
-def test_work_that_outlives_the_request_is_dropped_not_misattributed(tracer):
+def test_work_that_outlives_the_request_is_not_added_to_it(tracer):
     assert instrument_threads()
     gate, done = threading.Event(), threading.Event()
 
@@ -180,3 +180,79 @@ def test_concurrent_span_recording_is_thread_safe(tracer):
     spans = tracer.finish(builder)
     assert len(spans) == per_thread * workers
     assert len({s.id for s in spans}) == len(spans)
+
+
+# ---------------------------------------------------------------- work that outlives the request
+@pytest.fixture
+def late_store(tmp_path):
+    from redline_core.storage import SQLiteStore
+
+    s = SQLiteStore(str(tmp_path / "late.db"), background=False)
+    yield s
+    s.close()
+
+
+def _late_recorder(store, **overrides):
+    from redline_core.conf import Settings
+    from redline_core.recorder import Recorder
+
+    return Recorder(Settings(sample_rate=1.0, **overrides), store)
+
+
+def _request_that_starts_late_work(rec, name="late-1"):
+    """A request starts a thread; the response goes out first, then the thread records a span."""
+    gate, done = threading.Event(), threading.Event()
+
+    def late():
+        gate.wait(5)
+        record_span("custom", "after-response", 0.0, 0.001, capture_callsite=False)
+        done.set()
+
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        t = threading.Thread(target=late, name=name)
+        t.start()
+    parent = rec.last_trace
+    gate.set()
+    assert done.wait(5)
+    t.join()
+    return parent
+
+
+def _jobs(store, route):
+    return [item for item in store.list(limit=50).items if item["route"] == route]
+
+
+def test_late_work_becomes_a_linked_job(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec)
+    (job,) = _jobs(late_store, "thread:late-1")
+    assert job["method"] == "TASK"
+    assert job["tags"]["parent_trace_id"] == parent.id
+    stored = late_store.get(job["id"])
+    assert [s.name for s in stored.spans] == ["after-response"]
+
+
+def test_request_is_tagged_when_work_continues(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec)
+    stored = late_store.get(parent.id)
+    assert stored is not None and stored.tags["late_thread_work"] == "1"
+
+
+def test_late_job_is_capped(late_store):
+    # a cap of zero: late work is dropped (the request is still tagged)
+    rec = _late_recorder(late_store, late_thread_job_max_s=0.0)
+    parent = _request_that_starts_late_work(rec)
+    assert _jobs(late_store, "thread:late-1") == []
+    assert late_store.get(parent.id).tags["late_thread_work"] == "1"
+    # with the default cap the same work becomes a job
+    rec = _late_recorder(late_store)
+    _request_that_starts_late_work(rec, name="late-2")
+    assert len(_jobs(late_store, "thread:late-2")) == 1
+
+
+def test_late_jobs_can_be_switched_off(late_store):
+    rec = _late_recorder(late_store, late_thread_jobs=False)
+    _request_that_starts_late_work(rec)
+    assert _jobs(late_store, "thread:late-1") == []

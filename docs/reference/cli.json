@@ -1297,6 +1297,13 @@
         },
         {
           "name": [
+            "--recording"
+          ],
+          "required": false,
+          "help": "how the application records this run's requests: sampled (its run_sample_rate and run_sample_max_per_s), full (every request, no cap: the recorder at full load) or off (no capture: the application without the recorder)"
+        },
+        {
+          "name": [
             "--store"
           ],
           "required": false,

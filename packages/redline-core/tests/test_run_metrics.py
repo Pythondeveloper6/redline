@@ -316,6 +316,7 @@ def test_server_concurrency_must_be_a_positive_integer_or_none():
         with pytest.raises(SettingsError):
             _validate(Settings(server_concurrency=bad))
 
+
 def test_resources_merge_across_sinks():
     from redline_core.load.sinks import MultiSink
 
@@ -333,3 +334,21 @@ def test_resources_merge_across_sinks():
     report = merged.resource_report("g", 1)
     # the mean of the applications' averages, and the highest peak of any of them
     assert report["steps"][0]["metrics"]["cpu_pct"] == {"avg": 75.0, "max": 99.0}
+
+
+def test_summary_reports_kept_dropped_and_recorder_cost():
+    samples = [
+        sample(1, rec_seen=50, rec_kept=50, rec_dropped=0, rec_ms=25.0),
+        sample(1, rec_seen=50, rec_kept=10, rec_dropped=2, rec_ms=25.0),
+        sample(2, rec_seen=0, rec_kept=0, rec_dropped=0, rec_ms=0.0, cpu_pct=10.0),
+    ]
+    one, two = rm.aggregate(samples)
+    assert one["recording"] == {
+        "seen": 100,
+        "kept": 60,
+        "dropped": 2,
+        "ms_per_request": pytest.approx(0.5),
+        "ratio": pytest.approx(100 / 60),
+    }
+    assert two["recording"]["kept"] == 0 and two["recording"]["ratio"] is None
+    assert "rec_seen" not in one["metrics"] and "cpu_pct" in two["metrics"]

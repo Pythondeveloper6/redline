@@ -146,7 +146,7 @@ function RunDetail({ id }: { id: string }) {
         {steps.length > 0 && mx.data && mx.data.steps.length > 0 && <div className="mt-2 border-t border-line pt-2"><ResourceChart steps={steps} metrics={mx.data.steps} /></div>}
       </section>
 
-      <RunInsights summary={run.summary} metrics={mx.data} />
+      <RunInsights summary={run.summary} metrics={mx.data} steps={steps} />
 
       {steps.length > 0 && (
         <section className="card overflow-x-auto" aria-label="Steps table">

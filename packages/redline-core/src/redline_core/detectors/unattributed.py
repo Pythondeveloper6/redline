@@ -19,7 +19,7 @@ import bisect
 from typing import Any
 
 from ..conf import Settings
-from ..coverage import gaps
+from ..coverage import gaps, uncovered_ms
 from ..model import Callsite, Frame, Issue, IssueKind, Trace
 from ._common import issue_id
 
@@ -39,10 +39,15 @@ def detect(trace: Trace, settings: Settings) -> list[Issue]:
         return []
     if trace.truncated and trace.truncated.get("dropped_spans"):
         return []  # spans were dropped: the coverage below would be too low
-    holes = gaps(((s.kind, s.start_ms, s.duration_ms) for s in trace.spans), duration)
+    # the request thread's own time: work on pool or background threads runs in parallel and
+    # must not hide a gap on the request thread, so only the request thread's spans count
+    timed = [(s.kind, s.start_ms, s.duration_ms, s.data.get("thread")) for s in trace.spans]
+    holes = gaps(timed, duration, main_only=True)
     uncovered = sum(hi - lo for lo, hi in holes)
     if uncovered < floor or uncovered / duration < ratio:
         return []
+    any_thread = uncovered_ms(timed, duration)
+    thread_ms = max(0.0, uncovered - any_thread)  # time only other threads' spans covered
     callsite = _profile_callsite(trace.profile, holes, settings) if trace.profile else None
     share = uncovered / duration
     where = f" Most of it is in {callsite.function} at {callsite.location}." if callsite else ""
@@ -65,6 +70,7 @@ def detect(trace: Trace, settings: Settings) -> list[Issue]:
             total_ms=round(uncovered, 3),
             extra={
                 "uncovered_ms": round(uncovered, 3),
+                "thread_ms": round(thread_ms, 3),
                 "uncovered_ratio": round(share, 3),
                 "threshold_ms": floor,
                 "ratio_threshold": ratio,

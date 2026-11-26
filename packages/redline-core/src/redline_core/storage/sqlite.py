@@ -1807,6 +1807,14 @@ class SQLStore(CheckStoreMixin):
             )
         )
         tag_params: tuple[Any, ...] = (run_id, identity) if identity else (run_id,)
+        # the recorder's sampling of the run: each budget-kept trace stands for `ratio` requests
+        ratios = self._sampling_ratios(run_id)
+        budgeted = self._budgeted_traces(run_id) if any(ratios.values()) else set()
+
+        def weight(step: int, trace_id: str) -> float:
+            ratio = ratios.get(step)
+            return ratio if ratio and trace_id in budgeted else 1.0
+
         # key -> step -> [count, total_ms, per-request means, sample trace]
         acc: dict[tuple[str, str], dict[int, builtins.list[Any]]] = defaultdict(dict)
         labels: dict[tuple[str, str], str] = {}
@@ -1820,7 +1828,8 @@ class SQLStore(CheckStoreMixin):
                 continue
             key = ("sql", r[1])
             labels[key] = r[2]
-            _add_sample(acc[key], step, int(r[3]), float(r[4]), r[5])
+            w = weight(step, r[5])
+            _add_sample(acc[key], step, int(r[3]) * w, float(r[4]) * w, r[5])
         for r in self._query(
             "SELECT s.value, t.method, coalesce(t.route, t.path), t.duration_ms, t.id "
             + tagged.format(join="JOIN traces t ON t.id = r.trace_id"),
@@ -1831,7 +1840,8 @@ class SQLStore(CheckStoreMixin):
                 continue
             key = ("route", f"{r[1]} {r[2]}")
             labels[key] = key[1]
-            _add_sample(acc[key], step, 1, float(r[3]), r[4])
+            w = weight(step, r[4])
+            _add_sample(acc[key], step, w, float(r[3]) * w, r[4])
         other = ("other", "uncovered")
         for r in self._query(
             "SELECT s.value, t.duration_ms, t.body, t.id "
@@ -1842,7 +1852,8 @@ class SQLStore(CheckStoreMixin):
             step = _int_or_none(r[0])
             gap = _uncovered_from_body(r[2], float(r[1]))
             if step is not None and gap is not None:
-                _add_sample(acc[other], step, 1, gap, r[3])
+                w = weight(step, r[3])
+                _add_sample(acc[other], step, w, gap * w, r[3])
         if other in acc and not any(g[1] > 0 for g in acc[other].values()):
             del acc[other]  # every request was fully covered: no row
         labels[other] = "Other (time not covered by any span)"
@@ -1863,7 +1874,9 @@ class SQLStore(CheckStoreMixin):
                         "step": step,
                         "mean_ms": round(total / count, 3) if count else 0.0,
                         "p95_ms": round(percentile(sorted(means), 95), 3),
-                        "count": count,
+                        "count": round(count),
+                        # None: the recorder kept nothing this step (or reported nothing)
+                        "sampling_ratio": ratios.get(step),
                     }
                 )
             first, last = per_step[0]["mean_ms"], per_step[-1]["mean_ms"]
@@ -1887,6 +1900,27 @@ class SQLStore(CheckStoreMixin):
                 cs = self._callsite_for(sample, fp)
                 item["callsite"] = cs.to_dict() if cs else None
         return Bottlenecks(steps=steps, items=items)
+
+    def _sampling_ratios(self, run_id: str) -> dict[int, float | None]:
+        """Per step, ``seen / kept`` of the recorder's run budget (``None``: nothing kept)."""
+        totals: dict[int, list[int]] = defaultdict(lambda: [0, 0])
+        for sample in self.run_metric_samples(run_id):
+            if "rec_seen" in sample:
+                totals[int(sample["step"])][0] += int(sample["rec_seen"])
+                totals[int(sample["step"])][1] += int(sample.get("rec_kept", 0))
+        return {
+            step: round(seen / kept, 6) if kept else None for step, (seen, kept) in totals.items()
+        }
+
+    def _budgeted_traces(self, run_id: str) -> set[str]:
+        """The tagged traces the run budget kept (``sampled_by = run``)."""
+        rows = self._query(
+            "SELECT r.trace_id FROM trace_tags r JOIN trace_tags s "
+            "ON s.trace_id = r.trace_id AND s.key = 'sampled_by' "
+            "WHERE r.key = 'run_id' AND r.value = ? AND s.value = 'run'",
+            (run_id,),
+        )
+        return {str(r[0]) for r in rows}
 
     def _callsite_for(self, trace_id: str, fp_key: str) -> Callsite | None:
         trace = self.get(trace_id, include_profile=False)
