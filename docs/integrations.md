@@ -162,6 +162,11 @@ SQL that bypasses the engine is recorded too. With an instrumented SQLAlchemy en
 `executemany` and `callproc` become `sql` spans with `source="raw_cursor"`. An `executemany`
 is one span with a `batch_size`, not one span per row.
 
+Fetching is counted too. `fetchone`, `fetchmany`, `fetchall` and iteration add the rows read
+to the statement's span as `rows`, and the time spent in the driver's fetch calls as `fetch_s`.
+Once that fetch time reaches 5 ms, a `custom` child span named `fetch` is recorded, so a slow
+read of a large result is attributed instead of appearing as unattributed time.
+
 For a driver used with no engine at all, opt in once at startup:
 
 ```python

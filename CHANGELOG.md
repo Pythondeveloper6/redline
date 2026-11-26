@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the
 version is below `1.0` the public API may change between minor versions.
 
+## Unreleased
+
+### Added
+
+- Raw DB-API cursors record the rows and the time of their fetches. `fetchone`, `fetchmany`,
+  `fetchall`, `fetchval` and iteration set `rows` and `fetch_s` on the statement's span, and
+  fetch time of 5 ms or more is also a `custom` child span named `fetch`. Large raw-cursor
+  results now reach the row-count detectors, and their fetch time is attributed instead of
+  unattributed. The SQLAlchemy engine's result counter shares the same fetch code.
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added
