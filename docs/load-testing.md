@@ -387,8 +387,11 @@ one: the list step extracts `$.items[*].id` with `pick = "random"` and the detai
 requests `/items/{var:id}`. An empty list ends the flow with error class `empty`.
 
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
-measured from its scheduled start to the end of its last step, and each step has its own
-numbers. A failed step ends the flow and is counted **once** as a flow error, with the class
+measured from its scheduled start to the end of its last step (`summary.flows`). The step
+numbers are **per request**: each request of a flow adds one latency sample to its step, measured
+from its own start (the first step from the arrival's schedule), so think time never counts. An
+arrival is counted once as `arrivals` and each of its requests in `sent`, `ok` and `err`; the
+`achieved` rate counts arrivals, `request_rps` counts requests. A failed step ends the flow and is counted **once** as a flow error, with the class
 of the failing step (a status code, an exception, `assertion`, or `extract` when a value the
 next step needs was not in the response). The identity and data row stay the same for the
 whole flow. The run summary has a `flows` entry (runs, errors, p50/p95/p99, per-step counts and
@@ -720,7 +723,7 @@ for numbers you trust, run it from another host.
 | Column | Meaning |
 |---|---|
 | `target`, `achieved` | the offered rate, and what was actually completed per second |
-| `sent`, `ok`, `err` | requests started, successful, failed |
+| `sent`, `ok`, `err` | requests started, successful, failed (a flow adds one per request) |
 | `drop` | arrivals that could not start because the in-flight cap was reached. Non-zero means the **generator** or the server's queue was saturated |
 | `p50`, `p95`, `p99`, `max` | latency, from the *scheduled* time |
 | `err%` | errors divided by completed requests |

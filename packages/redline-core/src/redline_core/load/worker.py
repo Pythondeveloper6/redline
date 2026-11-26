@@ -70,6 +70,8 @@ STOP_POLL_S = 0.05
 
 class _Acc:
     __slots__ = (
+        "arrivals",
+        "arrivals_done",
         "breakdown",
         "dropped",
         "errors",
@@ -92,6 +94,10 @@ class _Acc:
     )
 
     def __init__(self) -> None:
+        #: Arrivals scheduled and finished (a flow is one arrival); ``sent``, ``ok`` and
+        #: ``errors`` count requests, so a flow of three steps adds three to each.
+        self.arrivals = 0
+        self.arrivals_done = 0
         self.sent = 0
         self.ok = 0
         self.errors = 0
@@ -136,6 +142,8 @@ class _Acc:
             "ttfb": self.ttfb.to_bytes() if self.ttfb.count else b"",
             "extra": self.extras(),
             "identities": dict(self.identities),
+            "arrivals": self.arrivals,
+            "arrivals_done": self.arrivals_done,
             "sent": self.sent,
             "ok": self.ok,
             "errors": self.errors,
@@ -560,7 +568,7 @@ class _Worker:
                 if self.inflight >= max_inflight:
                     acc.dropped += 1
                     continue
-                acc.sent += 1
+                acc.arrivals += 1
                 self.inflight += 1
                 self.inflight_by_step[index] += 1
                 item = (
@@ -568,6 +576,8 @@ class _Worker:
                     if len(self.items) == 1
                     else self.rng.choices(self.items, self.weights)[0]
                 )
+                if item[0] == "req":  # a flow counts its requests as it runs them
+                    acc.sent += 1
                 task = asyncio.create_task(self._one(at, index, item))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
@@ -828,14 +838,16 @@ class _Worker:
             if kind == "req" and ctx is not None and ctx.observed_end is not None:
                 end = ctx.observed_end  # a held stream or websocket: latency ends at the first byte
             acc = self._acc(step)
-            acc.hist.record((end - scheduled) * 1000.0)
-            if sent_at is not None:
-                acc.svc.record((end - sent_at) * 1000.0)
-            if failure is None:
-                acc.ok += 1
-            else:
-                acc.errors += 1
-                acc.breakdown[failure or "Error"] += 1
+            acc.arrivals_done += 1
+            if kind == "req":  # a flow's requests are recorded one by one in _flow
+                acc.hist.record((end - scheduled) * 1000.0)
+                if sent_at is not None:
+                    acc.svc.record((end - sent_at) * 1000.0)
+                if failure is None:
+                    acc.ok += 1
+                else:
+                    acc.errors += 1
+                    acc.breakdown[failure or "Error"] += 1
             self.inflight -= 1
             self.inflight_by_step[step] -= 1
             self._maybe_done(step)
@@ -870,9 +882,17 @@ class _Worker:
             for index, req in enumerate(flow["steps"]):
                 if index and think:
                     await self._think(self.rng.uniform(think[0], think[1]))
+                    if self.stopping:
+                        break  # a stop during a pause: the remaining steps are not sent
                 tag = f";flow={identity_tag(flow['name'])};fstep={index + 1}"
                 started = time.perf_counter()
+                ctx.observed_end = None
                 failure, sent_at = await self._send(req, ctx, tag)
+                ended = ctx.observed_end if ctx.observed_end is not None else time.perf_counter()
+                # a request's latency runs from its own start (the first step from the
+                # arrival's schedule), never through think time
+                origin = scheduled if index == 0 else started
+                self._count_flow_request(ctx.step, origin, ended, sent_at, failure)
                 if first_sent is None:
                     first_sent = sent_at
                 # looked up each time: a flush between steps swaps the accumulator out
@@ -894,6 +914,26 @@ class _Worker:
         if failure is not None:
             stats.errors += 1
         return failure, first_sent
+
+    def _count_flow_request(
+        self,
+        step: int,
+        origin: float,
+        end: float,
+        sent_at: float | None,
+        failure: str | None,
+    ) -> None:
+        """One request of a flow, into the step's request numbers."""
+        acc = self._acc(step)
+        acc.sent += 1
+        if sent_at is not None:
+            acc.hist.record((end - origin) * 1000.0)
+            acc.svc.record((end - sent_at) * 1000.0)
+        if failure is None:
+            acc.ok += 1
+        else:
+            acc.errors += 1
+            acc.breakdown[failure] += 1
 
     async def _think(self, seconds: float) -> None:
         """Sleep like a user between steps; a stop cuts it short."""

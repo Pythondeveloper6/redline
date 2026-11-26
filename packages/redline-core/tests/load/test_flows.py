@@ -496,3 +496,60 @@ def test_set_cookie_max_age_zero_deletes_and_the_jar_is_capped():
     assert jar == {"a": "b"}
     _absorb_set_cookies(jar, [f"c{i}=x" for i in range(200)])
     assert len(jar) == JAR_MAX_COOKIES
+
+
+# ------------------------------------------------------------------ latency per request
+def test_step_latency_excludes_think_time(shop):
+    _, url = shop
+    data = {
+        "name": "f",
+        "flows": [
+            {
+                "name": "browse",
+                "think_s": 1,
+                "steps": [
+                    {"path": "/items", "extract": {"id": "$.items[0].id"}},
+                    {"path": "/items/{var:id}"},
+                ],
+            }
+        ],
+    }
+    result = run(url, data, rps=3, duration=3)
+    assert result.steps[0].p(95) < 200  # one request, about 10 ms
+    flow = result.summary["flows"]["browse"]
+    assert flow["p95_ms"] > 1000  # the whole journey includes two think pauses
+
+
+def test_request_and_arrival_counts(shop):
+    _, url = shop
+    data = {
+        "name": "f",
+        "flows": [
+            {
+                "name": "browse",
+                "steps": [
+                    {"path": "/items", "extract": {"id": "$.items[0].id"}},
+                    {"path": "/items/{var:id}"},
+                    {"path": "/items/12"},
+                ],
+            }
+        ],
+    }
+    result = run(url, data, rps=5, duration=2)
+    flow = result.summary["flows"]["browse"]
+    step = result.steps[0]
+    assert flow["errors"] == 0 and flow["count"] > 0
+    assert step.arrivals == flow["count"]
+    assert step.sent == 3 * flow["count"]
+    assert step.ok == 3 * flow["count"]
+
+
+def test_achieved_rate_counts_arrivals_and_request_rate_counts_requests():
+    from redline_core.load.analysis import StepResult
+
+    step = StepResult(
+        step=1, target_rps=5, started_at=0.0, ended_at=2.0, duration_s=2.0,
+        sent=30, ok=30, arrivals=10, arrivals_done=10,
+    )  # fmt: skip
+    assert step.achieved_rps == 5.0
+    assert step.request_rps == 15.0

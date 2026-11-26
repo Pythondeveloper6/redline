@@ -103,6 +103,7 @@ class _StepAgg:
     def __init__(self, plan: StepPlan) -> None:
         self.plan = plan
         self.sent = self.ok = self.errors = self.dropped = 0
+        self.arrivals = self.arrivals_done = 0
         self.breakdown: Counter[str] = Counter()
         self.hist = Histogram()
         self.svc = Histogram()
@@ -119,6 +120,9 @@ class _StepAgg:
         return bool(self.ok or self.errors)
 
     def add(self, m: Mapping[str, Any], worker: int = -1) -> None:
+        # messages from workers of an older build have no arrival counts: requests stand in
+        self.arrivals += m.get("arrivals", m["sent"])
+        self.arrivals_done += m.get("arrivals_done", m["ok"] + m["errors"])
         self.sent += m["sent"]
         self.ok += m["ok"]
         self.errors += m["errors"]
@@ -833,6 +837,8 @@ class _Engine:
             ended_at=self.start_epoch + plan.start_s + duration,
             duration_s=duration,
             sent=agg.sent,
+            arrivals=agg.arrivals,
+            arrivals_done=agg.arrivals_done,
             ok=agg.ok,
             errors=agg.errors,
             dropped=agg.dropped,

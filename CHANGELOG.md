@@ -47,6 +47,12 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Changed
 
+- For scenarios with flows, a step's latency and counts are per request. Before, each step
+  recorded the whole journey, so a step's p95 included its flow's think time. A request is
+  timed from its own start, and `sent`, `ok` and `err` count requests. A flow is one arrival:
+  the new `arrivals` count and the `achieved` rate count arrivals, `request_rps` counts
+  requests, and the flow's whole-journey numbers stay in `summary.flows`. Scenarios without
+  flows are unchanged.
 - Load scenarios no longer send one virtual user's cookies to another. A scenario that
   depended on the shared cookies (one login request, then many cookie-less requests) must
   declare the cookie as an identity `cookies` entry. `cookies = "none"` turns off the
