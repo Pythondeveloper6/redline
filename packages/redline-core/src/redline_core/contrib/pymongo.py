@@ -18,6 +18,8 @@ from redline_core.extending import instrument_client_method
 __all__ = ["instrument_pymongo", "uninstrument_pymongo"]
 
 _originals: dict[str, Any] = {}
+#: Names this integration lists that the installed library does not have (reported as partial).
+_missing: list[str] = []
 _COLLECTION_OPS = (
     "insert_one",
     "insert_many",
@@ -56,15 +58,20 @@ def instrument_pymongo() -> bool:
         from pymongo.cursor import Cursor
     except ImportError:
         return False
+    _missing.clear()
     for op in _COLLECTION_OPS:
         if hasattr(Collection, op):
             _originals[f"collection.{op}"] = instrument_client_method(
                 Collection, op, client="mongodb", operation=op, target=_collection_name
             )
+        else:
+            _missing.append(f"Collection.{op}")
     if hasattr(Cursor, "_refresh"):
         _originals["cursor._refresh"] = instrument_client_method(
             Cursor, "_refresh", client="mongodb", operation="find", target=_cursor_target
         )
+    else:
+        _missing.append("Cursor._refresh")
     return True
 
 

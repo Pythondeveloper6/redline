@@ -23,6 +23,15 @@ version is below `1.0` the public API may change between minor versions.
   `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
 - The timeline shows one lane per thread when a request ran work on several threads.
 
+### Added
+
+- Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
+  integrations run against the real libraries in the integration CI job. They check that each
+  patched method still exists and that one call yields one span.
+- `integration_status()` and `redline doctor` report `partial` with the `missing` patch targets
+  when an installed library lacks a method an integration patches. The docs table lists the
+  library version the contract tests ran against.
+
 ### Fixed
 
 - The Celery integration recorded no jobs in a worker that starts its pre-fork children with

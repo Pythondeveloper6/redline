@@ -104,6 +104,8 @@ def command(args, out, err):
     )
     for item in report["integrations"]:
         state = "active" if item["instrumented"] else ("inactive" if item["installed"] else "n/a")
+        if item.get("partial"):
+            state = "partial (missing: " + ", ".join(item["missing"]) + ")"
         out.write(f"  {item['name']}: {state}\n")
     for warning in report["warnings"]:
         out.write(f"warning: {warning}\n")

@@ -8736,13 +8736,17 @@ imports its library only when called and returns `False` if it is not installed,
 without the library is unaffected. Filters, documents, message keys and bodies, object names,
 URLs and credentials are never captured, and an error is recorded as its class name.
 
-| Integration | What a span covers | Target | Size |
-|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, and each network batch of a `find()` cursor (`op="find"`) | `database.collection` | none |
-| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes |
-| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body |
-| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text |
-| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data |
+| Integration | What a span covers | Target | Size | Tested with |
+|---|---|---|---|---|
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, and each network batch of a `find()` cursor (`op="find"`) | `database.collection` | none | pymongo 4.20 |
+| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.3 |
+| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.5 |
+| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 3.17 |
+| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.31 |
+
+The "Tested with" column is the library version the contract tests ran against in CI. A
+library that renames a patched method makes `instrument_*()` report `partial` in
+`integration_status()` and `redline doctor`, listing the names it lacks.
 
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
