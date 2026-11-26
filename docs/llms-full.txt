@@ -5182,10 +5182,20 @@ harmless. Outside a recorded request the wrappers do nothing. It is not enabled 
 
 Limits:
 
-- Work still running when the request finishes is **not** recorded. The trace is closed, so
-  later spans are dropped; they are not attached to a finished request and are not turned
-  into a separate job the way [background tasks](fastapi.md#in-process-background-tasks)
-  are. Wait for the futures before returning if you want them counted.
+- Work still running when the request finishes is recorded as a **job trace** of its own. The
+  first span it records after the response becomes a trace with method `TASK`, route
+  `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
+  `late_thread_work` with the number of thread tasks still running when it ended, so the
+  request page can show that work continued. Late jobs are kept when their request was kept,
+  stop `late_thread_job_max_s` (300 s) after the request ended, and are off with
+  `late_thread_jobs = False`. A thread that never returns never produces a stored job. Wait
+  for the futures before returning if you want the work in the request's own trace.
+
+The timeline groups the spans of a request into one **lane per thread** when work ran on more
+than one thread, the main thread first. Time that only pool threads covered does not count
+as covered for the [unattributed-time](detectors.md#unattributed-time) check, so a parallel
+pool cannot hide a gap on the request thread; the finding reports `thread_ms`, the time only
+other threads covered.
 - Only threads started *inside* a recorded request get its context. Long-lived pool workers
   created earlier keep a clean context between tasks; each task gets its own copy.
 - Threads whose name starts with `redline` (the store's writer, the loop watchdog) are never
@@ -8753,7 +8763,7 @@ threads do not inherit `contextvars`. `instrument_threads()` patches `ThreadPool
 and `Thread.start` so the work runs in a copy of the request's context. The spans appear under
 the request, each with the thread's name in `data["thread"]`. It is process-wide, reversible
 with `uninstrument_threads()`, and never enabled by `auto_instrument`. Work that outlives the
-request is not recorded. Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
+request is recorded as a linked job trace (`thread:<name>`). Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
 
 ## GraphQL
 
@@ -11770,6 +11780,8 @@ See [Flamegraphs](flamegraphs.md). Needs `redline-core[profile]`.
 | `run_metrics` | `bool` | `True` | While a registered load run sends this process traffic, sample its CPU, memory, GC pauses and connection pool once a second into the store. Off in the `production` preset |
 | `run_sample_rate` | `float` | `1.0` | Share (0 to 1) of the requests tagged with a registered, running load run that is kept. Slow and failed requests are kept whatever this says |
 | `run_sample_max_per_s` | `int` | `50` | Most tagged load-run requests kept per second in each process (`0` = no cap). Each worker process has its own budget; slow and failed requests and the probe are never capped |
+| `late_thread_jobs` | `bool` | `True` | With `instrument_threads()`: work still running after its request ended is recorded as a job trace (`thread:<name>`) linked to the request by `parent_trace_id`. Off drops that work |
+| `late_thread_job_max_s` | `float` | `300.0` | Seconds after the request ended during which late thread work is still recorded (`0` drops it) |
 | `accept_remote_runs` | `bool` | `False` | Accept load runs registered over HTTP by a generator on another host (`POST api/runs/register`, `.../steps`, `.../finish`). Refused while `read_only` is on |
 | `load_from_ui` | `bool` | `False` | Allow starting a [load run](load-testing.md#starting-a-run-from-the-ui) from the UI (`POST api/runs`). Needs `redline-core[load]`. Off whenever `read_only` is on or the `load` feature is off |
 | `checks_from_ui` | `"auto"` or `bool` | `"auto"` | Allow starting [refactor-check](refactor-check.md) baseline and compare runs from the UI (`POST api/checks/runs`). `auto` means on only while the framework is in debug mode; `true` and `false` force it. Needs `redline-core[load]` (httpx). Off whenever `read_only` is on or the `checks` feature is off; the `production` preset sets it to `false`. Reading suites and reports is not affected |

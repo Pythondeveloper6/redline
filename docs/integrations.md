@@ -235,7 +235,7 @@ threads do not inherit `contextvars`. `instrument_threads()` patches `ThreadPool
 and `Thread.start` so the work runs in a copy of the request's context. The spans appear under
 the request, each with the thread's name in `data["thread"]`. It is process-wide, reversible
 with `uninstrument_threads()`, and never enabled by `auto_instrument`. Work that outlives the
-request is not recorded. Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
+request is recorded as a linked job trace (`thread:<name>`). Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
 
 ## GraphQL
 

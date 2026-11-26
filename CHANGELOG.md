@@ -18,8 +18,15 @@ version is below `1.0` the public API may change between minor versions.
 - Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
   store queue, the recorder's own milliseconds per request, and the sampling ratio.
 
+- Work a request started on a thread that outlives it is recorded as a job trace
+  (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
+  `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
+- The timeline shows one lane per thread when a request ran work on several threads.
+
 ### Changed
 
+- The unattributed-time check counts only the request thread's spans as coverage, so parallel
+  pool work no longer hides a gap on the request thread. Its finding reports `thread_ms`.
 - Requests tagged with a running load run are no longer all kept. The new settings
   `run_sample_rate` (default 1.0) and `run_sample_max_per_s` (default 50, per process) cap
   them; slow and failed requests and the probe are never capped. Set
