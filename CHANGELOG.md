@@ -30,6 +30,18 @@ version is below `1.0` the public API may change between minor versions.
   their time appeared as unattributed time.
 - `instrument_client_method` takes an `after` hook, called with the result of each successful
   call, traced or not. It lets a method that returns a cursor tag it for later spans.
+- The raw-SQL N+1 rewrite covers joins, a key predicate anywhere in an `AND` chain, driver
+  `?`/`%s` placeholders, `.first()`/`.fetchone()` results (code block), aggregates with
+  `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
+  Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
+  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`.
+- `redline load --register-url` can be repeated: one run is registered with several
+  application instances, each with its own store, and no PostgreSQL is needed. The recording
+  probe passes only when every instance recorded the run (a warning names the others); the
+  bottleneck tables are merged after the run (exact means, p95 as an upper bound) and resource
+  samples are merged per step.
+- Store backends by URL scheme: a package registers a `redline.stores` entry point, and
+  `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
 
 ### Changed
 
@@ -38,6 +50,10 @@ version is below `1.0` the public API may change between minor versions.
   `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
   engine is executing, so an application that uses an engine and direct connections on one
   driver gets each statement recorded once.
+- SQL Server plan capture: the cleanup contract (the statements that are restored, when the
+  connection is invalidated, how a NULL permission answer reads) is covered by fake-driver tests.
+  No live SQL Server run has verified it yet, so the plan and catalog support stays
+  "Experimental" in the README.
 
 ### Fixed
 

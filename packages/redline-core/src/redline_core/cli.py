@@ -150,10 +150,13 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--register-url",
+        action="append",
         metavar="URL",
         help="register the run with the application over HTTP (its Redline mount, e.g. "
         "https://app.example/_redline) when no store is shared; the application needs "
-        "accept_remote_runs. The access token is read from REDLINE_TOKEN or --token-file",
+        "accept_remote_runs. Repeat the flag for several application instances, each with "
+        "its own store: the run's bottleneck tables are then merged. The access token is "
+        "read from REDLINE_TOKEN or --token-file",
     )
     p.add_argument(
         "--token-file", metavar="PATH", help="file holding the Redline access token (one line)"
@@ -280,15 +283,9 @@ class _Printer:
 def _open_run_store(target: str) -> Any:
     """The store a run is written to: a shared PostgreSQL store for a ``postgresql://`` URL,
     else the SQLite file at ``target``. Raises on failure; callers never print the URL."""
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import open_store
 
-    if is_postgres_url(target):
-        from .storage import PostgresStore
-
-        return PostgresStore(target, background=False)
-    from .storage import SQLiteStore
-
-    return SQLiteStore(target, background=False)
+    return open_store(target, None, background=False)
 
 
 def _scrub(message: str, target: str) -> str:
@@ -343,14 +340,8 @@ def _warn_cleartext(url: str, flag: str, err: TextIO) -> None:
         )
 
 
-def _open_http_sink(args: argparse.Namespace, err: TextIO) -> Any:
-    """``HttpSink`` for ``--register-url``, checked reachable and authorised; else ``None``."""
-    from .load.sinks import HttpSink, RegisterError
-
-    url = str(args.register_url).strip()
-    if not url.lower().startswith(("http://", "https://")):
-        err.write("redline load: --register-url must be an http:// or https:// URL\n")
-        return None
+def _register_token(args: argparse.Namespace, err: TextIO) -> tuple[bool, str | None]:
+    """``(ok, token)`` for ``--register-url``: the token from ``--token-file`` or REDLINE_TOKEN."""
     token = os.environ.get("REDLINE_TOKEN")
     if args.token_file:
         try:
@@ -358,15 +349,50 @@ def _open_http_sink(args: argparse.Namespace, err: TextIO) -> Any:
                 token = fh.read().strip()
         except OSError as exc:
             err.write(f"redline load: cannot read --token-file: {exc.strerror or exc}\n")
-            return None
+            return False, None
+    return True, token or None
+
+
+def _open_http_sink(url: str, token: str | None, err: TextIO) -> Any:
+    """``HttpSink`` for one ``--register-url``, checked reachable and authorised; else ``None``."""
+    from .load.sinks import HttpSink, RegisterError
+
+    url = url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        err.write("redline load: --register-url must be an http:// or https:// URL\n")
+        return None
     _warn_cleartext(url, "--register-url", err)
-    sink = HttpSink(url, token or None)
+    sink = HttpSink(url, token)
     try:
         sink.preflight()
     except RegisterError as exc:
         err.write(f"redline load: {exc}\n")
         return None
     return sink
+
+
+def _print_merged_bottlenecks(
+    printer: Any, urls: list[str], token: str | None, run_id: str
+) -> None:
+    """The bottleneck table of a run registered with several applications, merged (top rows)."""
+    from .load.sinks import HttpSink, MultiSink
+
+    readers = [HttpSink(url, token) for url in urls]
+    try:
+        table = MultiSink(readers).bottlenecks(run_id)
+    finally:
+        for reader in readers:
+            reader.close()
+    if not table or not table["items"]:
+        return
+    printer.line(f"bottlenecks merged over {len(urls)} applications (top by growth):")
+    for item in table["items"][:5]:
+        last = item["per_step"][-1]
+        printer.line(
+            f"  {item['label'][:70]}: {last['mean_ms']:.1f} ms mean at the last step, "
+            f"{last['count']} calls, growth {item['growth']}x"
+        )
+    printer.line("  p95 is the largest value of the applications (an upper bound)")
 
 
 def _make_probe(
@@ -377,18 +403,26 @@ def _make_probe(
         return None
     if not (args.probe or args.require_recording or args.store_url or args.register_url):
         return None  # a file store keeps its old behaviour: no extra request unless asked
-    finder = next((s.has_run_trace for s in sinks if hasattr(s, "has_run_trace")), None)
-    if finder is None:
+    from .load.sinks import MultiSink
+
+    finders = [s for s in sinks if hasattr(s, "has_run_trace")]
+    if not finders:
         return None
     from .load.probe import ProbeFailed, run_probe
 
+    group = MultiSink(finders)  # every registered application must have recorded the run
+
     def probe() -> None:
         try:
-            run_probe(scenario, run_id, finder, timeout_s=args.probe_timeout or 5.0)
+            run_probe(scenario, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0)
         except ProbeFailed as exc:
+            missing = group.missing_applications(run_id) if len(finders) > 1 else []
+            detail = f" Not recording this run: {', '.join(missing)}." if missing else ""
             if args.require_recording:
-                raise
-            err.write(f"warning: {exc}\nthe run continues; its bottleneck table may be empty\n")
+                raise ProbeFailed(f"{exc}{detail}") from exc
+            err.write(
+                f"warning: {exc}{detail}\nthe run continues; its bottleneck table may be empty\n"
+            )
 
     return probe
 
@@ -396,13 +430,15 @@ def _make_probe(
 def _run_store_target(args: argparse.Namespace, err: TextIO) -> str | None:
     """Where the run is stored: ``--store-url``, else ``--store`` when given, else the
     project's ``storage_url`` setting, else the default file. ``None`` with ``--no-store``."""
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import is_store_url
 
     if args.no_store:
         return None
     if args.store_url:
-        if not is_postgres_url(args.store_url):
-            raise argparse.ArgumentTypeError("--store-url must be a postgresql:// URL")
+        if not is_store_url(args.store_url):
+            raise argparse.ArgumentTypeError(
+                "--store-url must be a postgresql:// URL or the URL of an installed store backend"
+            )
         return str(args.store_url).strip()
     if args.store == DEFAULT_STORE:
         try:
@@ -526,19 +562,26 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
     run_id = args.run_id or uuid.uuid4().hex
     sinks: list[Any] = []
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import is_store_url
 
-    if args.register_url:
-        http_sink = _open_http_sink(args, err)
-        if http_sink is None:
+    register_urls = list(args.register_url or [])
+    register_token = None
+    if register_urls:
+        ok, register_token = _register_token(args, err)
+        if not ok:
             return EXIT_USAGE
-        sinks.append(http_sink)
+        for register_url in register_urls:
+            http_sink = _open_http_sink(register_url, register_token, err)
+            if http_sink is None:
+                return EXIT_USAGE
+            sinks.append(http_sink)
         store_target = None
 
-    # Stop and pid files live beside a local store; a shared PostgreSQL store has none, so
-    # they go to the default directory (the process that started the run reads them there).
+    # Stop and pid files live beside a local store; a shared store (PostgreSQL or a backend)
+    # has none, so they go to the default directory (the process that started the run reads
+    # them there).
     store_path = None if store_target is None else store_target
-    control_path = DEFAULT_STORE if store_path and is_postgres_url(store_path) else store_path
+    control_path = DEFAULT_STORE if store_path and is_store_url(store_path) else store_path
     if store_path:
         sink = _open_store_sink(store_path, err)
         if sink is not None:
@@ -586,9 +629,15 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             control.cleanup(run_id, control_path)
 
     _print_final(printer, result)
-    if args.register_url:
-        shown = _mask_url(str(args.register_url)).rstrip("/")
-        printer.line(f"Open the run in Redline: {shown}/#/load/{run_id}")
+    if register_urls:
+        for register_url in register_urls:
+            shown = _mask_url(register_url).rstrip("/")
+            printer.line(f"Open the run in Redline: {shown}/#/load/{run_id}")
+        if len(register_urls) > 1:
+            try:
+                _print_merged_bottlenecks(printer, register_urls, register_token, run_id)
+            except Exception as exc:  # the run is over: a failed merge must not fail it
+                err.write(f"warning: cannot merge the bottleneck tables: {exc}\n")
     elif store_path and sinks and not isinstance(sinks[0], JsonSink):
         ui_url = scenario.ui_url or _configured_mount()
         printer.line(f"Open the run in Redline: {_ui_hint(scenario.base_url, run_id, ui_url)}")

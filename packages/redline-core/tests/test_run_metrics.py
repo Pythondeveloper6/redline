@@ -315,3 +315,21 @@ def test_server_concurrency_must_be_a_positive_integer_or_none():
     for bad in (0, -1, "8", 2.5, True):
         with pytest.raises(SettingsError):
             _validate(Settings(server_concurrency=bad))
+
+def test_resources_merge_across_sinks():
+    from redline_core.load.sinks import MultiSink
+
+    class Reports:
+        def __init__(self, steps):
+            self.steps = steps
+
+        def resource_report(self, run_id, knee_step):
+            return {"steps": self.steps, "limiting_resource": None}
+
+    def one_step(avg, peak):
+        return [{"step": 1, "metrics": {"cpu_pct": {"avg": avg, "max": peak}}}]
+
+    merged = MultiSink([Reports(one_step(60.0, 70.0)), Reports(one_step(90.0, 99.0))])
+    report = merged.resource_report("g", 1)
+    # the mean of the applications' averages, and the highest peak of any of them
+    assert report["steps"][0]["metrics"]["cpu_pct"] == {"avg": 75.0, "max": 99.0}

@@ -196,12 +196,7 @@ class SQLAlchemyFixSuggester:
                 docs_url=DOCS_RAW,
             )
         many = bool(spans[0].data.get("many"))
-        batch = (
-            "executemany() already batches these writes"
-            if many
-            else ("replace the per-row SELECT with one IN query, or join it into the parent query")
-        )
-        from .rawfix import PARAM_LIMITS, param_limit
+        from .rawfix import PARAM_LIMITS, param_limit, why_not_batched
 
         vendor = str(spans[0].data.get("vendor") or "other")
         limit = param_limit(vendor)
@@ -210,7 +205,17 @@ class SQLAlchemyFixSuggester:
             if vendor in PARAM_LIMITS
             else "databases cap at about 1,000 to 65,000"
         )
-        batch += f"; {where} bound parameters per statement, so send the ids in chunks above that"
+        reason = None if many else why_not_batched(str(spans[0].data.get("sql", "")), column)
+        if many:
+            batch = "executemany() already batches these writes"
+        elif reason:
+            # the statement cannot be rewritten as one query: say why, not a generic hint
+            batch = f"not as one IN query because {reason}"
+        else:
+            batch = "replace the per-row SELECT with one IN query, or join it into the parent query"
+            batch += (
+                f"; {where} bound parameters per statement, so send the ids in chunks above that"
+            )
         code = (
             "from sqlalchemy import bindparam, text\n"
             "\n"
@@ -243,15 +248,16 @@ class SQLAlchemyFixSuggester:
     def _raw_fix(
         self, issue: Issue, spans: list[Span], callsite: Any, table: str, column: str
     ) -> Any:
-        from .rawfix import build_raw_fix
+        from .rawfix import build_helper_fix, build_raw_fix
 
         if callsite is None or bool(spans[0].data.get("many")):
             return None
         frames = list(getattr(callsite, "stack", ()) or ()) or [callsite]
         vendor = str(spans[0].data.get("vendor") or "other")
         parent = issue.extra.get("parent_table") if isinstance(issue.extra, dict) else None
-        for frame in reversed(frames):  # innermost project frame first
-            loaded = self._read(frame.file)
+        ordered = list(reversed(frames))  # innermost project frame first
+        loaded_frames = [self._read(frame.file) for frame in ordered]
+        for frame, loaded in zip(ordered, loaded_frames, strict=True):
             if loaded is None:
                 continue
             _path, tree, source = loaded
@@ -267,6 +273,28 @@ class SQLAlchemyFixSuggester:
             )
             if fix is not None:
                 return fix
+        # the query sits in a helper called once per row: batch it in a helper with a keys list
+        for i, inner in enumerate(ordered):
+            if loaded_frames[i] is None:
+                continue
+            for j in range(i + 1, len(ordered)):
+                if loaded_frames[j] is None:
+                    continue
+                _ipath, itree, isource = loaded_frames[i]
+                _opath, otree, osource = loaded_frames[j]
+                fix = build_helper_fix(
+                    helper_source=isource,
+                    helper_tree=itree,
+                    helper_line=inner.line,
+                    caller_source=osource,
+                    caller_tree=otree,
+                    caller_line=ordered[j].line,
+                    vendor=vendor,
+                    table=table,
+                    column=column,
+                )
+                if fix is not None:
+                    return fix
         return None
 
     # ranking -----------------------------------------------------------------

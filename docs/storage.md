@@ -327,6 +327,20 @@ The `Store` protocol is public. To plug in your own, pass `install(store=...)` (
 `Redline(store=...)` (Flask), `RedlinePlugin(store=...)` (Litestar) or set `REDLINE["STORE"]`
 (Django); see [Extending](extending.md#the-store-protocol).
 
+A store can also be a third-party backend chosen by URL scheme. A package registers an entry
+point in the `redline.stores` group, and `storage_url` (or `redline load --store-url`) then
+accepts `mydb://...`:
+
+```toml
+# pyproject.toml of the backend package
+[project.entry-points."redline.stores"]
+mydb = "redline_mydb:open_store"   # open_store(url, settings) returns a Store
+```
+
+Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved first. An
+unknown scheme fails with the list of installed backends. The registry lives in
+`redline_core.storage.registry`.
+
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an
 **extended** protocol, `redline_core.storage.ExtendedStore`. A store that lacks a method, or

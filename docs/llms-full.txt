@@ -1835,12 +1835,30 @@ chunk size used. If the key column was not in the `SELECT` list it is appended, 
 gains that column; the summary says so. When the parent query is in the same trace, the
 summary also names the join alternative.
 
-The rewrite needs a plain `for` loop that directly assigns
-`x = <connection>.execute(text("<one string literal>"), {...}).all()` (or `.fetchall()`),
-iterating a name or attribute (not a call result), with one varying key and no per-parent
-`LIMIT`/`TOP`/`OFFSET`. Anything else (a statement built with an f-string, a result method
-other than `.all()`, several varying parameters) gets the same batched statement as a code
-block, with no diff and lower confidence. `redline check verify` then confirms the finding is
+The rewrite needs a plain `for` loop that assigns
+`x = <connection>.execute(<statement>, <params>).all()` (or `.fetchall()`), iterating a name or
+attribute (not a call result), with one varying key. The statement is one of:
+
+- `text("<one string literal>")` with a named bind, `{"oid": order.id}`;
+- a driver string literal with `?` or `%s` placeholders, `cursor.execute("... = ?", (order.id,))`.
+  The batched marks are built when the code runs, and each row's trailing key column is removed
+  again, so `tuple(row)` still gives the original row.
+
+The key may sit anywhere in a `WHERE` built from `AND` terms, and the statement may join other
+tables: the key is matched by its column. An `OR` at the top level of `WHERE`, a bound value used
+twice, or several placeholders gets no diff. An aggregate without `GROUP BY` gets no diff either,
+since one batch would merge the parents; with a `GROUP BY` the key is added to it. A result read
+with `.first()` or `.fetchone()` gets a code block that keeps `rows_by_key.get(k, [None])[0]`.
+
+When the query sits in a helper function that one call per row invokes from a loop, Redline
+proposes a `<helper>_many(keys)` code block (medium confidence): one query over all the keys,
+called once before the loop, with the loop's lookup in place of the call.
+
+Where no rewrite exists, the hint names the reason instead of the generic advice. A stored
+procedure call (`EXEC`, `CALL`) cannot be batched from outside, so the hint points to a set-based
+procedure that takes a table-valued parameter. A per-parent `TOP`/`LIMIT` names a window function,
+`ROW_NUMBER() OVER (PARTITION BY key ORDER BY ...)`. Anything else gets the batched statement as a
+code block, with no diff and lower confidence. `redline check verify` then confirms the finding is
 gone after you apply it.
 
 ## Confidence
@@ -6040,6 +6058,16 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   `--token-file`, never from the command line. The generator checks the application is
   reachable and accepts the token before the first request, and only runs registered this
   way can be changed over HTTP, never runs written by a local process.
+- **Several application instances, no PostgreSQL.** Repeat the flag, one URL per instance,
+  each instance with its own store file:
+  `redline load scenario.toml --register-url https://app-1/_redline --register-url https://app-2/_redline`.
+  The run is registered with every instance, and the bottleneck tables are merged when it
+  ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
+  of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
+  step (averages averaged, peaks the highest). The recording probe passes only when every
+  instance recorded the run; a warning names the instances that did not. The probe request
+  goes to the scenario's `base_url` only, so with a load balancer in front of the instances
+  the probe can fail for the instances it did not reach: use `--no-probe` there.
 
 ## Profiles
 
@@ -11380,6 +11408,20 @@ checks the driver and that the database answers.
 The `Store` protocol is public. To plug in your own, pass `install(store=...)` (FastAPI),
 `Redline(store=...)` (Flask), `RedlinePlugin(store=...)` (Litestar) or set `REDLINE["STORE"]`
 (Django); see [Extending](extending.md#the-store-protocol).
+
+A store can also be a third-party backend chosen by URL scheme. A package registers an entry
+point in the `redline.stores` group, and `storage_url` (or `redline load --store-url`) then
+accepts `mydb://...`:
+
+```toml
+# pyproject.toml of the backend package
+[project.entry-points."redline.stores"]
+mydb = "redline_mydb:open_store"   # open_store(url, settings) returns a Store
+```
+
+Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved first. An
+unknown scheme fails with the list of installed backends. The registry lives in
+`redline_core.storage.registry`.
 
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an

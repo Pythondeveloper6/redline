@@ -1314,7 +1314,7 @@
             "--register-url"
           ],
           "required": false,
-          "help": "register the run with the application over HTTP (its Redline mount, e.g. https://app.example/_redline) when no store is shared; the application needs accept_remote_runs. The access token is read from REDLINE_TOKEN or --token-file"
+          "help": "register the run with the application over HTTP (its Redline mount, e.g. https://app.example/_redline) when no store is shared; the application needs accept_remote_runs. Repeat the flag for several application instances, each with its own store: the run's bottleneck tables are then merged. The access token is read from REDLINE_TOKEN or --token-file"
         },
         {
           "name": [
