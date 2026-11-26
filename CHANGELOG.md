@@ -17,6 +17,13 @@ version is below `1.0` the public API may change between minor versions.
   `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
   Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
   `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`.
+- `redline load --register-url` can be repeated: one run is registered with several
+  application instances, each with its own store, and no PostgreSQL is needed. The recording
+  probe passes only when every instance recorded the run (a warning names the others); the
+  bottleneck tables are merged after the run (exact means, p95 as an upper bound) and resource
+  samples are merged per step.
+- Store backends by URL scheme: a package registers a `redline.stores` entry point, and
+  `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
 
 ## 0.5.0b2 (2026-11-26)
 

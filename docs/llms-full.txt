@@ -6057,6 +6057,16 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   `--token-file`, never from the command line. The generator checks the application is
   reachable and accepts the token before the first request, and only runs registered this
   way can be changed over HTTP, never runs written by a local process.
+- **Several application instances, no PostgreSQL.** Repeat the flag, one URL per instance,
+  each instance with its own store file:
+  `redline load scenario.toml --register-url https://app-1/_redline --register-url https://app-2/_redline`.
+  The run is registered with every instance, and the bottleneck tables are merged when it
+  ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
+  of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
+  step (averages averaged, peaks the highest). The recording probe passes only when every
+  instance recorded the run; a warning names the instances that did not. The probe request
+  goes to the scenario's `base_url` only, so with a load balancer in front of the instances
+  the probe can fail for the instances it did not reach: use `--no-probe` there.
 
 ## Profiles
 
@@ -11354,6 +11364,20 @@ checks the driver and that the database answers.
 The `Store` protocol is public. To plug in your own, pass `install(store=...)` (FastAPI),
 `Redline(store=...)` (Flask), `RedlinePlugin(store=...)` (Litestar) or set `REDLINE["STORE"]`
 (Django); see [Extending](extending.md#the-store-protocol).
+
+A store can also be a third-party backend chosen by URL scheme. A package registers an entry
+point in the `redline.stores` group, and `storage_url` (or `redline load --store-url`) then
+accepts `mydb://...`:
+
+```toml
+# pyproject.toml of the backend package
+[project.entry-points."redline.stores"]
+mydb = "redline_mydb:open_store"   # open_store(url, settings) returns a Store
+```
+
+Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved first. An
+unknown scheme fails with the list of installed backends. The registry lives in
+`redline_core.storage.registry`.
 
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an

@@ -359,7 +359,14 @@ class MultiSink:
                     log.exception("redline load: %s.save_metrics failed", type(sink).__name__)
 
     def resource_report(self, run_id: str, knee_step: int | None) -> dict[str, Any] | None:
-        """The first sink's answer: sinks that cannot hold metrics are skipped."""
+        """The resource samples of the run. One sink's report is returned as it is; several
+        (one run registered with several applications) are merged step by step and the
+        limiting resource is worked out again from the merged samples. Sinks that cannot hold
+        metrics are skipped."""
+        from ..run_metrics import limiting_resource
+        from .merge import merge_resource_steps
+
+        reports: list[dict[str, Any]] = []
         for sink in self.sinks:
             method = getattr(sink, "resource_report", None)
             if not callable(method):
@@ -370,8 +377,51 @@ class MultiSink:
                 log.exception("redline load: %s.resource_report failed", type(sink).__name__)
                 continue
             if report:
-                return report  # type: ignore[no-any-return]
-        return None
+                reports.append(report)
+        if not reports:
+            return None
+        if len(reports) == 1:
+            return reports[0]
+        steps = merge_resource_steps([r.get("steps") or [] for r in reports])
+        return {"steps": steps, "limiting_resource": limiting_resource(steps, knee_step)}
+
+    def _trace_sinks(self) -> list[Any]:
+        return [s for s in self.sinks if callable(getattr(s, "has_run_trace", None))]
+
+    def missing_applications(self, run_id: str) -> list[str]:
+        """The labels of the registered applications that hold no trace tagged with the run.
+        Used after a failed recording probe, to say which application did not record it."""
+        missing = []
+        for sink in self._trace_sinks():
+            try:
+                found = bool(sink.has_run_trace(run_id))
+            except Exception:  # an application that cannot be asked has not recorded it
+                found = False
+            if not found:
+                missing.append(str(getattr(sink, "label", type(sink).__name__)))
+        return missing
+
+    def has_run_trace(self, run_id: str) -> bool:
+        """Whether every registered application recorded a trace tagged with the run."""
+        return bool(self._trace_sinks()) and not self.missing_applications(run_id)
+
+    def bottlenecks(self, run_id: str) -> dict[str, Any] | None:
+        """One bottleneck table for the run, merged over the applications that have one."""
+        from .merge import merge_bottlenecks
+
+        parts = []
+        for sink in self.sinks:
+            method = getattr(sink, "bottlenecks", None)
+            if not callable(method):
+                continue
+            try:
+                payload = method(run_id)
+            except Exception:
+                log.exception("redline load: %s.bottlenecks failed", type(sink).__name__)
+                continue
+            if payload:
+                parts.append((str(getattr(sink, "label", type(sink).__name__)), payload))
+        return merge_bottlenecks(parts) if parts else None
 
     def step(self, run_id: str, step: StepResult) -> None:
         self._each("step", run_id, step)
@@ -416,7 +466,19 @@ class HttpSink:
             client = httpx.Client(timeout=timeout)
         self._client = client
 
-    def _call(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
+    @property
+    def label(self) -> str:
+        """The application's Redline mount, with any password removed (for messages)."""
+        return self._shown
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        missing_ok: bool = False,
+    ) -> Any:
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         try:
             response = self._client.request(
@@ -426,6 +488,8 @@ class HttpSink:
             raise RegisterError(
                 f"cannot reach the application at {self._shown}: {type(exc).__name__}"
             ) from None
+        if missing_ok and response.status_code == 404:
+            return None
         if response.status_code >= 400:
             code = ""
             try:
@@ -461,6 +525,14 @@ class HttpSink:
         response = self._call("GET", f"api/traces?tag=run_id:{quote(run_id, safe='')}&limit=1")
         data = response.json()
         return bool(isinstance(data, Mapping) and data.get("items"))
+
+    def bottlenecks(self, run_id: str) -> dict[str, Any] | None:
+        """This application's bottleneck table for the run (``None`` when it has none)."""
+        data = self._call("GET", f"api/runs/{run_id}/bottlenecks", missing_ok=True)
+        if data is None:
+            return None
+        payload = data.json()
+        return payload if isinstance(payload, Mapping) else None
 
     def save_metrics(self, run_id: str, step: int, values: dict[str, float], ts: float) -> None:
         self._call("POST", f"api/runs/{run_id}/metrics", {"step": step, "values": values, "ts": ts})
@@ -510,6 +582,10 @@ class HttpSink:
         try:
             self._call("POST", f"api/runs/{run_id}/finish", {"status": status, "summary": summary})
         finally:
-            close = getattr(self._client, "close", None)
-            if callable(close):
-                close()
+            self.close()
+
+    def close(self) -> None:
+        """Release the HTTP client (``finish`` does this for a registered run)."""
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()

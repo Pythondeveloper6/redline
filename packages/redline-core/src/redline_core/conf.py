@@ -692,10 +692,13 @@ def _validate(s: Settings) -> None:
     _check_type(s, "storage_path", (str,), "a string or os.PathLike")
     if s.storage_url is not None:
         _check_type(s, "storage_url", (str,), "a postgresql:// URL or None")
-        if not s.storage_url.strip().lower().startswith(("postgresql://", "postgres://")):
+        from .storage.registry import is_store_url
+
+        if not is_store_url(s.storage_url.strip()):
             raise SettingsError(
-                "Redline setting 'storage_url' must be a postgresql:// URL "
-                "(the SQLite file is configured with storage_path)."
+                "Redline setting 'storage_url' must be a postgresql:// URL or the URL of an "
+                "installed store backend (redline.stores entry point); the SQLite file is "
+                "configured with storage_path."
             )
     if s.project_root is not None:
         _check_type(s, "project_root", (str,), "a string, os.PathLike or None")

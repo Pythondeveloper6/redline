@@ -738,3 +738,30 @@ def test_run_bottlenecks_other_row_omitted_when_covered_and_survives_bad_bodies(
     store._write_now([("UPDATE traces SET body = 'not json' WHERE duration_ms = 80", ())])
     kinds = [i["kind"] for i in store.run_bottlenecks("covered").items]
     assert "other" not in kinds
+
+
+def test_entry_point_store_is_opened_by_scheme(monkeypatch):
+    from redline_core.storage import registry
+
+    opened = []
+
+    class FakeEntryPoint:
+        name = "mydb"
+
+        def load(self):
+            def open_store(url, settings):
+                opened.append((url, settings))
+                return "the-store"
+
+            return open_store
+
+    monkeypatch.setattr(registry, "_entry_points", lambda: [FakeEntryPoint()])
+    settings = Settings()
+    assert registry.open_store("mydb://db/x", settings) == "the-store"
+    assert opened == [("mydb://db/x", settings)]
+    # the scheme is a registered backend: a settings value may name it
+    assert Settings(storage_url="mydb://db/x").storage_url == "mydb://db/x"
+    with pytest.raises(registry.StoreBackendError) as info:
+        registry.open_store("other://x", settings)
+    assert "no store backend for scheme 'other'" in str(info.value)
+    assert "mydb" in str(info.value)

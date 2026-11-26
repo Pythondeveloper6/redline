@@ -222,3 +222,22 @@ def test_a_run_summary_carries_the_resources_and_the_limit(store, tmp_path):
         server.server_close()
     assert result.summary["limiting_resource"]["resource"] == "pool"
     assert [s["step"] for s in result.summary["resources"]] == [1, 2]
+
+
+def test_resources_merge_across_sinks():
+    from redline_core.load.sinks import MultiSink
+
+    class Reports:
+        def __init__(self, steps):
+            self.steps = steps
+
+        def resource_report(self, run_id, knee_step):
+            return {"steps": self.steps, "limiting_resource": None}
+
+    def one_step(avg, peak):
+        return [{"step": 1, "metrics": {"cpu_pct": {"avg": avg, "max": peak}}}]
+
+    merged = MultiSink([Reports(one_step(60.0, 70.0)), Reports(one_step(90.0, 99.0))])
+    report = merged.resource_report("g", 1)
+    # the mean of the applications' averages, and the highest peak of any of them
+    assert report["steps"][0]["metrics"]["cpu_pct"] == {"avg": 75.0, "max": 99.0}

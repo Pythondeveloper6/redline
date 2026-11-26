@@ -192,6 +192,16 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   `--token-file`, never from the command line. The generator checks the application is
   reachable and accepts the token before the first request, and only runs registered this
   way can be changed over HTTP, never runs written by a local process.
+- **Several application instances, no PostgreSQL.** Repeat the flag, one URL per instance,
+  each instance with its own store file:
+  `redline load scenario.toml --register-url https://app-1/_redline --register-url https://app-2/_redline`.
+  The run is registered with every instance, and the bottleneck tables are merged when it
+  ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
+  of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
+  step (averages averaged, peaks the highest). The recording probe passes only when every
+  instance recorded the run; a warning names the instances that did not. The probe request
+  goes to the scenario's `base_url` only, so with a load balancer in front of the instances
+  the probe can fail for the instances it did not reach: use `--no-probe` there.
 
 ## Profiles
 
