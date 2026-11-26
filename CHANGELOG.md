@@ -10,6 +10,16 @@ version is below `1.0` the public API may change between minor versions.
 
 ## Unreleased
 
+### Added
+
+- The load run's limiting-resource verdict can name **server workers**. Each process counts
+  requests in progress and samples the peak once a second; the per-second counts are summed
+  across processes. Set `server_concurrency` (workers x threads, `None` = unknown) and the
+  verdict reports "server workers saturated" when the server is at that capacity for at least
+  half of a step's seconds. The check runs after the connection pool and before CPU.
+- The `unknown` verdict lists in `not_measured` the limits (`workers`, `queue`, `database`)
+  that had no samples, so it no longer says "nothing exhausted" for a limit it could not see.
+
 ### Changed
 
 - `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
@@ -25,6 +35,7 @@ version is below `1.0` the public API may change between minor versions.
   parameters after the first are no longer lost. Recording still reads the same values.
 - SQL that an application ran through a direct driver connection was recorded twice when an
   engine on the same driver was also instrumented.
+- `note_pool_wait` updates its counter under the same lock the sampler reads it with.
 
 ## 0.5.0b2 (2026-11-26)
 

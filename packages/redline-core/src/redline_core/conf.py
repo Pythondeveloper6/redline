@@ -329,6 +329,10 @@ class Settings:
     #: While a registered load run sends this process traffic, sample its CPU, memory, GC
     #: pauses and connection pool once a second into the store (``GET api/runs/{id}/metrics``).
     run_metrics: bool = True
+    #: Requests this application serves at once across all its processes (workers x threads),
+    #: for the load run's "server workers saturated" verdict. ``None`` = unknown, so the
+    #: verdict cannot name the workers.
+    server_concurrency: int | None = None
     #: Start refactor-check runs (baseline / compare) from the UI; ``"auto"`` = only while
     #: the framework is in debug mode (``CONTRACT.md`` §19.5).
     checks_from_ui: bool | str = "auto"
@@ -639,6 +643,10 @@ def _validate(s: Settings) -> None:
             raise SettingsError(
                 f"Redline setting {name!r} must not be negative (use 0 or None to disable it)."
             )
+    if s.server_concurrency is not None:
+        _check_type(s, "server_concurrency", (int,), "a positive integer or None")
+        if s.server_concurrency < 1:
+            raise SettingsError("server_concurrency must be at least 1 (or None when unknown)")
     for name in (
         "n_plus_one_threshold",
         "duplicate_threshold",

@@ -160,6 +160,7 @@ class TraceBuilder:
         "capture_limited",
         "client",
         "connection_errors",
+        "counted",
         "dropped_spans",
         "finished",
         "framework",
@@ -245,6 +246,8 @@ class TraceBuilder:
         self.rolled = rolled
         self.active = active
         self.finished = False
+        #: this request is counted as in progress (run_metrics) until finish_trace
+        self.counted = False
         self.spans: list[Span] = []
         self.orm_instances = 0
         self.query_count = 0
@@ -513,6 +516,10 @@ class Recorder:
                 builder.profiler = prof
             except Exception as exc:  # missing extra, or another profiler running
                 builder.tags["profile_error"] = type(exc).__name__
+        from .run_metrics import request_started
+
+        request_started()  # holds a server worker until finish_trace
+        builder.counted = True
         return builder
 
     def _run_is_known(self, run_id: str) -> bool:
@@ -530,7 +537,11 @@ class Recorder:
 
             sampler = sampler_for(self.store)
             if sampler is not None:
-                sampler.note(trace.tags["run_id"], trace.tags.get("step"))
+                sampler.note(
+                    trace.tags["run_id"],
+                    trace.tags.get("step"),
+                    capacity=self.settings.server_concurrency,
+                )
         except Exception:  # sampling must never reach the request path
             pass
 
@@ -549,6 +560,11 @@ class Recorder:
         request_object: Any = None,
     ) -> Trace:
         """Finish observation without changing the application's result or exception."""
+        if builder.counted:
+            from .run_metrics import request_finished
+
+            builder.counted = False
+            request_finished()
         try:
             return self._finish_trace(
                 builder,

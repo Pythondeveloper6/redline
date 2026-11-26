@@ -30,6 +30,8 @@ __all__ = [
     "aggregate",
     "limiting_resource",
     "note_pool_wait",
+    "request_finished",
+    "request_started",
     "sampler_for",
 ]
 
@@ -41,13 +43,42 @@ IDLE_S = 8.0
 _pool_wait_ms = 0.0
 _gc_pause_ms = 0.0
 _gc_started = 0.0
+# requests in progress in this process, and the highest count since the last sample
+_inflight = 0
+_inflight_peak = 0
 _lock = threading.Lock()
 
 
 def note_pool_wait(ms: float) -> None:
     """Called by the SQLAlchemy integration for every checkout it times."""
     global _pool_wait_ms
-    _pool_wait_ms += ms
+    with _lock:
+        _pool_wait_ms += ms
+
+
+def request_started() -> None:
+    """A web request began in this process (it holds one server worker until it ends)."""
+    global _inflight, _inflight_peak
+    with _lock:
+        _inflight += 1
+        if _inflight > _inflight_peak:
+            _inflight_peak = _inflight
+
+
+def request_finished() -> None:
+    global _inflight
+    with _lock:
+        if _inflight > 0:
+            _inflight -= 1
+
+
+def _take_inflight() -> tuple[int, int]:
+    """``(requests in progress now, highest count since the last call)``; resets the peak."""
+    global _inflight_peak
+    with _lock:
+        current, peak = _inflight, _inflight_peak
+        _inflight_peak = current
+        return current, peak
 
 
 def _gc_callback(phase: str, info: dict[str, Any]) -> None:
@@ -106,7 +137,8 @@ class RunMetricsSampler:
     def __init__(self, store: Any, *, interval: float = INTERVAL_S) -> None:
         self.store = store
         self.interval = interval
-        self._runs: dict[str, tuple[int, float]] = {}  # run_id -> (step, last tagged request)
+        # run_id -> (step, last tagged request, declared server capacity or None)
+        self._runs: dict[str, tuple[int, float, int | None]] = {}
         self._known: dict[str, tuple[bool, float]] = {}
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
@@ -115,7 +147,7 @@ class RunMetricsSampler:
             gc.callbacks.append(_gc_callback)
 
     # called for every finished request that carried X-Redline-Run
-    def note(self, run_id: str, step: Any) -> None:
+    def note(self, run_id: str, step: Any, *, capacity: int | None = None) -> None:
         if not self._valid(run_id):
             return
         try:
@@ -123,7 +155,7 @@ class RunMetricsSampler:
         except (TypeError, ValueError):
             return  # the recording probe (step=probe) and other non-numeric steps
         with self._guard:
-            self._runs[run_id] = (step_no, time.monotonic())
+            self._runs[run_id] = (step_no, time.monotonic(), capacity)
             self._ensure_thread()
 
     def _valid(self, run_id: str) -> bool:
@@ -170,21 +202,27 @@ class RunMetricsSampler:
             with _lock:
                 wait, pause = _pool_wait_ms, _gc_pause_ms
                 _pool_wait_ms = _gc_pause_ms = 0.0
+            inflight, inflight_peak = _take_inflight()
             elapsed = max(wall - last_wall, 1e-6)
             sample: dict[str, float] = {
                 "cpu_pct": round((cpu - last_cpu) / elapsed * 100.0, 2),
                 "gc_pause_ms": round(pause / elapsed, 3),  # per second
                 "pool_wait_ms": round(wait / elapsed, 3),  # per second
                 "threads": float(threading.active_count()),
+                "inflight": float(inflight),
+                "inflight_max": float(inflight_peak),
             }
             rss = _rss_mb()
             if rss is not None:
                 sample["rss_mb"] = round(rss, 2)
             sample.update(_pool_numbers())
             last_wall, last_cpu = wall, cpu
-            for run_id, (step, _) in active.items():
+            for run_id, (step, _, capacity) in active.items():
+                values = dict(sample)
+                if capacity is not None:
+                    values["server_concurrency"] = float(capacity)
                 try:
-                    self.store.save_run_metrics(run_id, step, sample, pid=os.getpid())
+                    self.store.save_run_metrics(run_id, step, values, pid=os.getpid())
                 except Exception:  # a failing store must never reach the application
                     pass
 
@@ -214,11 +252,37 @@ _NAMES = (
     "pool_checked_out",
     "pool_capacity",
     "pool_wait_ms",
+    "inflight",
+    "inflight_max",
+    "server_concurrency",
 )
+#: Counted per process; the server's busy workers are the sum over its processes each second.
+_PER_SERVER = ("inflight", "inflight_max")
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _busy_by_second(rows: Sequence[Mapping[str, Any]], name: str) -> list[float]:
+    """``name`` summed over the processes sampled in each wall-clock second, in order."""
+    per_second: dict[int, float] = defaultdict(float)
+    for r in rows:
+        value, ts = _number(r.get(name)), _number(r.get("ts"))
+        if value is not None and ts is not None:
+            per_second[int(ts)] += value
+    return [per_second[second] for second in sorted(per_second)]
 
 
 def aggregate(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Per step: the samples' count, the worker processes seen, and each metric's avg and max."""
+    """Per step: the samples' count, the worker processes seen, and each metric's avg and max.
+
+    ``inflight`` and ``inflight_max`` are summed across processes per second first (a
+    server's busy workers are all its processes together). ``inflight_by_second`` keeps the
+    per-second ``inflight_max`` sums, which the workers verdict needs.
+    """
     by_step: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
     for s in samples:
         by_step[int(s["step"])].append(s)
@@ -228,11 +292,14 @@ def aggregate(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         metrics: dict[str, dict[str, float]] = {}
         names = {k for r in rows for k in r if k not in ("step", "ts", "pid")}
         for name in sorted(names, key=lambda n: (n not in _NAMES, n)):
-            values = [float(r[name]) for r in rows if isinstance(r.get(name), (int, float))]
-            if values:
+            if name in _PER_SERVER:
+                series = _busy_by_second(rows, name)
+            else:
+                series = [v for r in rows if (v := _number(r.get(name))) is not None]
+            if series:
                 metrics[name] = {
-                    "avg": round(sum(values) / len(values), 3),
-                    "max": round(max(values), 3),
+                    "avg": round(sum(series) / len(series), 3),
+                    "max": round(max(series), 3),
                 }
         out.append(
             {
@@ -240,6 +307,7 @@ def aggregate(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "samples": len(rows),
                 "workers": len({r.get("pid") for r in rows}),
                 "metrics": metrics,
+                "inflight_by_second": [round(v, 3) for v in _busy_by_second(rows, "inflight_max")],
             }
         )
     return out
@@ -261,9 +329,11 @@ def limiting_resource(
     """The likely limiting resource at ``step_no`` (``None`` without any samples).
 
     In priority order: the connection pool (every connection checked out and requests waiting
-    for one), application CPU (a worker near one full core), garbage collection (pauses of
-    10% of the time or more), else ``unknown``. Memory growth over the run is reported as a
-    note, never as the limit.
+    for one), the server's workers (requests in progress across all processes at or above the
+    declared ``server_concurrency`` for at least half of the step's seconds), application CPU
+    (a worker near one full core), garbage collection (pauses of 10% of the time or more),
+    else ``unknown``, which also lists in ``not_measured`` the limits that had no samples.
+    Memory growth over the run is reported as a note, never as the limit.
     """
     if not per_step:
         return None
@@ -292,6 +362,17 @@ def limiting_resource(
             f"connection pool exhausted ({checked:.0f}/{capacity:.0f} checked out), "
             f"wait time {wait / base:.0f}x the first step",
         )  # fmt: skip
+    capacity_now = _max(target, "server_concurrency")
+    busy = target.get("inflight_by_second") or []
+    if capacity_now and busy:
+        at_capacity = sum(1 for v in busy if v >= capacity_now)
+        if at_capacity * 2 >= len(busy):
+            peak = max(busy)
+            return _verdict(
+                "workers", target, note,
+                f"server workers saturated ({peak:.0f} of {capacity_now:.0f} busy at the peak; "
+                f"at capacity for {at_capacity} of {len(busy)} seconds)",
+            )  # fmt: skip
     cpu = _avg(target, "cpu_pct")
     if cpu is not None and cpu >= 85.0:
         return _verdict("cpu", target, note, f"application CPU saturated ({cpu:.0f}% of a core)")
@@ -300,7 +381,21 @@ def limiting_resource(
         return _verdict(
             "gc", target, note, f"garbage collection pauses ({gc_ms:.0f} ms per second)"
         )
-    return _verdict("unknown", target, note, "no sampled resource was exhausted")
+    out = _verdict("unknown", target, note, "no sampled resource was exhausted")
+    out["not_measured"] = _not_measured(target)
+    return out
+
+
+def _not_measured(step: Mapping[str, Any]) -> list[str]:
+    """The limits this step could not judge for lack of samples (workers, queue, database)."""
+    missing = []
+    if not (_max(step, "server_concurrency") and step.get("inflight_by_second")):
+        missing.append("workers")
+    if "queue_ms_avg" not in step["metrics"]:
+        missing.append("queue")
+    if not any(name.startswith("db_") for name in step["metrics"]):
+        missing.append("database")
+    return missing
 
 
 def _verdict(

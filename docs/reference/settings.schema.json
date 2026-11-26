@@ -398,6 +398,11 @@
       "nullable": true,
       "default": null
     },
+    "server_concurrency": {
+      "type": "integer",
+      "nullable": true,
+      "default": null
+    },
     "server_timing": {
       "default": "auto"
     },
