@@ -21,6 +21,8 @@ from the UI or the HTTP API (they can run a command and read files).
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import csv
 import importlib
 import json
@@ -78,11 +80,18 @@ class AuthError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------- identities
+_FIELD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_IDENTITY_REF = re.compile(r"\{identity:([A-Za-z_][A-Za-z0-9_]{0,63})\}")
+
+
 @dataclass(frozen=True)
 class Identity:
     name: str
     headers: dict[str, str] = field(default_factory=dict)
     cookies: dict[str, str] = field(default_factory=dict)
+    #: Any other values of the identity (a user name, a password): used by the token
+    #: request through ``{identity:field}`` and by a command as ``REDLINE_IDENTITY_<FIELD>``.
+    fields: dict[str, str] = field(default_factory=dict)
 
     def request_headers(self) -> dict[str, str]:
         """Headers to send: the identity's headers plus its cookies as one ``Cookie``."""
@@ -90,6 +99,22 @@ class Identity:
         if self.cookies:
             out["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         return out
+
+
+def render_identity(text: str, identity: Identity | None) -> str:
+    """Replace ``{identity:field}`` (``{identity:name}`` too) in ``text``."""
+    if "{identity:" not in text:
+        return text
+
+    def sub(m: re.Match[str]) -> str:
+        key = m.group(1)
+        if key == "name" and identity is not None:
+            return identity.name
+        if identity is None or key not in identity.fields:
+            raise ValueError(f"the identity has no field {key!r}")
+        return identity.fields[key]
+
+    return _IDENTITY_REF.sub(sub, text)
 
 
 def identity_tag(name: str) -> str:
@@ -110,14 +135,14 @@ def _expand_env(value: str, where: str) -> str:
 def _identity(raw: Any, where: str, *, expand: bool) -> Identity:
     if not isinstance(raw, Mapping):
         raise ScenarioError("must be a table/object with a name", where)
-    _unknown(raw, {"name", "headers", "cookies"}, where)
+    _unknown(raw, {"name", "headers", "cookies", "fields"}, where)
     name = raw.get("name")
     if not isinstance(name, str) or not _NAME.match(name):
         raise ScenarioError(
             f"must be 1-64 letters, digits, '_', '.', '@' or '-' (got {name!r})", f"{where}.name"
         )
     parts: dict[str, dict[str, str]] = {}
-    for key, pattern in (("headers", _HEADER), ("cookies", _COOKIE)):
+    for key, pattern in (("headers", _HEADER), ("cookies", _COOKIE), ("fields", _FIELD)):
         value = raw.get(key) or {}
         if not isinstance(value, Mapping):
             raise ScenarioError("must be a table/object of names to values", f"{where}.{key}")
@@ -132,7 +157,12 @@ def _identity(raw: Any, where: str, *, expand: bool) -> Identity:
                 raise ScenarioError("must not contain a line break", f"{where}.{key}.{k}")
             out[k] = _expand_env(text, f"{where}.{key}.{k}") if expand else text
         parts[key] = out
-    return Identity(name=name, headers=parts["headers"], cookies=parts["cookies"])
+    return Identity(
+        name=name,
+        headers=parts["headers"],
+        cookies=parts["cookies"],
+        fields=parts["fields"],
+    )
 
 
 def parse_identities(data: Mapping[str, Any]) -> tuple[tuple[dict[str, Any], ...], str | None, str]:
@@ -212,9 +242,19 @@ def load_identities(
             for i, row in enumerate(rows):
                 headers = {k[7:]: v for k, v in row.items() if k.startswith("header:") and v}
                 cookies = {k[7:]: v for k, v in row.items() if k.startswith("cookie:") and v}
+                fields = {
+                    k: v
+                    for k, v in row.items()
+                    if k and k != "name" and not k.startswith(("header:", "cookie:")) and v
+                }
                 out.append(
                     _identity(
-                        {"name": row.get("name", ""), "headers": headers, "cookies": cookies},
+                        {
+                            "name": row.get("name", ""),
+                            "headers": headers,
+                            "cookies": cookies,
+                            "fields": fields,
+                        },
                         f"identities_file row {i + 2}",
                         expand=True,
                     )
@@ -425,6 +465,11 @@ class AuthSpec:
     prefix: str = "Bearer "
     refresh_before_s: float = 30.0
     timeout_s: float = 30.0
+    #: One token per identity (the request can use ``{identity:field}``), not one for all.
+    per_identity: bool = False
+    max_concurrent_refresh: int = 4
+    #: Stop the run when this share of the responses is 401 for three seconds; 0 turns it off.
+    fail_on_401_ratio: float = 0.5
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"provider": self.provider, "header": self.header}
@@ -440,6 +485,10 @@ class AuthSpec:
                 out[key] = getattr(self, key)
         out["prefix"] = self.prefix
         out["refresh_before_s"] = self.refresh_before_s
+        if self.per_identity or self.max_concurrent_refresh != 4 or self.fail_on_401_ratio != 0.5:
+            out["per_identity"] = self.per_identity
+            out["max_concurrent_refresh"] = self.max_concurrent_refresh
+            out["fail_on_401_ratio"] = self.fail_on_401_ratio
         return out
 
 
@@ -455,6 +504,9 @@ _AUTH_KEYS = {
     "prefix",
     "refresh_before_s",
     "timeout_s",
+    "per_identity",
+    "max_concurrent_refresh",
+    "fail_on_401_ratio",
 }
 
 
@@ -519,6 +571,15 @@ def parse_auth(raw: Any) -> AuthSpec | None:
         v = raw.get(key)
         if v is not None and (not isinstance(v, str) or not re.fullmatch(r"[\w.\[\]-]+", v)):
             raise ScenarioError("must be a dotted path such as 'data.token'", f"auth.{key}")
+    per_identity = raw.get("per_identity", False)
+    if not isinstance(per_identity, bool):
+        raise ScenarioError("must be true or false", "auth.per_identity")
+    concurrent = raw.get("max_concurrent_refresh", 4)
+    if isinstance(concurrent, bool) or not isinstance(concurrent, int) or not 1 <= concurrent <= 64:
+        raise ScenarioError("must be an integer from 1 to 64", "auth.max_concurrent_refresh")
+    ratio = raw.get("fail_on_401_ratio", 0.5)
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 <= ratio <= 1:
+        raise ScenarioError("must be a number from 0 to 1", "auth.fail_on_401_ratio")
     return AuthSpec(
         provider=provider,
         command=command,
@@ -531,7 +592,82 @@ def parse_auth(raw: Any) -> AuthSpec | None:
         prefix=prefix,
         refresh_before_s=refresh_before,
         timeout_s=timeout,
+        per_identity=per_identity,
+        max_concurrent_refresh=concurrent,
+        fail_on_401_ratio=float(ratio),
     )
+
+
+def _render_identity_json(value: Any, identity: Identity | None) -> Any:
+    if isinstance(value, str):
+        return render_identity(value, identity)
+    if isinstance(value, list):
+        return [_render_identity_json(v, identity) for v in value]
+    if isinstance(value, Mapping):
+        return {k: _render_identity_json(v, identity) for k, v in value.items()}
+    return value
+
+
+def _jwt_lifetime(token: str) -> float | None:
+    """Seconds until a JWT's ``exp`` claim, read without checking the signature. ``None`` for
+    anything that is not a JWT with a numeric ``exp``. An ``exp`` already past gives 1 s."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except (ValueError, binascii.Error):
+        return None
+    exp = payload.get("exp") if isinstance(payload, dict) else None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+        return None
+    return max(float(exp) - time.time(), 1.0)
+
+
+class TokenPool:
+    """One token per identity: fetched the first time the identity sends, refreshed before it
+    expires, and never shared between identities. Token values are never logged."""
+
+    def __init__(self, spec: AuthSpec, base_url: str | None, identities: Sequence[Identity]):
+        self.spec = spec
+        self.base_url = base_url
+        self._identities = {i.name: i for i in identities}
+        self._managers: dict[str, TokenManager] = {}
+        self._gate: asyncio.Semaphore | None = None
+
+    def _manager(self, identity: Identity) -> TokenManager:
+        manager = self._managers.get(identity.name)
+        if manager is None:
+            manager = self._managers[identity.name] = TokenManager(self.spec, self.base_url)
+        return manager
+
+    def _gate_for_refresh(self) -> asyncio.Semaphore:
+        if self._gate is None:
+            self._gate = asyncio.Semaphore(self.spec.max_concurrent_refresh)
+        return self._gate
+
+    async def header(self, identity: Identity) -> tuple[str, str] | None:
+        """The identity's current header; fetched first when it has none or it has expired."""
+        manager = self._manager(identity)
+
+        def stale() -> bool:
+            return manager.value is None or (
+                manager.expires_at is not None and time.monotonic() >= manager.expires_at
+            )
+
+        if stale():
+            async with self._gate_for_refresh():
+                if stale():
+                    await manager.refresh(identity)
+        return manager.header()
+
+    async def refresh_due(self) -> None:
+        """Refresh every identity whose token is due. Raises :class:`AuthError` on a failure."""
+        for name, manager in list(self._managers.items()):
+            wait = manager.due_in()
+            if wait is not None and wait <= 0:
+                async with self._gate_for_refresh():
+                    await manager.refresh(self._identities[name])
 
 
 def _dig(obj: Any, path: str) -> Any:
@@ -553,6 +689,8 @@ class TokenManager:
         self.base_url = base_url
         self.value: str | None = None
         self.expires_at: float | None = None  # monotonic
+        self.lifetime: float | None = None  # seconds the current token was given
+        self.issued_at: float | None = None  # monotonic time it was fetched
 
     def header(self) -> tuple[str, str] | None:
         if self.value is None:
@@ -560,18 +698,25 @@ class TokenManager:
         return self.spec.header, f"{self.spec.prefix}{self.value}"
 
     def due_in(self) -> float | None:
-        """Seconds until the next refresh is needed (``None``: the token does not expire)."""
+        """Seconds until the next refresh is needed (``None``: the token does not expire).
+
+        A lifetime shorter than ``refresh_before_s`` cannot be refreshed that early, so the
+        refresh is due at half the lifetime, and never more than once a second."""
         if self.expires_at is None:
             return None
-        return max(0.0, self.expires_at - self.spec.refresh_before_s - time.monotonic())
+        now = time.monotonic()
+        if self.lifetime is not None and self.lifetime < self.spec.refresh_before_s:
+            issued = self.issued_at if self.issued_at is not None else now
+            return max(0.0, issued + max(1.0, self.lifetime / 2) - now)
+        return max(0.0, self.expires_at - self.spec.refresh_before_s - now)
 
-    async def refresh(self) -> None:
+    async def refresh(self, identity: Identity | None = None) -> None:
         spec = self.spec
         try:
             if spec.provider == "command":
-                raw = await self._run_command()
+                raw = await self._run_command(identity)
             elif spec.provider == "request":
-                raw = await self._call_request()
+                raw = await self._call_request(identity)
             else:
                 raw = await self._call_python()
         except AuthError:
@@ -581,7 +726,9 @@ class TokenManager:
         token, lifetime = self._parse(raw)
         self.value = token
         ttl = lifetime if lifetime is not None else spec.ttl_s
-        self.expires_at = time.monotonic() + ttl if ttl else None
+        self.issued_at = time.monotonic()
+        self.lifetime = ttl
+        self.expires_at = self.issued_at + ttl if ttl else None
 
     def _parse(self, raw: Any) -> tuple[str, float | None]:
         spec = self.spec
@@ -605,14 +752,23 @@ class TokenManager:
             raise AuthError("the provider returned no usable token")
         if lifetime is not None and not math.isfinite(lifetime):
             lifetime = None
-        return token.strip(), lifetime
+        token = token.strip()
+        if lifetime is None:  # a JWT says when it expires
+            lifetime = _jwt_lifetime(token)
+        return token, lifetime
 
-    async def _run_command(self) -> str:
+    async def _run_command(self, identity: Identity | None = None) -> str:
+        env = None
+        if identity is not None:  # the command learns which identity it is fetching for
+            env = {**os.environ, "REDLINE_IDENTITY": identity.name}
+            for key, value in identity.fields.items():
+                env[f"REDLINE_IDENTITY_{key.upper()}"] = value
         proc = await asyncio.create_subprocess_exec(
             *self.spec.command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=env,
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), self.spec.timeout_s)
@@ -623,18 +779,20 @@ class TokenManager:
             raise AuthError(f"the command exited with status {proc.returncode}")
         return out.decode("utf-8", "replace").strip()
 
-    async def _call_request(self) -> Any:
+    async def _call_request(self, identity: Identity | None = None) -> Any:
         import httpx
 
         req = dict(self.spec.request)
         base = req.get("base_url") or self.base_url
-        kwargs: dict[str, Any] = {"headers": req.get("headers") or {}}
+        headers = {k: render_identity(v, identity) for k, v in (req.get("headers") or {}).items()}
+        kwargs: dict[str, Any] = {"headers": headers}
         if "json" in req:
-            kwargs["json"] = req["json"]
+            kwargs["json"] = _render_identity_json(req["json"], identity)
         elif req.get("body") is not None:
-            kwargs["content"] = str(req["body"]).encode()
+            kwargs["content"] = render_identity(str(req["body"]), identity).encode()
+        path = render_identity(req["path"], identity)
         async with httpx.AsyncClient(base_url=base, timeout=self.spec.timeout_s) as client:
-            response = await client.request(req["method"], req["path"], **kwargs)
+            response = await client.request(req["method"], path, **kwargs)
         if response.status_code >= 400:
             raise AuthError(f"the token endpoint answered HTTP {response.status_code}")
         return response.text

@@ -6459,6 +6459,33 @@ errors. The stored config masks command arguments and request credentials.
 `auth`, `identities`, `identities_file` and `data` can run a program or read a file, so they
 are accepted only from a scenario file, never from the UI or `POST api/runs`.
 
+A JWT is refreshed when its `exp` claim says so, even without `expires_extract`. A lifetime
+shorter than `refresh_before_s` is refreshed at half its length (at most once a second). The
+token is read when each request is sent, so a flow with long think time sends the current
+token at every step.
+
+**One token per identity.** With `identities` and `per_identity = true`, each identity fetches
+its own token the first time it sends, and refreshes it before it expires. An identity's
+values are its `fields` (from extra CSV columns or a JSON Lines `fields` object) and they can
+go into the token request as `{identity:field}`, in the path, headers and JSON body. A
+`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment.
+
+```toml
+identities_file = "users.csv"        # columns: name, username, password
+[auth]
+provider = "request"
+per_identity = true
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+expires_extract = "expires_in"
+max_concurrent_refresh = 4           # token requests in flight at once (1 to 64)
+fail_on_401_ratio = 0.5              # stop when this share of responses is 401 for 3 s; 0 turns it off
+```
+
+An identity must not set the token header itself (`Authorization` here): it is refused when
+the scenario is read. The guard counts only responses that the scenario did not expect to be
+401 (`expect_status`). The fields are masked in the stored config.
+
 ### Authentication
 
 Put credentials in `headers`. Do not commit tokens: read them from the environment in a

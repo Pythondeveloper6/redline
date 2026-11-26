@@ -12,6 +12,15 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Added
 
+- `[auth] per_identity = true` gives each identity its own token, fetched on its first send
+  and refreshed before it expires. Identities take extra `fields` (extra CSV columns or a
+  JSON Lines `fields` object) that the token request reads as `{identity:field}`; a command
+  reads `REDLINE_IDENTITY_<FIELD>`. `max_concurrent_refresh` bounds the token requests in
+  flight.
+- A JWT's `exp` claim sets the token lifetime when no `expires_extract` or `ttl_s` does.
+- `[auth] fail_on_401_ratio` (default 0.5) stops a run when most responses are 401 for three
+  seconds, with the error `credentials rejected`. Responses the scenario expects to be 401
+  are not counted; `0` turns the guard off.
 - Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
   `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
   An empty list ends the flow with error class `empty`.
@@ -20,6 +29,12 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- A token is read when each request is sent, not copied when the arrival starts. A flow with
+  long think time no longer sends a token that expired during its pauses.
+- A token with a lifetime shorter than `refresh_before_s` is refreshed at half its lifetime
+  (at most once a second) instead of every 0.5 s.
+- An identity's `Authorization` header no longer overrides the refreshed token; the scenario
+  is refused when an identity sets the token header.
 - The recording probe is built like a worker's request: scenario headers, the first
   identity, the `[auth]` token and one data row, and it can be a flow's first `GET` step
   when a scenario has no plain `GET`. Before, a scenario that needed a token or a

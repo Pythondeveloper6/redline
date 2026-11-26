@@ -365,6 +365,16 @@ def parse_scenario(
         raise ScenarioError("must be per_user or none", "cookies")
     sources = parse_data_sources(data.get("data"), base_dir)
     auth = parse_auth(data.get("auth"))
+    if auth is not None and auth.per_identity and not (identities or identities_file):
+        raise ScenarioError("needs identities: one token per identity", "auth.per_identity")
+    if auth is not None:
+        for i, ident in enumerate(identities):
+            names = (ident.get("headers") or {}).keys()
+            if any(h.lower() == auth.header.lower() for h in names):
+                raise ScenarioError(
+                    f"an identity must not set {auth.header}; the token header is set last",
+                    f"identities[{i}].headers",
+                )
 
     raw_requests = data.get("requests")
     raw_flows = data.get("flows")

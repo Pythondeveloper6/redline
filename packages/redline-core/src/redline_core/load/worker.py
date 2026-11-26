@@ -49,10 +49,12 @@ from .flows import (
 from .profile import arrival_offsets
 from .scenario import render_path
 from .variation import (
+    AuthError,
     DataFeed,
     DataSource,
     IdentityPicker,
     TokenManager,
+    TokenPool,
     identity_tag,
     load_identities,
     parse_auth,
@@ -182,6 +184,7 @@ class _Ctx:
     __slots__ = (
         "client",
         "headers",
+        "identity",
         "jar",
         "lookup",
         "observed_end",
@@ -195,6 +198,7 @@ class _Ctx:
         self.client: Any = None  # a session's own connection; ``None`` = the shared pool
         #: The cookies this arrival holds (``cookies = "per_user"``); empty otherwise.
         self.jar: dict[str, str] = {}
+        self.identity: Any = None  # the identity this arrival runs as, if any
         #: perf_counter time to take as the end of the latency (first byte of a held stream,
         #: the websocket handshake) instead of the end of the request; ``None`` = the end.
         self.observed_end: float | None = None
@@ -315,7 +319,17 @@ class _Worker:
             DataFeed(sources, self.k, self.n, rows=cfg.get("data_rows")) if sources else None
         )
         spec = parse_auth(cfg.get("auth"))
-        self.tokens = TokenManager(spec, cfg.get("base_url")) if spec else None
+        self.auth_spec = spec
+        # one token for everyone, or one per identity (``per_identity = true``)
+        self.tokens = (
+            TokenManager(spec, cfg.get("base_url")) if spec and not spec.per_identity else None
+        )
+        self.pool = (
+            TokenPool(spec, cfg.get("base_url"), identities) if spec and spec.per_identity else None
+        )
+        #: Responses seen, and 401 responses among them (for the credentials guard).
+        self.completed = 0
+        self.rejected = 0
         self.auth_error: str | None = None
 
     # ------------------------------------------------------------------ plumbing
@@ -445,38 +459,82 @@ class _Worker:
             self.t0 = time.perf_counter() + (start_at.value - time.time())
             watcher = asyncio.create_task(self._watch())
             flusher = asyncio.create_task(self._flusher())
-            refresher = asyncio.create_task(self._refresh_token()) if self.tokens else None
+            refresher = (
+                asyncio.create_task(self._refresh_token()) if self.tokens or self.pool else None
+            )
+            guard = (
+                asyncio.create_task(self._auth_guard())
+                if self.auth_spec and self.auth_spec.fail_on_401_ratio > 0
+                else None
+            )
             try:
                 await self._schedule()
                 await self._drain(float(cfg["timeout_s"]) + 2.0)
             finally:
                 watcher.cancel()
                 flusher.cancel()
-                if refresher is not None:
-                    refresher.cancel()
+                for task in (refresher, guard):
+                    if task is not None:
+                        task.cancel()
                 self.flush()
             if self.auth_error:
                 raise RuntimeError(self.auth_error)
 
     async def _refresh_token(self) -> None:
-        """Refresh before expiry, off the request path; two failures in a row stop the run."""
-        tokens = self.tokens
-        assert tokens is not None
+        """Refresh tokens before they expire, off the request path. Two failures in a row for
+        one token stop the run."""
         while not self.stopping:
-            wait = tokens.due_in()
-            if wait is None:
-                return
-            await asyncio.sleep(max(wait, 0.5))
+            await asyncio.sleep(0.5)
             for attempt in (1, 2):
                 try:
-                    await tokens.refresh()
+                    if self.pool is not None:
+                        await self.pool.refresh_due()
+                    elif self.tokens is not None:
+                        wait = self.tokens.due_in()
+                        if wait is not None and wait <= 0:
+                            await self.tokens.refresh()
                     break
                 except Exception as exc:
                     if attempt == 2:
-                        self.auth_error = f"token refresh failed: {exc}"
+                        reason = str(exc) if isinstance(exc, AuthError) else type(exc).__name__
+                        self.auth_error = f"token refresh failed: {reason}"
                         self.stopping = True
                         return
                     await asyncio.sleep(2.0)
+
+    async def _auth_guard(self) -> None:
+        """Stop the run when most responses are 401 for three seconds in a row: the
+        credentials are not accepted, so the run would only measure refusals."""
+        spec = self.auth_spec
+        assert spec is not None
+        bad = 0
+        last_done = last_rejected = 0
+        while not self.stopping:
+            await asyncio.sleep(1.0)
+            done = self.completed - last_done
+            rejected = self.rejected - last_rejected
+            last_done, last_rejected = self.completed, self.rejected
+            bad = bad + 1 if done >= 10 and rejected > spec.fail_on_401_ratio * done else 0
+            if bad >= 3:
+                self.auth_error = (
+                    "credentials rejected (HTTP 401): most responses were refused; check the "
+                    "scenario's credentials"
+                )
+                self.stopping = True
+                return
+
+    async def _auth_header(self, ctx: _Ctx) -> tuple[str, str] | None:
+        """The token header for this arrival, read now (not when the arrival started)."""
+        if self.pool is not None:
+            if ctx.identity is None:
+                return None
+            try:
+                return await asyncio.wait_for(
+                    self.pool.header(ctx.identity), self.pool.spec.timeout_s
+                )
+            except asyncio.TimeoutError:
+                raise AuthError("the identity's token was not ready in time") from None
+        return self.tokens.header() if self.tokens is not None else None
 
     async def _schedule(self) -> None:
         cfg = self.cfg
@@ -537,13 +595,10 @@ class _Worker:
         ctx.step = step
         ctx.lookup = self.feed.new_context(self.rng) if self.feed is not None else None
         ctx.headers = dict(self.headers)
-        if self.tokens is not None:
-            pair = self.tokens.header()
-            if pair:
-                ctx.headers[pair[0]] = pair[1]
         ctx.run_value = f"{self.run_header};step={step}"
         if self.picker is not None:
             identity = self.picker.pick(self.rng)
+            ctx.identity = identity
             ctx.headers.update(identity.request_headers())
             ctx.run_value += f";identity={identity_tag(identity.name)}"
             self._acc(step).identities[identity.name] += 1
@@ -567,6 +622,9 @@ class _Worker:
                     for k, v in req.get("headers", {}).items()
                 }
             )
+            pair = await self._auth_header(ctx)  # last: it wins over an identity's headers
+            if pair:
+                headers[pair[0]] = pair[1]
             headers["X-Redline-Run"] = ctx.run_value + flow_tag
             if ctx.jar:
                 headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in ctx.jar.items())
@@ -599,12 +657,17 @@ class _Worker:
             raise
         except ExtractError:
             return "extract", sent_at
+        except AuthError:
+            return "auth", sent_at
         except Exception as exc:
             return type(exc).__name__, sent_at
         if self.cookies == "per_user":
             _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
         status = response.status_code
         expect = req.get("expect_status")
+        self.completed += 1
+        if status == 401 and not (expect and 401 in expect):
+            self.rejected += 1
         if not (status in expect if expect else status < 400):
             return str(status), sent_at
         rules = req.get("expect") or ()
