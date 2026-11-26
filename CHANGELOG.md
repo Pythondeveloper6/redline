@@ -25,6 +25,13 @@ version is below `1.0` the public API may change between minor versions.
 - Store backends by URL scheme: a package registers a `redline.stores` entry point, and
   `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
 
+### Changed
+
+- SQL Server plan capture: the cleanup contract (the statements that are restored, when the
+  connection is invalidated, how a NULL permission answer reads) is covered by fake-driver tests.
+  No live SQL Server run has verified it yet, so the plan and catalog support stays
+  "Experimental" in the README.
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added
