@@ -6201,7 +6201,8 @@ Values from `{var:...}` and `{data:...}` are **URL-encoded** in the path and in 
 string: `a b/c` arrives as one path segment (`a%20b%2Fc`) and `a&b` as one query value. Write
 `{raw:var:name}` or `{raw:data:source.column}` to insert the value unchanged, for example
 `/files/{raw:var:path}` when the value is a path of its own. A path that is exactly one
-`{data:source.path}` placeholder (a whole path from a data file) is never encoded.
+`{data:source.path}` placeholder, or one after a single `/` (the form `load init --from-traces`
+wrote), is never encoded.
 Random placeholders are not encoded. Headers, JSON and raw bodies are never encoded.
 
 Any other `{...}` in a path is an **error**, so an OpenAPI path such as `/orders/{id}` can

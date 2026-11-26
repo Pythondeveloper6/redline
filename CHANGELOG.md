@@ -66,7 +66,8 @@ version is below `1.0` the public API may change between minor versions.
 - Load scenarios: values from `{var:...}` and `{data:...}` in a request path are URL-encoded
   (`/` and `?` inside a value stay in one segment; query values use `+`/`%` encoding). Use
   `{raw:var:name}` or `{raw:data:source.column}` for the old, unencoded insert. A path that
-  is exactly one `{data:source.path}` placeholder stays raw. Generated scenarios from
+  is exactly one `{data:source.path}` placeholder, or one after a single `/`, stays raw.
+  Generated scenarios from
   `load init --from-traces` use `{raw:data:...}`.
 - `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
   that SQLAlchemy opens on the driver unwrapped while an engine is instrumented, and

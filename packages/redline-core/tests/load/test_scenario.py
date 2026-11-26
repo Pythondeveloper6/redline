@@ -229,6 +229,8 @@ def test_whole_path_data_placeholder_stays_raw():
     assert got == "/api/v1/items/3"
     # inside a longer path the value is encoded
     assert render_path("/x/{data:paths.p}", rng, lambda s, c: "a/b") == "/x/a%2Fb"
+    # a leading slash and one placeholder: how 0.5.0b2 generated paths from traces
+    assert render_path("/{data:paths.p}", rng, lambda s, c: "items/3") == "/items/3"
 
 
 def test_random_placeholders_are_not_encoded():

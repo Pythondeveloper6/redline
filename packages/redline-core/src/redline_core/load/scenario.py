@@ -756,7 +756,7 @@ class _AnyVars(dict):  # type: ignore[type-arg]
         return "x"
 
 
-_WHOLE_DATA = re.compile(r"\{data:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\}")
+_WHOLE_DATA = re.compile(r"/?\{data:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\}")
 
 
 def render_path(
@@ -774,7 +774,7 @@ def render_path(
     Values from ``{var:...}`` and ``{data:...}`` are URL-encoded: ``/`` and ``?`` inside a
     path segment, and ``&``, ``=`` and ``+`` inside the query, stay part of one value. Write
     ``{raw:var:name}`` or ``{raw:data:source.column}`` to insert a value unchanged. A path
-    that is exactly one ``{data:...}`` placeholder (a whole path from a data file) is raw.
+    that is exactly one ``{data:...}`` placeholder, or one after a single ``/``, is raw.
     Random placeholders are never encoded.
     """
     if "{" not in path:
