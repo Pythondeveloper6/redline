@@ -553,3 +553,45 @@ def test_achieved_rate_counts_arrivals_and_request_rate_counts_requests():
     )  # fmt: skip
     assert step.achieved_rps == 5.0
     assert step.request_rps == 15.0
+
+
+# ------------------------------------------------------------------ sessions and slots
+def test_thinking_sessions_do_not_use_request_slots(shop):
+    _, url = shop
+    data = {
+        "name": "f",
+        "max_inflight": 5,
+        "flows": [
+            {"name": "s", "think_s": 1, "steps": [{"path": "/items"}, {"path": "/items/12"}]}
+        ],
+    }
+    result = run(url, data, rps=30, duration=2)
+    assert result.steps[0].dropped == 0  # about 30 sessions are open at once, all thinking
+    assert result.steps[0].arrivals > 20
+
+
+def test_sticky_scope_session_gives_each_arrival_its_own_identity(cookie_app):
+    state, url = cookie_app
+    data = {
+        "name": "i",
+        "identities": [{"name": f"u{n}", "cookies": {"sid": f"s{n}"}} for n in (1, 2, 3)],
+        "identity_mode": "sticky",
+        "sticky_scope": "session",
+        "requests": [{"path": "/plain"}],
+    }
+    run(url, data, rps=30, duration=2)
+    seen = {cookie for path, _, cookie in state.seen if path == "/plain"}
+    assert seen == {"sid=s1", "sid=s2", "sid=s3"}
+
+
+def test_sticky_scope_worker_keeps_one_identity_per_worker(cookie_app):
+    state, url = cookie_app
+    data = {
+        "name": "i",
+        "identities": [{"name": f"u{n}", "cookies": {"sid": f"s{n}"}} for n in (1, 2, 3)],
+        "identity_mode": "sticky",
+        "requests": [{"path": "/plain"}],
+    }
+    run(url, data, rps=30, duration=2)
+    seen = {cookie for path, _, cookie in state.seen if path == "/plain"}
+    assert len(seen) == 2  # run() uses two workers; each keeps the identity it started with

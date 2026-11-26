@@ -6156,7 +6156,9 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `profile` | constant 10 rps for 30 s | See [Profiles](#profiles) |
 | `workers` | min(CPUs, 8) | Worker **processes** |
 | `connections` | `64` | Keep-alive connections per worker |
-| `max_inflight` | `1000` | In-flight cap per worker; arrivals beyond it are counted `dropped` |
+| `max_inflight` | `1000` | In-flight cap per worker for plain requests; arrivals beyond it are counted `dropped`. Flows are capped by `max_sessions` instead |
+| `max_sessions` | `10000` | Flows (sessions) open at once per worker. A thinking session holds a session, not a request slot |
+| `sticky_scope` | `"worker"` | With `identity_mode = "sticky"`: `"worker"` gives each worker process one identity; `"session"` gives each arrival the next identity in turn |
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
 | `ui_url` | config `mount_path`, else `/_redline` | Where the Redline UI is mounted (path on `base_url`'s host, or a full URL); only used for the printed link |
 | `identities`, `identities_file`, `identity_mode` | none | Many users instead of one: see [Identities](#identities) |
@@ -6407,7 +6409,9 @@ scenario `headers`, then the identity's, then the request's own.
 
 `round_robin` cycles through every identity (all workers together visit them in order),
 `random` picks with the scenario `seed`, and `sticky` gives each worker process one fixed
-identity (one virtual user per process).
+identity (one virtual user per process). With `sticky_scope = "session"` each arrival takes
+the next identity in turn instead, so a flow keeps one identity for all its steps and the
+identities are spread over the sessions.
 
 Only the identity **name** is ever recorded: as the `identity` tag on the app's traces
 (filter with `tag=identity:alice`), and as per-identity request counts in the run summary.

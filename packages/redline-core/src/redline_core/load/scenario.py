@@ -76,6 +76,8 @@ METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_CONNECTIONS = 64
 DEFAULT_MAX_INFLIGHT = 1_000
+#: Flows open per worker at once (a thinking session holds a session, not a request slot).
+DEFAULT_MAX_SESSIONS = 10_000
 MAX_WORKERS = 256
 MAX_CONNECTIONS = 10_000
 MAX_INFLIGHT = 100_000
@@ -91,6 +93,8 @@ _SCENARIO_KEYS = {
     "workers",
     "connections",
     "max_inflight",
+    "max_sessions",
+    "sticky_scope",
     "seed",
     "ui_url",
     "identities",
@@ -222,6 +226,11 @@ class Scenario:
     workers: int | None = None
     connections: int = DEFAULT_CONNECTIONS
     max_inflight: int = DEFAULT_MAX_INFLIGHT
+    #: Flows (sessions with think time) open per worker at once; they do not use max_inflight.
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    #: ``worker``: a sticky identity is one per worker process (the old meaning); ``session``:
+    #: sticky means one identity per arrival, the next one in turn.
+    sticky_scope: str = "worker"
     seed: int | None = None
     #: Where the Redline UI is mounted (a path on ``base_url`` or an absolute URL); only
     #: used for the link ``redline load`` prints.
@@ -260,6 +269,10 @@ class Scenario:
             "connections": self.connections,
             "max_inflight": self.max_inflight,
         }
+        if self.max_sessions != DEFAULT_MAX_SESSIONS:
+            out["max_sessions"] = self.max_sessions
+        if self.sticky_scope != "worker":
+            out["sticky_scope"] = self.sticky_scope
         if self.workers is not None:
             out["workers"] = self.workers
         if self.seed is not None:
@@ -410,6 +423,13 @@ def parse_scenario(
         _int(data.get("max_inflight"), "max_inflight", minimum=1, maximum=MAX_INFLIGHT)
         or DEFAULT_MAX_INFLIGHT
     )
+    max_sessions = (
+        _int(data.get("max_sessions"), "max_sessions", minimum=1, maximum=MAX_INFLIGHT)
+        or DEFAULT_MAX_SESSIONS
+    )
+    sticky_scope = data.get("sticky_scope", "worker")
+    if sticky_scope not in ("worker", "session"):
+        raise ScenarioError("must be worker or session", "sticky_scope")
     seed = data.get("seed")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise ScenarioError(f"must be an integer (got {seed!r})", "seed")
@@ -427,6 +447,8 @@ def parse_scenario(
         workers=workers,
         connections=connections,
         max_inflight=max_inflight,
+        max_sessions=max_sessions,
+        sticky_scope=sticky_scope,
         seed=seed,
         ui_url=ui_url,
         source=source,

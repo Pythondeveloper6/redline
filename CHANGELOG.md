@@ -12,6 +12,11 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Added
 
+- `max_sessions` (default 10000) caps the flows open per worker. Thinking sessions no longer
+  use `max_inflight`, so a long think time does not drop arrivals at the request cap.
+- `sticky_scope = "session"`: with `identity_mode = "sticky"`, each arrival takes the next
+  identity in turn. The default `"worker"` keeps the old meaning (one identity per worker
+  process).
 - `[auth] per_identity = true` gives each identity its own token, fetched on its first send
   and refreshed before it expires. Identities take extra `fields` (extra CSV columns or a
   JSON Lines `fields` object) that the token request reads as `{identity:field}`; a command
@@ -47,6 +52,7 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Changed
 
+- `max_inflight` counts plain requests on the wire. Flows are limited by `max_sessions`.
 - For scenarios with flows, a step's latency and counts are per request. Before, each step
   recorded the whole journey, so a step's p95 included its flow's think time. A request is
   timed from its own start, and `sent`, `ok` and `err` count requests. A flow is one arrival:

@@ -541,6 +541,8 @@ class _Engine:
             "identities": [dict(i) for i in sc.identities],
             "identities_file": sc.identities_file,
             "identity_mode": sc.identity_mode,
+            "sticky_scope": sc.sticky_scope,
+            "max_sessions": sc.max_sessions,
             "cookies": sc.cookies,
             "data": [d.to_dict() for d in sc.data],
             "auth": sc.auth.to_dict() if sc.auth else None,

@@ -47,7 +47,7 @@ from .flows import (
     run_extract,
 )
 from .profile import arrival_offsets
-from .scenario import render_path
+from .scenario import DEFAULT_MAX_SESSIONS, render_path
 from .variation import (
     AuthError,
     DataFeed,
@@ -307,7 +307,9 @@ class _Worker:
         self.run_header = cfg["run_id"]
         self.window: dict[int, _Acc] = {}
         self.inflight_by_step: Counter[int] = Counter()
-        self.inflight = 0
+        self.inflight = 0  # plain requests on this worker, against max_inflight
+        self.sessions = 0  # flows open on this worker, against max_sessions
+        self.max_sessions = int(cfg.get("max_sessions") or DEFAULT_MAX_SESSIONS)
         self.closed: dict[int, tuple[float, bool]] = {}
         self.done_sent: set[int] = set()
         self.tasks: set[asyncio.Task[None]] = set()
@@ -318,7 +320,13 @@ class _Worker:
             cfg.get("identities") or (), cfg.get("identities_file"), cfg.get("base_dir")
         )
         self.picker = (
-            IdentityPicker(identities, cfg.get("identity_mode", "round_robin"), self.k, self.n)
+            IdentityPicker(
+                identities,
+                cfg.get("identity_mode", "round_robin"),
+                self.k,
+                self.n,
+                cfg.get("sticky_scope", "worker"),
+            )
             if identities
             else None
         )
@@ -565,19 +573,24 @@ class _Worker:
                 if self.crash_after is not None and at - self.t0 >= self.crash_after:
                     os._exit(3)  # test hook: simulate a hard crash
                 acc = self._acc(index)
-                if self.inflight >= max_inflight:
-                    acc.dropped += 1
-                    continue
-                acc.arrivals += 1
-                self.inflight += 1
-                self.inflight_by_step[index] += 1
                 item = (
                     self.items[0]
                     if len(self.items) == 1
                     else self.rng.choices(self.items, self.weights)[0]
                 )
-                if item[0] == "req":  # a flow counts its requests as it runs them
-                    acc.sent += 1
+                if item[0] == "req":
+                    if self.inflight >= max_inflight:
+                        acc.dropped += 1
+                        continue
+                    self.inflight += 1
+                    acc.sent += 1  # a flow counts its requests as it runs them
+                elif self.sessions >= self.max_sessions:
+                    acc.dropped += 1  # a thinking session holds a session, not a request slot
+                    continue
+                else:
+                    self.sessions += 1
+                acc.arrivals += 1
+                self.inflight_by_step[index] += 1
                 task = asyncio.create_task(self._one(at, index, item))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
@@ -848,7 +861,10 @@ class _Worker:
                 else:
                     acc.errors += 1
                     acc.breakdown[failure or "Error"] += 1
-            self.inflight -= 1
+            if kind == "req":
+                self.inflight -= 1
+            else:
+                self.sessions -= 1
             self.inflight_by_step[step] -= 1
             self._maybe_done(step)
 

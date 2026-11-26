@@ -271,19 +271,29 @@ def load_identities(
 class IdentityPicker:
     """Chooses an identity per request: the same union order across all workers."""
 
-    def __init__(self, identities: Sequence[Identity], mode: str, worker: int, workers: int):
+    def __init__(
+        self,
+        identities: Sequence[Identity],
+        mode: str,
+        worker: int,
+        workers: int,
+        sticky_scope: str = "worker",
+    ):
         self.identities = list(identities)
         self.mode = mode
         self.worker = worker
         self.workers = max(1, workers)
+        self.sticky_scope = sticky_scope
         self._n = 0
 
     def pick(self, rng: random.Random) -> Identity:
         ids = self.identities
         if self.mode == "random":
             return rng.choice(ids)
-        if self.mode == "sticky":  # one identity per worker (one virtual user per process)
+        if self.mode == "sticky" and self.sticky_scope == "worker":
+            # one identity per worker process (one virtual user per process)
             return ids[self.worker % len(ids)]
+        # sticky with session scope: the next identity in turn for each arrival
         index = (self.worker + self._n * self.workers) % len(ids)
         self._n += 1
         return ids[index]
