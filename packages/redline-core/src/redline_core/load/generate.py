@@ -343,7 +343,7 @@ def from_traces(
                 _write_paths_csv(Path(data_dir) / file_name, seen)
                 ref = (data_ref_dir or data_dir).rstrip("/\\")
                 data_sources.append({"name": source, "file": f"{ref}/{file_name}", "pick": "zipf"})
-                path = "/{data:" + source + ".path}"
+                path = "/{raw:data:" + source + ".path}"
         requests.append(
             {
                 "name": f"{method} {route}",

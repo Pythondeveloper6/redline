@@ -380,7 +380,7 @@ def test_load_init_writes_data_files_and_identity_keys(tmp_path, capsys):
     assert code == 0
     text = out.read_text()
     assert "[[data]]" in text and 'pick = "zipf"' in text
-    assert "{data:ep1.path}" in text
+    assert "/{raw:data:ep1.path}" in text
     assert 'identities_file = "users.csv"' in text and 'identity_mode = "random"' in text
     rows = (tmp_path / "data" / "ep1.csv").read_text().split()
     assert rows[0] == "path" and len(rows) == 4  # header + 3 distinct paths

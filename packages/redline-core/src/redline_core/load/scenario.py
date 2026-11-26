@@ -50,6 +50,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from .profile import Profile, ScenarioError, _unknown, parse_duration, parse_profile
 from .variation import (
@@ -713,6 +714,9 @@ class _AnyVars(dict):  # type: ignore[type-arg]
         return "x"
 
 
+_WHOLE_DATA = re.compile(r"\{data:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\}")
+
+
 def render_path(
     path: str,
     rng: random.Random,
@@ -724,40 +728,69 @@ def render_path(
 
     ``{var:name}`` reads a variable extracted by an earlier step of a flow (``variables``).
     Raises ``ValueError`` for anything else in braces.
+
+    Values from ``{var:...}`` and ``{data:...}`` are URL-encoded: ``/`` and ``?`` inside a
+    path segment, and ``&``, ``=`` and ``+`` inside the query, stay part of one value. Write
+    ``{raw:var:name}`` or ``{raw:data:source.column}`` to insert a value unchanged. A path
+    that is exactly one ``{data:...}`` placeholder (a whole path from a data file) is raw.
+    Random placeholders are never encoded.
     """
     if "{" not in path:
         return path
+    whole_raw = _WHOLE_DATA.fullmatch(path) is not None
+    head, sep, query = path.partition("?")
 
-    def sub(m: re.Match[str]) -> str:
-        token = m.group(1).strip()
-        if token.startswith("var:"):
-            if variables is None:
-                raise ValueError("{var:...} can only be used in the steps of a flow")
-            name = token[4:]
-            if name not in variables:
-                from .flows import ExtractError
+    def expander(quote_value: Callable[[str], str]) -> Callable[[re.Match[str]], str]:
+        def sub(m: re.Match[str]) -> str:
+            token = m.group(1).strip()
+            raw = whole_raw or token.startswith("raw:")
+            if token.startswith("raw:"):
+                token = token[4:]
+            value = _expand_placeholder(token, rng, data, variables)
+            if raw or not (token.startswith("var:") or token.startswith("data:")):
+                return value
+            return quote_value(value)
 
-                raise ExtractError(f"variable {name!r} was not extracted")
-            return variables[name]
-        if token.startswith("data:"):
-            ref = re.fullmatch(r"data:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", token)
-            if ref is None or data is None:
-                raise ValueError(f"bad placeholder {{{token}}}; use {{data:source.column}}")
-            return data(ref.group(1), ref.group(2))
-        if token == "uuid":
-            return uuid.UUID(int=rng.getrandbits(128), version=4).hex
-        im = _RANDOM_INT.match(token)
-        if im:
-            lo, hi = int(im.group(1)), int(im.group(2))
-            if hi < lo:
-                raise ValueError(f"placeholder {{{token}}}: B must be ≥ A")
-            return str(rng.randint(lo, hi))
-        cm = _RANDOM_CHOICE.match(token)
-        if cm:
-            return rng.choice(cm.group(1).split("|"))
-        raise ValueError(
-            f"unknown placeholder {{{token}}}; use a concrete value or "
-            "{random_int:A:B}, {random_choice:a|b} or {uuid}"
-        )
+        return sub
 
-    return _PLACEHOLDER.sub(sub, path)
+    out = _PLACEHOLDER.sub(expander(lambda v: quote(v, safe="")), head)
+    if sep:
+        out += "?" + _PLACEHOLDER.sub(expander(lambda v: quote_plus(v, safe="")), query)
+    return out
+
+
+def _expand_placeholder(
+    token: str,
+    rng: random.Random,
+    data: Callable[[str, str], str] | None,
+    variables: Mapping[str, str] | None,
+) -> str:
+    if token.startswith("var:"):
+        if variables is None:
+            raise ValueError("{var:...} can only be used in the steps of a flow")
+        name = token[4:]
+        if name not in variables:
+            from .flows import ExtractError
+
+            raise ExtractError(f"variable {name!r} was not extracted")
+        return variables[name]
+    if token.startswith("data:"):
+        ref = re.fullmatch(r"data:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", token)
+        if ref is None or data is None:
+            raise ValueError(f"bad placeholder {{{token}}}; use {{data:source.column}}")
+        return data(ref.group(1), ref.group(2))
+    if token == "uuid":
+        return uuid.UUID(int=rng.getrandbits(128), version=4).hex
+    im = _RANDOM_INT.match(token)
+    if im:
+        lo, hi = int(im.group(1)), int(im.group(2))
+        if hi < lo:
+            raise ValueError(f"placeholder {{{token}}}: B must be ≥ A")
+        return str(rng.randint(lo, hi))
+    cm = _RANDOM_CHOICE.match(token)
+    if cm:
+        return rng.choice(cm.group(1).split("|"))
+    raise ValueError(
+        f"unknown placeholder {{{token}}}; use a concrete value or "
+        "{random_int:A:B}, {random_choice:a|b} or {uuid}"
+    )

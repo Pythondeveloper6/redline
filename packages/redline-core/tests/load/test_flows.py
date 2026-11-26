@@ -286,3 +286,80 @@ def test_the_cli_prints_each_flow_and_step(shop, capsys, tmp_path):
     assert (
         "flow browse: ran" in out and "1. GET /items:" in out and "2. GET /items/{var:id}:" in out
     )
+
+
+# ------------------------------------------------------------------ fan-out, pick, json_count
+def test_pick_random_spreads_over_the_list_and_is_seeded():
+    import random
+
+    items = {"items": [{"id": n} for n in range(100)]}
+    body = json.dumps(items).encode()
+    specs = parse_extract({"id": {"json": "$.items[*].id", "pick": "random"}}, "e")
+
+    def draws(seed):
+        rng = random.Random(seed)
+        return [run_extract(specs, {}, body, rng)["id"] for _ in range(500)]
+
+    first = draws(7)
+    assert len(set(first)) >= 50
+    assert draws(7) == first  # same seed, same sequence
+    assert draws(8) != first
+
+
+def test_pick_first_is_the_default_and_last_is_the_end_of_the_list():
+    body = json.dumps({"items": [{"id": 1}, {"id": 2}, {"id": 3}]}).encode()
+    default = parse_extract({"id": "$.items[*].id"}, "e")
+    last = parse_extract({"id": {"json": "$.items[*].id", "pick": "last"}}, "e")
+    assert run_extract(default, {}, body)["id"] == "1"
+    assert run_extract(last, {}, body)["id"] == "3"
+
+
+def test_pick_random_needs_a_list_path():
+    with pytest.raises(ScenarioError, match="pick"):
+        parse_extract({"id": {"json": "$.items[0].id", "pick": "random"}}, "e")
+    with pytest.raises(ScenarioError, match="pick"):
+        parse_extract({"id": {"json": "$.items[*].id", "pick": "middle"}}, "e")
+
+
+def test_json_count_rule():
+    body = json.dumps({"items": [1, 2]}).encode()
+    at_least = parse_expect({"json_count": "$.items[*]", "min": 1}, "e")
+    assert check_expect(at_least, {}, body) is None
+    assert check_expect(parse_expect({"json_count": "$.items[*]", "min": 3}, "e"), {}, body)
+    assert check_expect(parse_expect({"json_count": "$.items[*]", "max": 1}, "e"), {}, body)
+    assert check_expect(parse_expect({"json_count": "$.none[*]", "min": 1}, "e"), {}, body)
+    with pytest.raises(ScenarioError):
+        parse_expect({"json_count": "$.items[*]"}, "e")  # needs min or max
+    with pytest.raises(ScenarioError):
+        parse_expect({"json": "$.items", "min": 1}, "e")  # min is for json_count only
+
+
+def test_an_empty_list_ends_the_flow_as_empty(shop):
+    _, url = shop
+    data = {
+        "name": "f",
+        "flows": [
+            {
+                "steps": [
+                    {"path": "/empty", "extract": {"id": "$.items[*].id"}},
+                    {"path": "/x/{var:id}"},
+                ]
+            }
+        ],
+    }
+    result = run(url, data, rps=10, duration=2)
+    assert set(result.steps[0].error_breakdown) == {"empty"}
+
+
+def test_a_random_pick_reaches_more_than_one_item(shop):
+    state, url = shop
+    pick = {"json": "$.items[*].id", "pick": "random"}
+    data = {
+        "name": "f",
+        "flows": [
+            {"steps": [{"path": "/items", "extract": {"id": pick}}, {"path": "/items/{var:id}"}]}
+        ],
+    }
+    run(url, data, rps=60, duration=2)
+    opened = {p for p, _ in state.requests if p.startswith("/items/")}
+    assert len(opened) >= 2

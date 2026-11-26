@@ -37,7 +37,14 @@ from collections import Counter
 from typing import Any
 
 from ..histogram import Histogram
-from .flows import ExtractError, check_expect, render_vars, render_vars_value, run_extract
+from .flows import (
+    EmptyError,
+    ExtractError,
+    check_expect,
+    render_vars,
+    render_vars_value,
+    run_extract,
+)
 from .profile import arrival_offsets
 from .scenario import render_path
 from .variation import (
@@ -483,8 +490,8 @@ class _Worker:
         self, req: dict[str, Any], ctx: _Ctx, flow_tag: str = ""
     ) -> tuple[str | None, float | None]:
         """Send one request. Returns ``(failure, sent_at)``: ``failure`` is ``None`` for a
-        success, else the error class (a status code, an exception name, ``assertion`` or
-        ``extract``)."""
+        success, else the error class (a status code, an exception name, ``assertion``,
+        ``extract`` or ``empty``)."""
         sent_at: float | None = None
         try:
             lookup, variables = ctx.lookup, ctx.variables
@@ -539,7 +546,11 @@ class _Worker:
         specs = req.get("extract")
         if specs:
             try:
-                ctx.variables.update(run_extract(specs, response.headers, response.content))
+                ctx.variables.update(
+                    run_extract(specs, response.headers, response.content, self.rng)
+                )
+            except EmptyError:
+                return "empty", sent_at
             except ExtractError:
                 return "extract", sent_at
         return None, sent_at

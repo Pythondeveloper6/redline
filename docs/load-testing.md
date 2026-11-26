@@ -337,8 +337,15 @@ Rendered separately for every request:
 | `{random_int:A:B}` | a random integer from A to B, inclusive |
 | `{random_choice:a\|b\|c}` | one of the listed values |
 | `{uuid}` | a fresh random UUID (32 hex digits, no dashes) |
-
 | `{data:source.column}` | a value from a [data feed](#data-feeds); also works in headers, JSON and raw bodies |
+| `{var:name}` | a value extracted by an earlier step of a [flow](#flows) |
+
+Values from `{var:...}` and `{data:...}` are **URL-encoded** in the path and in the query
+string: `a b/c` arrives as one path segment (`a%20b%2Fc`) and `a&b` as one query value. Write
+`{raw:var:name}` or `{raw:data:source.column}` to insert the value unchanged, for example
+`/files/{raw:var:path}` when the value is a path of its own. A path that is exactly one
+`{data:source.path}` placeholder (a whole path from a data file) is never encoded.
+Random placeholders are not encoded. Headers, JSON and raw bodies are never encoded.
 
 Any other `{...}` in a path is an **error**, so an OpenAPI path such as `/orders/{id}` can
 never be sent by accident.
@@ -358,11 +365,18 @@ weight = 3
 path = "/items"
 extract = { id = "$.items[0].id" }          # a JSON path (shorthand), or ...
 # extract = { tok = { header = "X-Next" }, n = { regex = "id=(\\d+)", group = 1 } }
+# extract = { id = { json = "$.items[*].id", pick = "random" } }   # one of many; see below
 
 [[flows.steps]]
 path = "/items/{var:id}"                    # {var:name} works in the path, headers, JSON and body
 expect = [{ json = "$.name" }]
 ```
+
+A JSON path with `[*]` reads every item of a list, and `pick` chooses one: `first` (the
+default), `last` or `random`. `random` draws from the worker's seeded generator, so a `seed`
+reproduces the run. Use it so that sessions open different items instead of all the same
+one: the list step extracts `$.items[*].id` with `pick = "random"` and the detail step
+requests `/items/{var:id}`. An empty list ends the flow with error class `empty`.
 
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
 measured from its scheduled start to the end of its last step, and each step has its own
@@ -408,6 +422,7 @@ by default those count as successes. Add `expect` to a request (one rule or a li
 |---|---|
 | `{ json = "$.items[0].id" }` | the JSON path exists (`exists = false` to require it absent) |
 | `{ json = "$.status", equals = "ok" }` | the value equals this |
+| `{ json_count = "$.items[*]", min = 1 }` | the list has at least `min` items (`max` sets an upper bound; either or both) |
 | `{ contains = "text" }` / `{ not_contains = "text" }` | the body does / does not contain it |
 | `{ min_bytes = 200 }` | the body is at least this large |
 | `{ header = "Content-Type", contains = "json" }` | the header exists (and `equals` / `contains` match) |

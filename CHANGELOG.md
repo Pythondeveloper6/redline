@@ -10,8 +10,21 @@ version is below `1.0` the public API may change between minor versions.
 
 ## Unreleased
 
+### Added
+
+- Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
+  `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
+  An empty list ends the flow with error class `empty`.
+- The `json_count` response check: `{ json_count = "$.items[*]", min = 1 }` (with `min`,
+  `max` or both) fails a response whose list is too short or too long (`assertion`).
+
 ### Changed
 
+- Load scenarios: values from `{var:...}` and `{data:...}` in a request path are URL-encoded
+  (`/` and `?` inside a value stay in one segment; query values use `+`/`%` encoding). Use
+  `{raw:var:name}` or `{raw:data:source.column}` for the old, unencoded insert. A path that
+  is exactly one `{data:source.path}` placeholder stays raw. Generated scenarios from
+  `load init --from-traces` use `{raw:data:...}`.
 - `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
   that SQLAlchemy opens on the driver unwrapped while an engine is instrumented, and
   `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
