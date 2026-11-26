@@ -5,6 +5,7 @@ import types
 
 from sqlalchemy import create_engine, text
 
+from redline_core.contrib._rawcursor import RawCursor
 from redline_core.contrib.dbapi import instrument_dbapi, uninstrument_dbapi
 from redline_core.contrib.sqlalchemy import instrument_engine
 
@@ -111,3 +112,73 @@ def test_instrument_dbapi_records_direct_driver_use(tracer, tmp_path):
     assert spans[0].data["vendor"] == "sqlite"
     uninstrument_dbapi(module)
     assert module.connect is sqlite3.connect
+
+
+class _PositionalDriverCursor:
+    """Driver whose execute takes parameters as positional arguments (DB-API style)."""
+
+    def __init__(self):
+        self.calls = []
+        self.rowcount = -1
+
+    def execute(self, sql, *params):
+        self.calls.append((sql, params))
+        return self
+
+    def executemany(self, sql, *params):
+        self.calls.append((sql, params))
+        return self
+
+    def callproc(self, name, *params):
+        self.calls.append((name, params))
+        return params
+
+
+def test_none_parameter_is_forwarded_as_the_only_argument():
+    driver = _PositionalDriverCursor()
+    cur = RawCursor(driver, "sqlite", "default")
+    cur.execute("INSERT INTO t VALUES (?)", None)
+    assert driver.calls == [("INSERT INTO t VALUES (?)", (None,))]
+
+
+def test_none_leading_parameter_is_forwarded_with_later_arguments():
+    driver = _PositionalDriverCursor()
+    cur = RawCursor(driver, "sqlite", "default")
+    cur.execute("INSERT INTO t VALUES (?, ?)", None, 5)
+    assert driver.calls == [("INSERT INTO t VALUES (?, ?)", (None, 5))]
+
+
+def test_no_parameters_are_forwarded_as_no_parameters():
+    driver = _PositionalDriverCursor()
+    cur = RawCursor(driver, "sqlite", "default")
+    cur.execute("SELECT 1")
+    assert driver.calls == [("SELECT 1", ())]
+
+
+def test_all_positional_parameters_are_forwarded_and_recorded(tracer):
+    driver = _PositionalDriverCursor()
+    cur = RawCursor(driver, "sqlite", "default")
+    b = tracer.start()
+    cur.execute("INSERT INTO t VALUES (?, ?)", 1, "x")
+    spans = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert driver.calls == [("INSERT INTO t VALUES (?, ?)", (1, "x"))]
+    assert spans[0].data["params"] == [1, "x"] or spans[0].data["params"] == (1, "x")
+
+
+def test_keyword_arguments_are_forwarded_unchanged():
+    class KwDriver(_PositionalDriverCursor):
+        def execute(self, sql, parameters=None, *, timeout=None):
+            self.calls.append((sql, parameters, timeout))
+            return self
+
+    driver = KwDriver()
+    cur = RawCursor(driver, "sqlite", "default")
+    cur.execute("SELECT ?", parameters=[1], timeout=3)
+    assert driver.calls == [("SELECT ?", [1], 3)]
+
+
+def test_callproc_forwards_none_parameter():
+    driver = _PositionalDriverCursor()
+    cur = RawCursor(driver, "sqlite", "default")
+    cur.callproc("proc", None)
+    assert driver.calls == [("proc", (None,))]

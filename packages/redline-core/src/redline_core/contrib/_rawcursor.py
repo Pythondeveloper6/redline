@@ -78,6 +78,15 @@ def _record(
     return span
 
 
+def _recorded_params(args: tuple, kw: dict) -> Any:
+    """What to record for the arguments of one call. Only reads them; never changes them."""
+    if not args:
+        return kw.get("parameters", kw.get("params"))
+    if len(args) == 1:
+        return args[0]
+    return args
+
+
 class RawCursor:
     """Cursor proxy that records ``execute``, ``executemany`` and ``callproc``."""
 
@@ -108,15 +117,14 @@ class RawCursor:
     def __exit__(self, *exc: Any) -> Any:
         return self._cursor.__exit__(*exc)
 
-    def _run(self, method: str, sql: Any, params: Any, args: tuple, kw: dict, many: bool) -> Any:
+    def _run(self, method: str, sql: Any, args: tuple, kw: dict, many: bool) -> Any:
         call = getattr(self._cursor, method)
-        has_params = params is not _MISSING
         if current() is None:
-            return call(sql, params, *args, **kw) if has_params else call(sql, *args, **kw)
+            return call(sql, *args, **kw)
         start = _perf()
         error: BaseException | None = None
         try:
-            return call(sql, params, *args, **kw) if has_params else call(sql, *args, **kw)
+            return call(sql, *args, **kw)
         except BaseException as exc:
             error = exc
             raise
@@ -127,7 +135,7 @@ class RawCursor:
                     self._vendor,
                     self._alias,
                     _text(sql),
-                    None if not has_params else params,
+                    _recorded_params(args, kw),
                     start,
                     many=many,
                     error=error,
@@ -136,24 +144,22 @@ class RawCursor:
             except Exception:  # recording must never break the application's query
                 pass
 
-    def execute(self, sql: Any, params: Any = None, *args: Any, **kw: Any) -> Any:
-        result = self._run(
-            "execute", sql, params if params is not None else _MISSING, args, kw, False
-        )
+    def execute(self, sql: Any, *args: Any, **kw: Any) -> Any:
+        result = self._run("execute", sql, args, kw, False)
         return self if result is self._cursor else result
 
-    def executemany(self, sql: Any, params: Any, *args: Any, **kw: Any) -> Any:
-        result = self._run("executemany", sql, params, args, kw, True)
+    def executemany(self, sql: Any, *args: Any, **kw: Any) -> Any:
+        result = self._run("executemany", sql, args, kw, True)
         return self if result is self._cursor else result
 
-    def callproc(self, name: str, params: Any = None, *args: Any, **kw: Any) -> Any:
+    def callproc(self, name: str, *args: Any, **kw: Any) -> Any:
         call = self._cursor.callproc
         if current() is None:
-            return call(name, params, *args, **kw) if params is not None else call(name)
+            return call(name, *args, **kw)
         start = _perf()
         error: BaseException | None = None
         try:
-            return call(name, params, *args, **kw) if params is not None else call(name)
+            return call(name, *args, **kw)
         except BaseException as exc:
             error = exc
             raise
@@ -164,7 +170,7 @@ class RawCursor:
                     self._vendor,
                     self._alias,
                     f"CALL {name}",
-                    params,
+                    _recorded_params(args, kw),
                     start,
                     many=False,
                     error=error,
@@ -187,13 +193,6 @@ class RawCursor:
                     )
                 except Exception:
                     pass
-
-
-class _Missing:
-    __slots__ = ()
-
-
-_MISSING: Any = _Missing()
 
 
 class RawConnection:
