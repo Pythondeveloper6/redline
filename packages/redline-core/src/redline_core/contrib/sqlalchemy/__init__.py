@@ -30,6 +30,7 @@ except ImportError:  # no greenlet: sync-only install (e.g. a Flask app), so no 
 
 from redline_core import record_query
 from redline_core.blocking import note_sync_call
+from redline_core.contrib._callers import engine_executing
 from redline_core.contrib._rawcursor import wrap_connection
 from redline_core.recorder import _capture_failure, current, record_span
 from redline_core.transactions import begin_transaction, end_transaction
@@ -274,9 +275,11 @@ def _install_engine(sync_engine, alias, *, _auto=False):
             setattr(context, _ATTR, _perf())
             context._redline_owner = builder.id
             context._redline_alias, context._redline_auto = binding
+            _begin_engine_statement(context)
 
     @_observer
     def after(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool):
+        _end_engine_statement(context)
         start = getattr(context, _ATTR, None) if context is not None else None
         if start is None:
             return
@@ -318,6 +321,7 @@ def _install_engine(sync_engine, alias, *, _auto=False):
     @_observer
     def failed(exc_context: Any):
         context = exc_context.execution_context
+        _end_engine_statement(context)
         start = getattr(context, _ATTR, None) if context is not None else None
         builder = current()
         if (
@@ -477,6 +481,25 @@ def _instrument_pool(sync_engine: Engine, alias: str) -> None:
         return dbapi_conn
 
     sync_engine.raw_connection = raw_connection  # type: ignore[method-assign]
+
+
+def _begin_engine_statement(context: Any) -> None:
+    """Mark the context as inside an engine statement until ``after``/``failed`` ends it."""
+    try:
+        context._redline_exec_token = engine_executing.set(True)
+    except Exception:
+        pass
+
+
+def _end_engine_statement(context: Any) -> None:
+    token = getattr(context, "_redline_exec_token", None)
+    if token is None:
+        return
+    try:
+        context._redline_exec_token = None
+        engine_executing.reset(token)
+    except Exception:
+        pass
 
 
 def _called_by_sqlalchemy(frame: Any) -> bool:

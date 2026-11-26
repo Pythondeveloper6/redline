@@ -10,11 +10,21 @@ version is below `1.0` the public API may change between minor versions.
 
 ## Unreleased
 
+### Changed
+
+- `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
+  that SQLAlchemy opens on the driver unwrapped while an engine is instrumented, and
+  `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
+  engine is executing, so an application that uses an engine and direct connections on one
+  driver gets each statement recorded once.
+
 ### Fixed
 
 - The raw-cursor proxy forwards `execute`, `executemany` and `callproc` arguments exactly as
   the application passed them. A `None` parameter is no longer dropped, and positional
   parameters after the first are no longer lost. Recording still reads the same values.
+- SQL that an application ran through a direct driver connection was recorded twice when an
+  engine on the same driver was also instrumented.
 
 ## 0.5.0b2 (2026-11-26)
 

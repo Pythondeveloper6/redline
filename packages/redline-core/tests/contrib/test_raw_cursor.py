@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gc
 import sqlite3
 import types
+from sqlite3 import dbapi2
 
 from sqlalchemy import create_engine, text
 
@@ -182,3 +184,73 @@ def test_callproc_forwards_none_parameter():
     cur = RawCursor(driver, "sqlite", "default")
     cur.callproc("proc", None)
     assert driver.calls == [("proc", (None,))]
+
+
+# SQLAlchemy's sqlite dialect connects through sqlite3.dbapi2, not the sqlite3 package attribute
+def _statement_spans(tracer, builder):
+    """SQL spans of the application's statements; the dialect's own PRAGMAs are not the subject."""
+    return [
+        s
+        for s in tracer.finish(builder)
+        if s.kind == "sql" and not s.name.upper().startswith("PRAGMA")
+    ]
+
+
+def _sqlite_driver_instrumented(engine_connections="skip"):
+    instrument_dbapi(dbapi2, engine_connections=engine_connections)
+
+
+def test_engine_and_direct_connections_on_one_driver_are_each_recorded_once(tracer, tmp_path):
+    path = tmp_path / "both.db"
+    _sqlite_driver_instrumented()
+    try:
+        engine = create_engine(f"sqlite:///{path}")
+        instrument_engine(engine)
+        b = tracer.start()
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"))
+        raw = dbapi2.connect(path)
+        raw.execute("INSERT INTO t (name) VALUES ('a')")
+        raw.commit()
+        raw.close()
+        spans = _statement_spans(tracer, b)
+        assert len(spans) == 2
+        assert sum(1 for s in spans if s.data.get("source") == "raw_cursor") == 1
+        engine.dispose()
+    finally:
+        uninstrument_dbapi(dbapi2)
+
+
+def test_record_mode_does_not_duplicate_engine_statements(tracer, tmp_path):
+    path = tmp_path / "record.db"
+    _sqlite_driver_instrumented(engine_connections="record")
+    try:
+        engine = create_engine(f"sqlite:///{path}")
+        instrument_engine(engine)
+        b = tracer.start()
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"))
+        spans = _statement_spans(tracer, b)
+        assert len(spans) == 1
+        assert spans[0].data.get("source") != "raw_cursor"
+        engine.dispose()
+    finally:
+        uninstrument_dbapi(dbapi2)
+
+
+def test_uninstrumented_engine_is_still_recorded_through_the_proxy(tracer, tmp_path):
+    path = tmp_path / "bare.db"
+    # engines from earlier tests may still be alive; drop them so no engine is instrumented
+    gc.collect()
+    _sqlite_driver_instrumented()
+    try:
+        engine = create_engine(f"sqlite:///{path}")
+        b = tracer.start()
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"))
+        spans = _statement_spans(tracer, b)
+        assert len(spans) == 1
+        assert spans[0].data["source"] == "raw_cursor"
+        engine.dispose()
+    finally:
+        uninstrument_dbapi(dbapi2)

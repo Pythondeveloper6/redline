@@ -8659,9 +8659,11 @@ patching both would record each query twice.
 
 !!! warning "One path per query"
 
-    Use exactly one capture path per database driver: the ORM's (Django, SQLAlchemy) *or*
-    the driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
-    use SQLAlchemy's asyncpg dialect, every query is recorded twice.
+    Use exactly one capture path per query: the ORM's (Django, SQLAlchemy) *or* the
+    driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
+    use SQLAlchemy's asyncpg dialect, every query is recorded twice. (Raw DB-API cursors on
+    a driver that an instrumented engine also uses are the exception: see
+    [Raw DB-API cursors](#raw-db-api-cursors).)
 
 ## Raw DB-API cursors
 
@@ -8679,13 +8681,30 @@ from redline_core.contrib.dbapi import instrument_dbapi
 instrument_dbapi(sqlite3)  # patches sqlite3.connect; undo with uninstrument_dbapi(sqlite3)
 ```
 
+An application can use an engine and direct driver connections on the same driver. Each
+statement is recorded once: SQL that SQLAlchemy runs is recorded by the engine events, and
+SQL your code sends through a direct connection is recorded by the proxy.
+
+```python
+instrument_dbapi(sqlite3)                              # default: engine_connections="skip"
+instrument_dbapi(sqlite3, engine_connections="record") # wrap engine connections too
+```
+
+With `"skip"` (default), connections that SQLAlchemy opens on the driver stay unwrapped while
+an engine is instrumented; with `"record"` they are wrapped, and the proxy stays quiet during
+engine statements so nothing is counted twice.
+
 Limits: statements run through `connection.connection.cursor()` of a SQLAlchemy
 `Connection` and connections opened before `instrument_dbapi` was called are not recorded.
+An engine that is not instrumented, on a driver where another engine is instrumented, is
+treated the same as the instrumented one under `"skip"`: its statements are not recorded.
+Use `"record"` for that mix.
 
 `redline instrumentation` lists every loaded raw driver (psycopg2, pymysql, MySQLdb, pyodbc,
 pymssql, oracledb, cx_Oracle) as `dbapi:<driver>: active` or `inactive`. Inactive means SQL
 sent through that driver's own `connect()` is not recorded. `auto_instrument` never wraps a
-driver, because SQLAlchemy calls the same `connect()` and the SQL would be recorded twice.
+driver, because SQLAlchemy calls the same `connect()`. The proxy and the engine events do not
+record the same statement twice, see above.
 
 ## Marshmallow
 

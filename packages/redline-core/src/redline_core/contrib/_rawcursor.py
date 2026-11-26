@@ -11,6 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from redline_core.contrib._callers import engine_executing
 from redline_core.recorder import current, record_query
 
 __all__ = ["RawConnection", "RawCursor", "wrap_connection"]
@@ -119,7 +120,7 @@ class RawCursor:
 
     def _run(self, method: str, sql: Any, args: tuple, kw: dict, many: bool) -> Any:
         call = getattr(self._cursor, method)
-        if current() is None:
+        if current() is None or engine_executing.get():
             return call(sql, *args, **kw)
         start = _perf()
         error: BaseException | None = None
@@ -154,7 +155,7 @@ class RawCursor:
 
     def callproc(self, name: str, *args: Any, **kw: Any) -> Any:
         call = self._cursor.callproc
-        if current() is None:
+        if current() is None or engine_executing.get():
             return call(name, *args, **kw)
         start = _perf()
         error: BaseException | None = None

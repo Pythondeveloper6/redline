@@ -10,9 +10,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from ._callers import opened_by_sqlalchemy
 from ._rawcursor import wrap_connection
 
 __all__ = ["instrument_dbapi", "uninstrument_dbapi"]
+
+_ENGINE_MODES = ("skip", "record")
 
 _ORIGINAL = "_redline_original_connect"
 
@@ -40,14 +43,36 @@ def _vendor_of(module: Any) -> str:
     return "other"
 
 
-def instrument_dbapi(module: Any, alias: str = "default") -> bool:
-    """Wrap ``module.connect`` so connections record their cursor statements. Idempotent."""
+def _engine_instrumentation_active() -> bool:
+    try:
+        from redline_core.contrib.sqlalchemy import _instrumented
+    except ImportError:
+        return False
+    return bool(_instrumented)
+
+
+def instrument_dbapi(module: Any, alias: str = "default", engine_connections: str = "skip") -> bool:
+    """Wrap ``module.connect`` so connections record their cursor statements. Idempotent.
+
+    ``engine_connections`` says what to do with connections that SQLAlchemy opens on this
+    driver. ``"skip"`` (default) leaves them unwrapped while an engine is instrumented, because
+    the engine events already record their statements. ``"record"`` wraps them anyway; the
+    cursor proxy then stays quiet during engine statements, so nothing is recorded twice.
+    """
+    if engine_connections not in _ENGINE_MODES:
+        raise ValueError(f"engine_connections must be one of {_ENGINE_MODES}")
     if getattr(module, _ORIGINAL, None) is not None:
         return True
     original = module.connect
     vendor = _vendor_of(module)
 
     def connect(*args: Any, **kwargs: Any) -> Any:
+        if (
+            engine_connections == "skip"
+            and _engine_instrumentation_active()
+            and opened_by_sqlalchemy()
+        ):
+            return original(*args, **kwargs)
         return wrap_connection(original(*args, **kwargs), vendor, alias)
 
     try:
