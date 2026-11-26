@@ -23,8 +23,19 @@ version is below `1.0` the public API may change between minor versions.
   `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
 - The timeline shows one lane per thread when a request ran work on several threads.
 
+### Fixed
+
+- The Celery integration recorded no jobs in a worker that starts its pre-fork children with
+  the spawn method (the macOS default): a spawned child rebuilds the app object when it
+  unpickles a task, so the identity check dropped every task. It now compares the app's main
+  name as well.
+
 ### Changed
 
+- The task-queue integration is tested against a real Redis broker and a two-process pre-fork
+  worker in the integration CI job: linked jobs, one job per retry, spans recorded in a child
+  process, a store every child writes to, a warm restart without lost or doubled jobs, and
+  scheduled tasks as root jobs.
 - The unattributed-time check counts only the request thread's spans as coverage, so parallel
   pool work no longer hides a gap on the request thread. Its finding reports `thread_ms`.
 - Requests tagged with a running load run are no longer all kept. The new settings

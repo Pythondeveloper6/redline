@@ -10046,7 +10046,9 @@ Multiple applications in one interpreter need explicit per-application recorders
 integration tests. The default recorder and some integration hooks are process-wide; do not
 assume that repeatedly calling `configure()` provides application isolation. Queue-independent
 `job()` accepts an explicit recorder. Initialize Celery instrumentation in the intended worker
-lifecycle and confirm actual broker delivery, retries and prefork behavior.
+lifecycle and confirm actual broker delivery, retries and prefork behavior. Redline's own
+test suite runs a real Redis broker and a two-process pre-fork Celery worker
+(`test_celery_live.py`); your broker and worker model still need their own check.
 
 `extra_stores` provides read-only request/job/profile browsing from existing worker files.
 It does not combine history, aggregates, live-tail events or mutations. Independent files
