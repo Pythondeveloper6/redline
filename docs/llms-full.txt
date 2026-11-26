@@ -6540,9 +6540,23 @@ limiting resource: step 8: connection pool exhausted (5/5 checked out), wait tim
 ```
 
 The verdict looks at the knee step (else the last one) in this order: **pool** (every
-connection checked out and requests waiting for one), **cpu** (a worker above 85% of a core),
-**gc** (pauses of 10% of the time or more), else `unknown`. Memory that grew by 30% over the
-run is added as a note, never as the limit. `GET api/runs/{id}/metrics` returns the same.
+connection checked out and requests waiting for one), **workers** (requests in progress across
+all the app's processes at or above `server_concurrency` for at least half of the step's
+seconds), **cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
+else `unknown`. Memory that grew by 30% over the run is added as a note, never as the limit.
+`GET api/runs/{id}/metrics` returns the same.
+
+Set `server_concurrency` to the number of requests the server serves at once (workers x
+threads, summed over processes) so the workers check can run. Without it the verdict cannot
+name the workers, and an `unknown` verdict lists in `not_measured` the limits it could not
+judge (`workers`, `queue`, `database`):
+
+```python
+REDLINE = {"SERVER_CONCURRENCY": 8}  # 4 gunicorn workers x 2 threads
+```
+
+Requests counted in progress are the ones Redline records (web requests); a streaming
+response holds its worker for as long as it streams, so it counts as in progress.
 
 Numbers from outside the process (a database or host monitor, a cloud metrics API) come in
 through a **metric source**: a function you write that returns `{name: number}` for a time
@@ -11777,6 +11791,7 @@ See [Flamegraphs](flamegraphs.md). Needs `redline-core[profile]`.
 | `badge` | `"auto"` or `bool` | `"auto"` | Inject the floating badge into HTML responses. `auto` means on when the framework is in debug mode (FastAPI, Flask and Litestar: the app's `debug` flag) |
 | `explain_url` | `str` | `None` | A SQLAlchemy URL for a separate plan-capable login (synchronous driver). EXPLAIN, plan and catalog requests for that database type use it so the application's own login stays least-privilege. The password is masked in `redline config` and the API |
 | `run_metrics` | `bool` | `True` | While a registered load run sends this process traffic, sample its CPU, memory, GC pauses and connection pool once a second into the store. Off in the `production` preset |
+| `server_concurrency` | `int` or `None` | `None` | Requests this application serves at once across all its processes (workers x threads). A load run's verdict can name the workers only when it is set; `None` means unknown. Must be at least 1 |
 | `accept_remote_runs` | `bool` | `False` | Accept load runs registered over HTTP by a generator on another host (`POST api/runs/register`, `.../steps`, `.../finish`). Refused while `read_only` is on |
 | `load_from_ui` | `bool` | `False` | Allow starting a [load run](load-testing.md#starting-a-run-from-the-ui) from the UI (`POST api/runs`). Needs `redline-core[load]`. Off whenever `read_only` is on or the `load` feature is off |
 | `checks_from_ui` | `"auto"` or `bool` | `"auto"` | Allow starting [refactor-check](refactor-check.md) baseline and compare runs from the UI (`POST api/checks/runs`). `auto` means on only while the framework is in debug mode; `true` and `false` force it. Needs `redline-core[load]` (httpx). Off whenever `read_only` is on or the `checks` feature is off; the `production` preset sets it to `false`. Reading suites and reports is not affected |

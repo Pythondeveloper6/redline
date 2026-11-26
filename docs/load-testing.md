@@ -693,9 +693,23 @@ limiting resource: step 8: connection pool exhausted (5/5 checked out), wait tim
 ```
 
 The verdict looks at the knee step (else the last one) in this order: **pool** (every
-connection checked out and requests waiting for one), **cpu** (a worker above 85% of a core),
-**gc** (pauses of 10% of the time or more), else `unknown`. Memory that grew by 30% over the
-run is added as a note, never as the limit. `GET api/runs/{id}/metrics` returns the same.
+connection checked out and requests waiting for one), **workers** (requests in progress across
+all the app's processes at or above `server_concurrency` for at least half of the step's
+seconds), **cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
+else `unknown`. Memory that grew by 30% over the run is added as a note, never as the limit.
+`GET api/runs/{id}/metrics` returns the same.
+
+Set `server_concurrency` to the number of requests the server serves at once (workers x
+threads, summed over processes) so the workers check can run. Without it the verdict cannot
+name the workers, and an `unknown` verdict lists in `not_measured` the limits it could not
+judge (`workers`, `queue`, `database`):
+
+```python
+REDLINE = {"SERVER_CONCURRENCY": 8}  # 4 gunicorn workers x 2 threads
+```
+
+Requests counted in progress are the ones Redline records (web requests); a streaming
+response holds its worker for as long as it streams, so it counts as in progress.
 
 Numbers from outside the process (a database or host monitor, a cloud metrics API) come in
 through a **metric source**: a function you write that returns `{name: number}` for a time

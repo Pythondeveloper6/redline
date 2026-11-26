@@ -222,3 +222,96 @@ def test_a_run_summary_carries_the_resources_and_the_limit(store, tmp_path):
         server.server_close()
     assert result.summary["limiting_resource"]["resource"] == "pool"
     assert [s["step"] for s in result.summary["resources"]] == [1, 2]
+
+
+# ---------------------------------------------------------------- busy server workers
+def worker(step, ts, pid, **values):
+    return {"step": step, "ts": ts, "pid": pid, **values}
+
+
+def busy_seconds(step, seconds, pids, busy, *, cpu=20.0, capacity=2):
+    """One sample per process per second for ``seconds`` seconds, each holding ``busy``."""
+    return [
+        worker(
+            step,
+            1000.0 + second + pid * 0.001,
+            pid,
+            cpu_pct=cpu,
+            inflight=busy,
+            inflight_max=busy,
+            server_concurrency=capacity,
+        )
+        for second in range(seconds)
+        for pid in pids
+    ]
+
+
+def test_request_counter_counts_requests_in_progress():
+    base = rm._take_inflight()[0]
+    rm.request_started()
+    rm.request_started()
+    assert rm._take_inflight()[0] == base + 2
+    rm.request_finished()
+    rm.request_finished()
+    assert rm._take_inflight()[0] == base
+
+
+def test_the_sampler_records_in_flight_requests_and_capacity(store):
+    store.save_run(Run(id="busy", name="x", status="running"))
+    sampler = rm.RunMetricsSampler(store, interval=0.05)
+    sampler.note("busy", "1", capacity=8)
+    deadline = time.time() + 5
+    while time.time() < deadline and not store.run_metric_samples("busy"):
+        time.sleep(0.05)
+    got = store.run_metric_samples("busy")
+    assert got and got[0]["server_concurrency"] == 8
+    assert "inflight_max" in got[0] and "inflight" in got[0]
+
+
+def test_all_workers_busy_is_the_limit():
+    rows = busy_seconds(1, 4, [1, 2], 0, cpu=10.0)
+    rows += busy_seconds(2, 4, [1, 2], 1, cpu=12.0)  # one busy per process: 2 of 2 in total
+    rows += busy_seconds(3, 4, [1, 2], 1, cpu=14.0)
+    verdict = rm.limiting_resource(rm.aggregate(rows), 3)
+    assert verdict["resource"] == "workers" and verdict["step"] == 3
+    assert "server workers saturated" in verdict["detail"]
+    assert "at capacity for 4 of 4 seconds" in verdict["detail"]
+
+
+def test_workers_are_summed_across_processes_per_second():
+    # one busy request in each of two processes is two busy workers on the server
+    per_step = rm.aggregate(busy_seconds(1, 3, [1, 2], 1, cpu=10.0, capacity=2))
+    assert rm.limiting_resource(per_step, 1)["resource"] == "workers"
+    # the same single busy request, in one process only: below capacity
+    solo = rm.aggregate(busy_seconds(1, 3, [1], 1, cpu=10.0, capacity=2))
+    assert rm.limiting_resource(solo, 1)["resource"] == "unknown"
+
+
+def test_workers_need_most_seconds_of_the_step_not_one_spike():
+    rows = busy_seconds(1, 4, [1], 0, cpu=10.0)
+    rows.append(worker(1, 1000.0, 1, cpu_pct=10.0, inflight_max=2, server_concurrency=2))
+    assert rm.limiting_resource(rm.aggregate(rows), 1)["resource"] == "unknown"
+
+
+def test_cpu_still_names_cpu_when_workers_are_not_saturated():
+    rows = busy_seconds(1, 4, [1], 0, cpu=20.0) + busy_seconds(2, 4, [1], 1, cpu=96.0)
+    assert rm.limiting_resource(rm.aggregate(rows), 2)["resource"] == "cpu"
+
+
+def test_unknown_lists_what_was_not_measured():
+    rows = busy_seconds(1, 3, [1], 0, cpu=10.0, capacity=None)
+    verdict = rm.limiting_resource(rm.aggregate(rows), 1)
+    assert verdict["resource"] == "unknown"
+    assert verdict["not_measured"] == ["workers", "queue", "database"]
+    measured = rm.limiting_resource(rm.aggregate(busy_seconds(1, 3, [1], 0)), 1)
+    assert measured["not_measured"] == ["queue", "database"]
+
+
+def test_server_concurrency_must_be_a_positive_integer_or_none():
+    from redline_core.conf import SettingsError, _validate
+
+    _validate(Settings(server_concurrency=8))
+    _validate(Settings(server_concurrency=None))
+    for bad in (0, -1, "8", 2.5, True):
+        with pytest.raises(SettingsError):
+            _validate(Settings(server_concurrency=bad))
