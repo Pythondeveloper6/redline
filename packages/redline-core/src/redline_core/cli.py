@@ -384,11 +384,20 @@ def _make_probe(
 
     def probe() -> None:
         try:
-            run_probe(scenario, run_id, finder, timeout_s=args.probe_timeout or 5.0)
+            sent = run_probe(scenario, run_id, finder, timeout_s=args.probe_timeout or 5.0)
         except ProbeFailed as exc:
             if args.require_recording:
                 raise
             err.write(f"warning: {exc}\nthe run continues; its bottleneck table may be empty\n")
+            return
+        if not sent:
+            message = (
+                "the recording probe was skipped: the scenario has no GET request and no flow "
+                "whose first step is a GET without extracted values"
+            )
+            if args.require_recording:
+                raise ProbeFailed(message)
+            err.write(f"note: {message}\n")
 
     return probe
 

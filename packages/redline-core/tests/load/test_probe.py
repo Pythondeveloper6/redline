@@ -73,3 +73,145 @@ def test_engine_stops_a_failed_run_before_any_load(http_server):
     assert result.status == "failed"
     assert "not recording" in result.message
     assert state.count == 0
+
+
+# ------------------------------------------------- the probe is built like a worker's request
+TOKEN = "tok-secret-7"
+
+
+@pytest.fixture
+def guarded_server():
+    """Answers 200 only with ``Authorization: Bearer tok-secret-7`` and ``X-User: u1``.
+    ``seen`` holds (path, accepted, run tag) for every request."""
+    import http.server
+    import threading
+
+    seen: list[tuple[str, bool, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            ok = self.headers.get("Authorization") == f"Bearer {TOKEN}" and (
+                self.headers.get("X-User") == "u1"
+            )
+            seen.append((self.path, ok, self.headers.get("X-Redline-Run") or ""))
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    host, port = server.server_address[:2]
+    yield seen, f"http://{host}:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+def guarded(url, token=TOKEN, **extra):
+    import sys
+
+    code = f"print({token!r})"
+    return parse_scenario(
+        {
+            "name": "g",
+            "base_url": url,
+            "auth": {"provider": "command", "command": [sys.executable, "-c", code]},
+            "identities": [{"name": "u1", "headers": {"X-User": "u1"}}],
+            **extra,
+        }
+    )
+
+
+def test_probe_uses_auth_identity_and_data_row(guarded_server, tmp_path):
+    seen, url = guarded_server
+    feed = tmp_path / "ids.csv"
+    feed.write_text("id\n7\n", encoding="utf-8")
+    sc = guarded(
+        url,
+        data=[{"name": "ids", "file": str(feed)}],
+        requests=[{"method": "GET", "path": "/a/{data:ids.id}"}],
+    )
+    assert run_probe(sc, "run6", lambda rid: True, timeout_s=2.0) is True
+    assert seen == [("/a/7", True, "run6;step=probe")]
+
+
+def test_probe_reports_a_rejected_credential_separately(guarded_server):
+    _, url = guarded_server
+    sc = guarded(url, token="wrong-value", requests=[{"method": "GET", "path": "/a"}])
+    with pytest.raises(ProbeFailed) as info:
+        run_probe(sc, "run7", lambda rid: False, timeout_s=0.3)
+    text = str(info.value)
+    assert "rejected the probe request (HTTP 401)" in text
+    assert "wrong-value" not in text and TOKEN not in text
+
+
+def test_flow_only_scenario_probes_with_its_first_get_step(guarded_server):
+    seen, url = guarded_server
+    sc = guarded(
+        url,
+        flows=[
+            {
+                "name": "browse",
+                "steps": [
+                    {"method": "GET", "path": "/first/1"},
+                    {"method": "POST", "path": "/second"},
+                ],
+            }
+        ],
+    )
+    assert run_probe(sc, "run8", lambda rid: True, timeout_s=2.0) is True
+    assert [path for path, _, _ in seen] == ["/first/1"]
+
+
+def test_no_safe_request_is_a_printed_skip_and_fails_with_require_recording(capsys):
+    import argparse
+    import io
+
+    from redline_core import cli
+
+    sc = parse_scenario(
+        {
+            "name": "w",
+            "base_url": "http://127.0.0.1:1",
+            "requests": [{"method": "POST", "path": "/w"}],
+        }
+    )
+    sink = type("Sink", (), {"has_run_trace": lambda self, rid: True})()
+
+    def args(**extra):
+        base = {
+            "no_probe": False,
+            "probe": True,
+            "require_recording": False,
+            "store_url": None,
+            "register_url": None,
+            "probe_timeout": 0.2,
+        }
+        return argparse.Namespace(**{**base, **extra})
+
+    err = io.StringIO()
+    probe = cli._make_probe(args(), sc, "r1", [sink], err)
+    probe()  # a skip is only a note by default
+    assert "probe was skipped" in err.getvalue()
+    strict = cli._make_probe(args(require_recording=True), sc, "r2", [sink], io.StringIO())
+    with pytest.raises(ProbeFailed, match="probe was skipped"):
+        strict()
+
+
+def test_a_request_that_cannot_be_built_is_a_probe_failure(guarded_server, tmp_path):
+    _, url = guarded_server
+    feed = tmp_path / "ids.csv"
+    feed.write_text("id\n7\n", encoding="utf-8")
+    sc = guarded(
+        url,
+        data=[{"name": "ids", "file": str(feed)}],
+        requests=[{"method": "GET", "path": "/a/{data:ids.missing}"}],
+    )
+    with pytest.raises(ProbeFailed) as info:
+        run_probe(sc, "run9", lambda rid: True, timeout_s=0.5)
+    assert "could not build the probe request" in str(info.value)

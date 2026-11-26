@@ -20,6 +20,12 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- The recording probe is built like a worker's request: scenario headers, the first
+  identity, the `[auth]` token and one data row, and it can be a flow's first `GET` step
+  when a scenario has no plain `GET`. Before, a scenario that needed a token or a
+  `{data:...}` path had its probe rejected or raised an uncaught error. A rejected
+  credential (`401`/`403` with no trace) and a request that cannot be built are reported as
+  probe failures, and a skipped probe prints a note (a failure with `--require-recording`).
 - Virtual users on one worker no longer share cookies. A `Set-Cookie` from one user's
   response was sent on the next user's requests through the shared connection pool. Each
   arrival now keeps its own jar (`cookies = "per_user"`, the default).
