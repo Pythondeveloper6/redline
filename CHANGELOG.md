@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the
 version is below `1.0` the public API may change between minor versions.
 
+## Unreleased
+
+### Added
+
+- The raw-SQL N+1 rewrite covers joins, a key predicate anywhere in an `AND` chain, driver
+  `?`/`%s` placeholders, `.first()`/`.fetchone()` results (code block), aggregates with
+  `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
+  Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
+  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`.
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added

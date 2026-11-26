@@ -132,3 +132,292 @@ def test_a_dynamic_statement_gets_the_code_block_not_a_diff(tracer, project):
     assert issue.suggestion.diff is None
     assert "bindparam" in issue.suggestion.code
     assert "32,766" in issue.suggestion.summary
+
+
+# ── wider raw-SQL shapes (joins, driver placeholders, helpers, reasons) ─────────────────
+
+import ast  # noqa: E402
+
+from redline_core.contrib.sqlalchemy.rawfix import (  # noqa: E402
+    build_helper_fix,
+    build_raw_fix,
+    why_not_batched,
+)
+
+
+def new_side(diff):
+    """The file as it reads after applying a single-file unified diff."""
+    out, in_hunk = [], False
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line[:1] in (" ", "+"):
+            out.append(line[1:])
+        elif in_hunk and line[:1] not in ("-", "\\"):
+            out.append(line)
+    return "".join(out)
+
+
+JOIN_SOURCE = textwrap.dedent(
+    """\
+    from sqlalchemy import text
+
+
+    def load(conn, orders):
+        out = {}
+        for order in orders:
+            rows = conn.execute(
+                text(
+                    "SELECT o.id, i.qty FROM orders o JOIN items i ON i.order_id = o.id "
+                    "WHERE i.order_id = :oid"
+                ),
+                {"oid": order.id},
+            ).all()
+            out[order.id] = [tuple(r) for r in rows]
+        return out
+    """
+)
+
+DRIVER_SOURCE = textwrap.dedent(
+    """\
+    def load(cur, orders):
+        out = {}
+        for order in orders:
+            rows = cur.execute(
+                "SELECT id, qty FROM items WHERE order_id = ?", (order.id,)
+            ).fetchall()
+            out[order.id] = [tuple(r) for r in rows]
+        return out
+    """
+)
+
+FIRST_SOURCE = textwrap.dedent(
+    """\
+    from sqlalchemy import text
+
+
+    def load(conn, orders):
+        out = {}
+        for order in orders:
+            row = conn.execute(
+                text("SELECT id, qty FROM items WHERE order_id = :oid"), {"oid": order.id}
+            ).first()
+            out[order.id] = row
+        return out
+    """
+)
+
+HELPER_SOURCE = textwrap.dedent(
+    """\
+    from sqlalchemy import text
+
+
+    def items_for(conn, oid):
+        return conn.execute(
+            text("SELECT id, qty FROM items WHERE order_id = :oid"), {"oid": oid}
+        ).all()
+    """
+)
+
+CALLER_SOURCE = textwrap.dedent(
+    """\
+    from rawhelpers import items_for
+
+
+    def load(conn, orders):
+        out = {}
+        for order in orders:
+            items = items_for(conn, order.id)
+            out[order.id] = items
+        return out
+    """
+)
+
+
+def test_join_statement_is_batched_on_the_varying_column():
+    sql = (
+        "SELECT o.id, i.qty FROM orders o JOIN items i ON i.order_id = o.id WHERE i.order_id = :oid"
+    )
+    new, key, bind, added = batched_sql(sql, "order_id")
+    assert new == (
+        "SELECT o.id, i.qty, i.order_id FROM orders o JOIN items i ON i.order_id = o.id "
+        "WHERE i.order_id IN :_ids"
+    )
+    assert (key, bind, added) == ("order_id", "oid", True)
+    fix = build_raw_fix(
+        source=JOIN_SOURCE,
+        tree=ast.parse(JOIN_SOURCE),
+        display="joinshop.py",
+        line=7,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix is not None and fix.diff and fix.confidence == "high"
+    ast.parse(new_side(fix.diff))
+
+
+def test_key_predicate_after_other_predicates():
+    sql = "SELECT id, qty FROM items WHERE qty > 1 AND order_id = :oid"
+    assert batched_sql(sql, "order_id")[0] == (
+        "SELECT id, qty, order_id FROM items WHERE qty > 1 AND order_id IN :_ids"
+    )
+    assert why_not_batched(sql, "order_id") is None
+    # an OR at the top level of WHERE: the key is not one equality predicate
+    assert batched_sql("SELECT id FROM items WHERE qty > 1 OR order_id = :oid", "order_id") is None
+    assert "OR" in why_not_batched("SELECT id FROM items WHERE qty > 1 OR order_id = ?", "order_id")
+    # the bound value used again inside a subquery: not a single-key batch
+    reused = (
+        "SELECT id FROM items WHERE order_id = :oid "
+        "AND id IN (SELECT id FROM x WHERE order_id = :oid)"
+    )
+    assert batched_sql(reused, "order_id") is None
+
+
+def test_helper_function_called_in_a_loop_gets_a_many_helper():
+    fix = build_helper_fix(
+        helper_source=HELPER_SOURCE,
+        helper_tree=ast.parse(HELPER_SOURCE),
+        helper_line=7,
+        caller_source=CALLER_SOURCE,
+        caller_tree=ast.parse(CALLER_SOURCE),
+        caller_line=7,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix is not None and fix.diff is None and fix.confidence == "medium"
+    assert "def items_for_many(conn, keys):" in fix.code
+    assert "IN :_ids" in fix.code
+    assert "rows_by_key = items_for_many(conn, [order.id for order in orders])" in fix.code
+    ast.parse(fix.code)
+
+
+def test_driver_qmark_and_format_placeholders_get_a_diff():
+    for source, mark in (
+        (DRIVER_SOURCE, "?"),
+        (DRIVER_SOURCE.replace("= ?", "= %s"), "%s"),
+    ):
+        fix = build_raw_fix(
+            source=source,
+            tree=ast.parse(source),
+            display="driver.py",
+            line=4,
+            vendor="other",
+            table="items",
+            column="order_id",
+        )
+        assert fix is not None and fix.diff and fix.confidence == "high"
+        assert f'["{mark}"] * len(_chunk)' in fix.diff
+        ast.parse(new_side(fix.diff))
+
+
+def test_driver_rewrite_runs_the_same_on_sqlite(tmp_path, monkeypatch):
+    import sqlite3
+
+    if shutil.which("patch") is None:
+        pytest.skip("patch not available")
+    monkeypatch.chdir(tmp_path)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INT, qty INT)")
+    conn.executemany(
+        "INSERT INTO items (order_id, qty) VALUES (?, ?)",
+        [(i % 7, i) for i in range(1, 61)],
+    )
+    orders = [Order(i) for i in range(0, 9)]  # 7 and 8 have no items
+
+    def run():
+        module = import_module(tmp_path / "driver.py")
+        result = module.load(conn.cursor(), orders)
+        sys.modules.pop("driver", None)
+        return {k: sorted(v) for k, v in result.items()}
+
+    (tmp_path / "driver.py").write_text(DRIVER_SOURCE)
+    before = run()
+    fix = build_raw_fix(
+        source=DRIVER_SOURCE,
+        tree=ast.parse(DRIVER_SOURCE),
+        display="driver.py",
+        line=4,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix is not None and fix.diff
+    applied = subprocess.run(["patch", "-p1", "--quiet"], input=fix.diff, text=True, cwd=tmp_path)
+    assert applied.returncode == 0
+    after = run()
+    assert after == before
+    assert before[1] and before[7] == [] and before[8] == []
+
+
+def test_first_result_gets_a_code_block_with_a_default():
+    fix = build_raw_fix(
+        source=FIRST_SOURCE,
+        tree=ast.parse(FIRST_SOURCE),
+        display="firstshop.py",
+        line=7,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix is not None and fix.diff is None and fix.confidence == "medium"
+    assert "[None])[0]" in fix.code
+    ast.parse(fix.code)
+
+
+def test_procedure_call_explains_why_it_is_not_batched():
+    reason = why_not_batched("EXEC load_items @order_id = ?", "order_id")
+    assert reason and "stored procedure" in reason and "table-valued" in reason
+    assert why_not_batched("CALL load_items(?)", "order_id") is not None
+
+
+def test_per_parent_limit_suggests_a_window_function():
+    reason = why_not_batched(
+        "SELECT id FROM items WHERE order_id = ? ORDER BY id LIMIT 3", "order_id"
+    )
+    assert reason and "ROW_NUMBER() OVER (PARTITION BY order_id" in reason
+
+
+def test_aggregate_without_group_by_is_explained_and_grouped_when_grouped():
+    reason = why_not_batched("SELECT COUNT(*) FROM items WHERE order_id = ?", "order_id")
+    assert reason and "GROUP BY" in reason
+    new = batched_sql(
+        "SELECT COUNT(*) AS n FROM items WHERE order_id = :o GROUP BY status", "order_id"
+    )[0]
+    assert new == (
+        "SELECT COUNT(*) AS n, order_id FROM items WHERE order_id IN :_ids "
+        "GROUP BY status, order_id"
+    )
+
+
+def test_generated_code_always_parses():
+    for source, line, vendor in (
+        (SOURCE, 7, "sqlite"),
+        (JOIN_SOURCE, 7, "sqlite"),
+        (DRIVER_SOURCE, 4, "other"),
+    ):
+        fix = build_raw_fix(
+            source=source,
+            tree=ast.parse(source),
+            display="shop.py",
+            line=line,
+            vendor=vendor,
+            table="items",
+            column="order_id",
+        )
+        assert fix is not None and fix.diff
+        ast.parse(new_side(fix.diff))
+        ast.parse(fix.code)
+    helper = build_helper_fix(
+        helper_source=HELPER_SOURCE,
+        helper_tree=ast.parse(HELPER_SOURCE),
+        helper_line=7,
+        caller_source=CALLER_SOURCE,
+        caller_tree=ast.parse(CALLER_SOURCE),
+        caller_line=7,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    ast.parse(helper.code)
