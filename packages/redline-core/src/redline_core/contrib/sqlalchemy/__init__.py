@@ -31,7 +31,7 @@ except ImportError:  # no greenlet: sync-only install (e.g. a Flask app), so no 
 from redline_core import record_query
 from redline_core.blocking import note_sync_call
 from redline_core.contrib._callers import engine_executing
-from redline_core.contrib._rawcursor import wrap_connection
+from redline_core.contrib._rawcursor import FetchCountingMixin, wrap_connection
 from redline_core.recorder import _capture_failure, current, record_span
 from redline_core.transactions import begin_transaction, end_transaction
 
@@ -151,13 +151,13 @@ def _callsite(recorder: Any) -> Any:
     return None
 
 
-class _CountingCursor:
+class _CountingCursor(FetchCountingMixin):
     """DBAPI cursor proxy that counts fetched rows into a span's ``data["rows"]``.
 
     Installed on the execution context from ``after_cursor_execute`` – SQLAlchemy builds
     its result from ``context.cursor`` right after that event – for read statements whose
-    ``cursor.rowcount`` is unusable (sqlite, most async drivers). Everything but the three
-    fetch methods is forwarded untouched. ``rows`` means "rows read so far".
+    ``cursor.rowcount`` is unusable (sqlite, most async drivers). Everything but the fetch
+    methods is forwarded untouched. ``rows`` means "rows read so far".
     """
 
     __slots__ = ("_cursor", "_data", "_n")
@@ -176,24 +176,9 @@ class _CountingCursor:
         else:
             setattr(self._cursor, name, value)
 
-    def fetchone(self) -> Any:
-        row = self._cursor.fetchone()
-        if row is not None:
-            self._n += 1
+    def _on_fetch(self, rows: int, seconds: float, started: float) -> None:
+        self._n += rows
         self._data["rows"] = self._n
-        return row
-
-    def fetchmany(self, *args: Any) -> Any:
-        rows = self._cursor.fetchmany(*args)
-        self._n += len(rows)
-        self._data["rows"] = self._n
-        return rows
-
-    def fetchall(self) -> Any:
-        rows = self._cursor.fetchall()
-        self._n += len(rows)
-        self._data["rows"] = self._n
-        return rows
 
 
 def _auto_alias(engine):

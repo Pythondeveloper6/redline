@@ -153,6 +153,21 @@ def client_span(
         )
 
 
+def _run_after(
+    after: Callable[[Any, tuple[Any, ...], dict[str, Any], Any], None] | None,
+    self_obj: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    result: Any,
+) -> None:
+    if after is None:
+        return
+    try:
+        after(self_obj, args, kwargs, result)
+    except Exception:  # a tagging hook must never change what the call returns
+        pass
+
+
 def instrument_client_method(
     owner: Any,
     method: str,
@@ -163,6 +178,7 @@ def instrument_client_method(
     payload_bytes: CallHook | None = None,
     result_bytes: Callable[[Any], int | None] | None = None,
     kind: SpanKind = "custom",
+    after: Callable[[Any, tuple[Any, ...], dict[str, Any], Any], None] | None = None,
 ) -> Callable[[], None]:
     """Wrap ``owner.method`` so each call is recorded as a span; return an undo function.
 
@@ -174,6 +190,10 @@ def instrument_client_method(
     * ``target`` - what the call acts on, such as a collection or topic (a constant string
       also works);
     * ``payload_bytes`` - the request size in bytes, e.g. ``lambda s, a, k: payload_size(a[0])``.
+
+    ``after(self, args, kwargs, result)`` runs after each successful call, traced or not, so
+    a method that returns a cursor can tag it for the spans its later batches record. It
+    receives the result and returns nothing. A failing ``after`` is ignored.
 
     ``result_bytes(result)`` gives the response size. A hook that raises is ignored: the
     call still runs and is still recorded, just without that field. Wrapping the same
@@ -212,13 +232,18 @@ def instrument_client_method(
 
         @functools.wraps(original)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if current() is None:
+            if current() is None and after is None:
                 return await original(*args, **kwargs)
             bound = _bound(owner, in_class, args)
+            if current() is None:
+                result = await original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
+                return result
             op, tgt, size = describe(bound[0], bound[1], kwargs)
             start, error, result = _perf(), None, None
             try:
                 result = await original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
                 return result
             except BaseException as exc:
                 error = exc
@@ -232,13 +257,18 @@ def instrument_client_method(
 
         @functools.wraps(original)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if current() is None:
+            if current() is None and after is None:
                 return original(*args, **kwargs)
             bound = _bound(owner, in_class, args)
+            if current() is None:
+                result = original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
+                return result
             op, tgt, size = describe(bound[0], bound[1], kwargs)
             start, error, result = _perf(), None, None
             try:
                 result = original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
                 return result
             except BaseException as exc:
                 error = exc

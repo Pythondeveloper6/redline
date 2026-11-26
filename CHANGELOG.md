@@ -19,6 +19,17 @@ version is below `1.0` the public API may change between minor versions.
   half of a step's seconds. The check runs after the connection pool and before CPU.
 - The `unknown` verdict lists in `not_measured` the limits (`workers`, `queue`, `database`)
   that had no samples, so it no longer says "nothing exhausted" for a limit it could not see.
+- Raw DB-API cursors record the rows and the time of their fetches. `fetchone`, `fetchmany`,
+  `fetchall`, `fetchval` and iteration set `rows` and `fetch_s` on the statement's span, and
+  fetch time of 5 ms or more is also a `custom` child span named `fetch`. Large raw-cursor
+  results now reach the row-count detectors, and their fetch time is attributed instead of
+  unattributed. The SQLAlchemy engine's result counter shares the same fetch code.
+- The pymongo integration records aggregation (`aggregate`, `aggregate_raw_batches`),
+  `list_indexes`, `drop`, `rename`, each further batch of an aggregation cursor (named after
+  the call that created it) and `Database.command` (named by the command's first key). Before,
+  their time appeared as unattributed time.
+- `instrument_client_method` takes an `after` hook, called with the result of each successful
+  call, traced or not. It lets a method that returns a cursor tag it for later spans.
 
 ### Changed
 

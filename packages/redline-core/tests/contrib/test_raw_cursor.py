@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import sqlite3
+import time
 import types
 from sqlite3 import dbapi2
 
@@ -254,3 +255,117 @@ def test_uninstrumented_engine_is_still_recorded_through_the_proxy(tracer, tmp_p
         engine.dispose()
     finally:
         uninstrument_dbapi(dbapi2)
+
+
+def _big_table(tmp_path, n):
+    path = str(tmp_path / "big.db")
+    raw = sqlite3.connect(path)
+    raw.execute("CREATE TABLE big (id INTEGER PRIMARY KEY)")
+    raw.executemany("INSERT INTO big (id) VALUES (?)", [(i,) for i in range(n)])
+    raw.commit()
+    raw.close()
+    return path
+
+
+class _SlowFetchCursor:
+    """Driver cursor whose fetchall takes ``delay`` seconds (a large or slow result)."""
+
+    rowcount = -1
+
+    def __init__(self, rows, delay=0.0):
+        self._rows = rows
+        self._delay = delay
+
+    def execute(self, sql, params=None):
+        return self
+
+    def fetchall(self):
+        time.sleep(self._delay)
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+def test_fetchall_sets_rows_and_fetch_time(tracer, tmp_path):
+    from redline_core.contrib._rawcursor import RawCursor
+
+    path = _big_table(tmp_path, 10000)
+    raw = sqlite3.connect(path)
+    b = tracer.start()
+    cur = RawCursor(raw.cursor(), "sqlite", "default")
+    cur.execute("SELECT id FROM big")
+    assert len(cur.fetchall()) == 10000
+    raw.close()
+    (sql,) = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert sql.data["rows"] == 10000
+    assert sql.data["fetch_s"] >= 0
+
+
+def test_iteration_and_fetchone_count_rows(tracer, tmp_path):
+    from redline_core.contrib._rawcursor import RawCursor
+
+    path = _big_table(tmp_path, 10000)
+    raw = sqlite3.connect(path)
+    b = tracer.start()
+    cur = RawCursor(raw.cursor(), "sqlite", "default")
+    cur.execute("SELECT id FROM big")
+    assert cur.fetchone() == (0,)
+    assert len(cur.fetchmany(4)) == 4
+    rest = sum(1 for _ in cur)
+    assert rest == 9995
+    raw.close()
+    (sql,) = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert sql.data["rows"] == 10000
+
+
+def test_fetch_time_is_covered_by_a_fetch_span(tracer):
+    from redline_core.contrib._rawcursor import RawCursor
+
+    b = tracer.start()
+    cur = RawCursor(_SlowFetchCursor([(1,), (2,)], delay=0.2), "sqlite", "default")
+    cur.execute("SELECT 1")
+    cur.fetchall()
+    spans = tracer.finish(b)
+    (sql,) = [s for s in spans if s.kind == "sql"]
+    (fetch,) = [s for s in spans if s.kind == "custom" and s.name == "fetch"]
+    assert fetch.duration_ms >= 150
+    assert sql.data["fetch_s"] >= 0.15
+    assert sql.data["rows"] == 2
+
+
+def test_small_fetch_gets_no_child_span(tracer):
+    from redline_core.contrib._rawcursor import RawCursor
+
+    b = tracer.start()
+    cur = RawCursor(_SlowFetchCursor([(1,)]), "sqlite", "default")
+    cur.execute("SELECT 1")
+    cur.fetchall()
+    spans = tracer.finish(b)
+    assert not [s for s in spans if s.kind == "custom"]
+    assert [s.data["rows"] for s in spans if s.kind == "sql"] == [1]
+
+
+def test_fetch_after_finished_trace_is_not_recorded(tracer):
+    from redline_core.contrib._rawcursor import RawCursor
+
+    b = tracer.start()
+    cur = RawCursor(_SlowFetchCursor([(1,)]), "sqlite", "default")
+    cur.execute("SELECT 1")
+    spans = tracer.finish(b)
+    cur.fetchall()
+    (sql,) = [s for s in spans if s.kind == "sql"]
+    assert sql.data.get("rows") is None
+
+
+def test_engine_counting_cursor_still_counts(tracer, tmp_path):
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO t (name) VALUES ('a'), ('b'), ('c')"))
+    b = tracer.start()
+    with engine.connect() as conn:
+        result = conn.execute(text("SELECT id FROM t ORDER BY id"))
+        assert len(result.fetchall()) == 3
+    spans = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert spans[-1].data["rows"] == 3
+    engine.dispose()
