@@ -535,6 +535,8 @@ def to_toml(scenario: Mapping[str, Any]) -> str:
             tables[key] = value
             continue
         lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    if "cookies" not in scenario:  # a commented example, one uncomment away
+        lines.append('# cookies = "per_user"   # or "none": one cookie jar per virtual user')
     for req in tables.get("requests", []):
         lines += ["", "[[requests]]"]
         for key, value in req.items():

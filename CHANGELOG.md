@@ -18,8 +18,18 @@ version is below `1.0` the public API may change between minor versions.
 - The `json_count` response check: `{ json_count = "$.items[*]", min = 1 }` (with `min`,
   `max` or both) fails a response whose list is too short or too long (`assertion`).
 
+### Fixed
+
+- Virtual users on one worker no longer share cookies. A `Set-Cookie` from one user's
+  response was sent on the next user's requests through the shared connection pool. Each
+  arrival now keeps its own jar (`cookies = "per_user"`, the default).
+
 ### Changed
 
+- Load scenarios no longer send one virtual user's cookies to another. A scenario that
+  depended on the shared cookies (one login request, then many cookie-less requests) must
+  declare the cookie as an identity `cookies` entry. `cookies = "none"` turns off the
+  response cookies altogether, so only declared cookies are sent.
 - Load scenarios: values from `{var:...}` and `{data:...}` in a request path are URL-encoded
   (`/` and `?` inside a value stay in one segment; query values use `+`/`%` encoding). Use
   `{raw:var:name}` or `{raw:data:source.column}` for the old, unencoded insert. A path that

@@ -34,6 +34,7 @@ import signal
 import time
 import traceback
 from collections import Counter
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
 from ..histogram import Histogram
@@ -143,14 +144,57 @@ class _Acc:
         }
 
 
+#: Limits on one arrival's cookie jar (``cookies = "per_user"``).
+JAR_MAX_COOKIES = 50
+JAR_MAX_VALUE = 4_096
+
+
+def _jar_from_header(value: str | None) -> dict[str, str]:
+    """``a=1; b=2`` (a ``Cookie`` header written by an identity) as a jar."""
+    jar: dict[str, str] = {}
+    for part in (value or "").split(";"):
+        name, sep, cookie_value = part.strip().partition("=")
+        if sep and name:
+            jar[name] = cookie_value
+    return jar
+
+
+def _absorb_set_cookies(jar: dict[str, str], set_cookies: list[str]) -> None:
+    """Keep the name and value of each ``Set-Cookie``; ``Max-Age=0`` (or a negative one)
+    deletes. Path and Domain are ignored: a run has one base URL."""
+    for line in set_cookies:
+        parsed = SimpleCookie()
+        try:
+            parsed.load(line)
+        except CookieError:
+            continue
+        for name, morsel in parsed.items():
+            max_age = morsel["max-age"]
+            if max_age and max_age.lstrip("-").isdigit() and int(max_age) <= 0:
+                jar.pop(name, None)
+            elif len(morsel.value) <= JAR_MAX_VALUE and (name in jar or len(jar) < JAR_MAX_COOKIES):
+                jar[name] = morsel.value
+
+
 class _Ctx:
     """The per-arrival state shared by every request of a flow."""
 
-    __slots__ = ("client", "headers", "lookup", "observed_end", "run_value", "step", "variables")
+    __slots__ = (
+        "client",
+        "headers",
+        "jar",
+        "lookup",
+        "observed_end",
+        "run_value",
+        "step",
+        "variables",
+    )
 
     def __init__(self) -> None:
         self.step = 0
         self.client: Any = None  # a session's own connection; ``None`` = the shared pool
+        #: The cookies this arrival holds (``cookies = "per_user"``); empty otherwise.
+        self.jar: dict[str, str] = {}
         #: perf_counter time to take as the end of the latency (first byte of a held stream,
         #: the websocket handshake) instead of the end of the request; ``None`` = the end.
         self.observed_end: float | None = None
@@ -233,6 +277,8 @@ class _Worker:
         self.q = out_q
         self.stop_event = stop
         self.stopping = False
+        #: ``per_user``: each arrival has its own cookie jar; ``none``: only declared cookies.
+        self.cookies: str = cfg.get("cookies", "per_user")
         seed = cfg.get("seed")
         self.rng = random.Random(None if seed is None else seed * 1_000 + self.k)
         self.items: list[tuple[str, dict[str, Any]]] = [
@@ -349,6 +395,23 @@ class _Worker:
                 return
             await asyncio.sleep(min(delay, STOP_POLL_S))
 
+    def _new_client(self, **kwargs: Any) -> Any:
+        """An ``httpx.AsyncClient`` that keeps no cookies of its own. A response hook drops
+        the cookies a response set before any other coroutine can send a request, so a
+        virtual user never sends a cookie that another one received. Cookies live only in
+        the arrival's jar (``_Ctx.jar``), and only with ``cookies = "per_user"``."""
+        import httpx
+
+        clients: list[Any] = []
+
+        async def forget(_response: Any) -> None:
+            for client in clients:
+                client.cookies.clear()
+
+        client = httpx.AsyncClient(event_hooks={"response": [forget]}, **kwargs)
+        clients.append(client)
+        return client
+
     # ------------------------------------------------------------------ main
     async def run(self, go: Any, start_at: Any) -> None:
         import httpx
@@ -358,7 +421,7 @@ class _Worker:
         limits = httpx.Limits(max_connections=conns, max_keepalive_connections=conns)
         timeout = httpx.Timeout(float(cfg["timeout_s"]))
         self.sem = asyncio.Semaphore(conns)
-        async with httpx.AsyncClient(
+        async with self._new_client(
             base_url=cfg["base_url"],
             limits=limits,
             timeout=timeout,
@@ -484,6 +547,8 @@ class _Worker:
             ctx.headers.update(identity.request_headers())
             ctx.run_value += f";identity={identity_tag(identity.name)}"
             self._acc(step).identities[identity.name] += 1
+        if self.cookies == "per_user":  # an identity's Cookie header seeds the jar
+            ctx.jar = _jar_from_header(ctx.headers.pop("Cookie", None))
         return ctx
 
     async def _send(
@@ -503,6 +568,8 @@ class _Worker:
                 }
             )
             headers["X-Redline-Run"] = ctx.run_value + flow_tag
+            if ctx.jar:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in ctx.jar.items())
             kwargs: dict[str, Any] = {"headers": headers}
             if req.get("has_json"):
                 body = render_vars_value(render_value(req["json"], lookup), variables)
@@ -534,6 +601,8 @@ class _Worker:
             return "extract", sent_at
         except Exception as exc:
             return type(exc).__name__, sent_at
+        if self.cookies == "per_user":
+            _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
         status = response.status_code
         expect = req.get("expect_status")
         if not (status in expect if expect else status < 400):
@@ -574,6 +643,8 @@ class _Worker:
         try:
             async with self.client.stream(req["method"], path, **kwargs) as response:
                 first = time.perf_counter()
+                if self.cookies == "per_user":
+                    _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
                 expect = req.get("expect_status")
                 if not (response.status_code in expect if expect else response.status_code < 400):
                     return str(response.status_code), sent_at
@@ -726,7 +797,7 @@ class _Worker:
         acc.f_max_open = max(acc.f_max_open, self.open_sessions)
         try:
             if flow.get("own_connection"):
-                own = ctx.client = httpx.AsyncClient(
+                own = ctx.client = self._new_client(
                     base_url=self.cfg["base_url"],
                     limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
                     timeout=httpx.Timeout(float(self.cfg["timeout_s"])),

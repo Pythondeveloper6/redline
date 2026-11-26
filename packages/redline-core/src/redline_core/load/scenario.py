@@ -96,6 +96,7 @@ _SCENARIO_KEYS = {
     "identities",
     "identities_file",
     "identity_mode",
+    "cookies",
     "data",
     "auth",
     "flows",
@@ -231,6 +232,9 @@ class Scenario:
     identities: tuple[dict[str, Any], ...] = ()
     identities_file: str | None = None
     identity_mode: str = "round_robin"
+    #: ``per_user``: each virtual user keeps the cookies its own responses set (its jar);
+    #: ``none``: only cookies the scenario declares are sent.
+    cookies: str = "per_user"
     #: CSV / JSON Lines files filling ``{data:source.column}``.
     data: tuple[DataSource, ...] = ()
     auth: AuthSpec | None = None
@@ -268,6 +272,8 @@ class Scenario:
             out["identities_file"] = self.identities_file
         if self.identities or self.identities_file:
             out["identity_mode"] = self.identity_mode
+        if self.cookies != "per_user":
+            out["cookies"] = self.cookies
         if self.data:
             out["data"] = [d.to_dict() for d in self.data]
         if self.auth is not None:
@@ -354,6 +360,9 @@ def parse_scenario(
 
     base_dir = str(Path(source).resolve().parent) if source and Path(source).is_file() else None
     identities, identities_file, identity_mode = parse_identities(data)
+    cookies = data.get("cookies", "per_user")
+    if cookies not in ("per_user", "none"):
+        raise ScenarioError("must be per_user or none", "cookies")
     sources = parse_data_sources(data.get("data"), base_dir)
     auth = parse_auth(data.get("auth"))
 
@@ -415,6 +424,7 @@ def parse_scenario(
         identities=identities,
         identities_file=identities_file,
         identity_mode=identity_mode,
+        cookies=cookies,
         data=sources,
         auth=auth,
         base_dir=base_dir,

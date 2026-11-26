@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+import uuid
 from collections import Counter
 
 import pytest
@@ -363,3 +364,135 @@ def test_a_random_pick_reaches_more_than_one_item(shop):
     run(url, data, rps=60, duration=2)
     opened = {p for p, _ in state.requests if p.startswith("/items/")}
     assert len(opened) >= 2
+
+
+# ------------------------------------------------------------------ cookies per virtual user
+@pytest.fixture
+def cookie_app():
+    """``/login`` sets a fresh session cookie and returns its id; ``/me`` answers 200 only
+    when the cookie it receives is the session named in its query. ``seen`` records every
+    request as (path, status, Cookie header)."""
+    from urllib.parse import parse_qs
+
+    state = Shop()
+    state.seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            path, _, query = self.path.partition("?")
+            cookie = self.headers.get("Cookie") or ""
+            hdrs = {}
+            if path == "/login":
+                sid = uuid.uuid4().hex
+                status, body = 200, {"sid": sid}
+                hdrs["Set-Cookie"] = f"sid={sid}; Path=/"
+            elif path == "/me":
+                want = parse_qs(query).get("sid", [""])[0]
+                ok = bool(want) and f"sid={want}" in cookie.split("; ")
+                status, body = (200, {"ok": True}) if ok else (403, {"error": "not you"})
+            else:
+                status, body = 200, {"ok": True}
+            raw = json.dumps(body).encode()
+            with state.lock:
+                state.seen.append((path, status, cookie))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in hdrs.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    host, port = server.server_address[:2]
+    yield state, f"http://{host}:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+LOGIN_FLOW = {
+    "name": "f",
+    "flows": [
+        {
+            "name": "session",
+            "think_s": [0.05, 0.1],
+            "steps": [
+                {"path": "/login", "extract": {"sid": "$.sid"}},
+                {"path": "/me?sid={var:sid}"},
+            ],
+        }
+    ],
+}
+
+
+def test_each_flow_gets_back_its_own_cookie(cookie_app):
+    state, url = cookie_app
+    run(url, LOGIN_FLOW, rps=100, duration=2)
+    me = [(status, cookie) for path, status, cookie in state.seen if path == "/me"]
+    assert len(me) > 20
+    assert {status for status, _ in me} == {200}
+
+
+def test_plain_requests_send_no_cookie_they_were_not_given(cookie_app):
+    state, url = cookie_app
+    data = {"name": "p", "requests": [{"path": "/login"}, {"path": "/plain"}]}
+    run(url, data, rps=60, duration=2)
+    plain = [cookie for path, _, cookie in state.seen if path == "/plain"]
+    assert len(plain) > 5
+    assert all(cookie == "" for cookie in plain)
+
+
+def test_identity_cookies_seed_the_jar(cookie_app):
+    state, url = cookie_app
+    data = {
+        "name": "i",
+        "identities": [{"name": "u1", "cookies": {"sid": "from-identity"}}],
+        "requests": [{"path": "/plain"}],
+    }
+    run(url, data, rps=40, duration=2)
+    plain = [cookie for path, _, cookie in state.seen if path == "/plain"]
+    assert plain and all(cookie == "sid=from-identity" for cookie in plain)
+
+
+def test_cookies_none_sends_only_declared_cookies(cookie_app):
+    state, url = cookie_app
+    run(url, {**LOGIN_FLOW, "cookies": "none"}, rps=100, duration=2)
+    me = [(status, cookie) for path, status, cookie in state.seen if path == "/me"]
+    assert len(me) > 20
+    assert all(status == 403 and cookie == "" for status, cookie in me)
+
+
+def test_the_shared_client_keeps_no_cookies(cookie_app):
+    import asyncio
+
+    from redline_core.load.worker import _Worker
+
+    _, url = cookie_app
+    worker = _Worker.__new__(_Worker)  # only the client factory is needed
+
+    async def fetch_twice():
+        async with worker._new_client(base_url=url) as client:
+            await client.get("/login")
+            await client.get("/plain")
+            return len(client.cookies.jar)
+
+    assert asyncio.run(fetch_twice()) == 0
+
+
+def test_set_cookie_max_age_zero_deletes_and_the_jar_is_capped():
+    from redline_core.load.worker import JAR_MAX_COOKIES, _absorb_set_cookies
+
+    jar = {"sid": "1"}
+    _absorb_set_cookies(jar, ["sid=; Max-Age=0; Path=/"])
+    assert jar == {}
+    _absorb_set_cookies(jar, ["a=b; Path=/; HttpOnly"])
+    assert jar == {"a": "b"}
+    _absorb_set_cookies(jar, [f"c{i}=x" for i in range(200)])
+    assert len(jar) == JAR_MAX_COOKIES

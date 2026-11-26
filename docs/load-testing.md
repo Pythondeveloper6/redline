@@ -306,6 +306,7 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
 | `ui_url` | config `mount_path`, else `/_redline` | Where the Redline UI is mounted (path on `base_url`'s host, or a full URL); only used for the printed link |
 | `identities`, `identities_file`, `identity_mode` | none | Many users instead of one: see [Identities](#identities) |
+| `cookies` | `"per_user"` | `"per_user"`: each virtual user (flow or request) keeps the cookies its own responses set. `"none"`: only the cookies a scenario declares are sent. See [Cookies](#cookies) |
 | `data` | none | CSV / JSON Lines files that fill `{data:source.column}`: see [Data feeds](#data-feeds) |
 | `auth` | none | A token provider refreshed during the run: see [Token refresh](#token-refresh) |
 | `flows` | none | Weighted journeys of chained requests: see [Flows](#flows). `requests` may then be empty |
@@ -387,6 +388,16 @@ whole flow. The run summary has a `flows` entry (runs, errors, p50/p95/p99, per-
 percentiles) that the CLI prints, and the app's traces carry `flow` and `fstep` tags next to
 `run_id` and `step`, so the bottleneck table gets rows for every step of the journey. Plain
 requests and flows can be mixed; each arrival picks one by weight.
+
+### Cookies
+
+By default each arrival has its own cookie jar. A `Set-Cookie` from a response is sent back
+on that arrival's later requests (a login cookie reaches the steps after the login step), and
+never on another virtual user's requests, even when both run on the same worker. Cookie
+`Path` and `Domain` are ignored because a run has one base URL; `Max-Age=0` deletes a
+cookie. A jar holds at most 50 cookies of up to 4 KB each. A `Cookie` header from an identity
+seeds the jar. Set `cookies = "none"` to send only what the scenario declares. In both modes
+the shared connection pool keeps no cookies of its own.
 
 ### Sessions and think time
 
