@@ -222,3 +222,21 @@ def test_a_run_summary_carries_the_resources_and_the_limit(store, tmp_path):
         server.server_close()
     assert result.summary["limiting_resource"]["resource"] == "pool"
     assert [s["step"] for s in result.summary["resources"]] == [1, 2]
+
+
+def test_summary_reports_kept_dropped_and_recorder_cost():
+    samples = [
+        sample(1, rec_seen=50, rec_kept=50, rec_dropped=0, rec_ms=25.0),
+        sample(1, rec_seen=50, rec_kept=10, rec_dropped=2, rec_ms=25.0),
+        sample(2, rec_seen=0, rec_kept=0, rec_dropped=0, rec_ms=0.0, cpu_pct=10.0),
+    ]
+    one, two = rm.aggregate(samples)
+    assert one["recording"] == {
+        "seen": 100,
+        "kept": 60,
+        "dropped": 2,
+        "ms_per_request": pytest.approx(0.5),
+        "ratio": pytest.approx(100 / 60),
+    }
+    assert two["recording"]["kept"] == 0 and two["recording"]["ratio"] is None
+    assert "rec_seen" not in one["metrics"] and "cpu_pct" in two["metrics"]

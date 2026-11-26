@@ -389,6 +389,14 @@
       "type": "boolean",
       "default": true
     },
+    "run_sample_max_per_s": {
+      "type": "integer",
+      "default": 50
+    },
+    "run_sample_rate": {
+      "type": "number",
+      "default": 1.0
+    },
     "sample_rate": {
       "type": "number",
       "default": 1.0

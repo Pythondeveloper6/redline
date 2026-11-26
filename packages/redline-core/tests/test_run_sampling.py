@@ -67,3 +67,85 @@ def test_sampled_in_traces_of_unknown_runs_are_stored_without_the_run_tags(store
     t = _call(rec, {"X-Redline-Run": "nope;step=2"})
     stored = store.get(t.id)
     assert stored is not None and "run_id" not in stored.tags and "step" not in stored.tags
+
+
+# ---------------------------------------------------------------- cap, rate and modes
+class _Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_cap_limits_kept_traces_per_second():
+    clock = _Clock()
+    s = Sampler(
+        Settings(sample_rate=0.0, always_keep_slower_than_ms=1e9, run_sample_max_per_s=5),
+        clock=clock,
+    )
+    first = [s.keep(rolled=False, status=200, duration_ms=1.0, run=True) for _ in range(20)]
+    assert first.count("run") == 5
+    clock.t += 1.0
+    second = [s.keep(rolled=False, status=200, duration_ms=1.0, run=True) for _ in range(20)]
+    assert second.count("run") == 5
+
+
+def test_slow_and_failed_requests_bypass_the_cap():
+    s = Sampler(Settings(run_sample_max_per_s=1, always_keep_slower_than_ms=100), clock=_Clock())
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True) == "run"
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True) is None
+    assert s.keep(rolled=False, status=500, duration_ms=1.0, run=True) == "error"
+    assert s.keep(rolled=False, status=200, duration_ms=500.0, run=True) == "slow"
+
+
+def test_run_sample_rate_thins_tagged_requests():
+    rolls = iter([0.1, 0.9])
+    s = Sampler(Settings(run_sample_rate=0.5, run_sample_max_per_s=0), rng=lambda: next(rolls))
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True) == "run"
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True) is None
+
+
+def test_probe_request_is_kept_past_the_cap():
+    s = Sampler(Settings(run_sample_max_per_s=1), clock=_Clock())
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True) == "run"
+    assert s.keep(rolled=False, status=200, duration_ms=1.0, run=True, run_probe=True) == "run"
+
+
+def test_rec_full_ignores_the_cap(store):
+    rec = Recorder(
+        Settings(run_sample_max_per_s=1, sample_rate=0.0, always_keep_slower_than_ms=1e9), store
+    )
+    store.save_run(Run(id="live", name="x", status="running", created_at=time.time()))
+    kept = [_call(rec, {"X-Redline-Run": "live;step=1;rec=full"}) for _ in range(10)]
+    assert all(store.get(t.id) is not None for t in kept)
+
+
+def test_rec_off_skips_a_known_run_request(store):
+    rec = Recorder(Settings(), store)
+    store.save_run(Run(id="live", name="x", status="running", created_at=time.time()))
+    _call(rec, {"X-Redline-Run": "live;step=1;rec=off"})
+    assert store.count() == 0  # nothing captured, nothing stored
+
+
+def test_rec_off_is_ignored_for_an_unknown_run(store):
+    rec = Recorder(Settings(), store)
+    t = _call(rec, {"X-Redline-Run": "nope;step=1;rec=off"})
+    assert store.get(t.id) is not None  # an unknown run cannot switch capture off
+
+
+def test_bottleneck_counts_are_scaled_to_the_offered_load(store):
+    rec = Recorder(
+        Settings(sample_rate=0.0, run_sample_max_per_s=0, always_keep_slower_than_ms=1e9),
+        store,
+    )
+    store.save_run(Run(id="scale", name="x", status="running", created_at=time.time()))
+    for _ in range(50):
+        _call(rec, {"X-Redline-Run": "scale;step=1"}, path="/orders")
+    # the app saw 200 requests of which 50 were kept: counts must come back near 200
+    store.save_run_metrics("scale", 1, {"rec_seen": 200, "rec_kept": 50, "rec_dropped": 0}, pid=1)
+    items = store.run_bottlenecks("scale").items
+    route = next(i for i in items if i["kind"] == "route")
+    count = route["per_step"][0]["count"]
+    assert abs(count - 200) <= 20
+    assert route["per_step"][0]["sampling_ratio"] == pytest.approx(4.0)

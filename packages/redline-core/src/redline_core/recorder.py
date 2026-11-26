@@ -497,6 +497,13 @@ class Recorder:
         if not active:
             return builder
         _apply_run_header(builder, headers)
+        if (
+            builder.tags.get("rec") == "off"
+            and "run_id" in builder.tags
+            and self._run_is_known(builder.tags["run_id"])
+        ):
+            builder.active = False  # rec=off: a known run asked for no capture at all
+            return builder
         from .privacy import correlate
 
         correlation = Trace(builder.id, framework, method, path)
@@ -549,8 +556,9 @@ class Recorder:
         request_object: Any = None,
     ) -> Trace:
         """Finish observation without changing the application's result or exception."""
+        started = time.perf_counter()
         try:
-            return self._finish_trace(
+            trace = self._finish_trace(
                 builder,
                 status=status,
                 headers=headers,
@@ -598,6 +606,26 @@ class Recorder:
                     except Exception:
                         _capture_failure("Redline failed to enqueue failure metadata")
             return trace
+        self._note_recording(trace, (time.perf_counter() - started) * 1000.0)
+        return trace
+
+    def _note_recording(self, trace: Trace, ms: float) -> None:
+        """Count one tagged request of a known run and what the recorder spent on it.
+
+        Only requests that went through the run budget are *seen* (their reason is absent or
+        ``run``): a request kept by the sample-rate dice, an error or a slow request is kept in
+        full and is not scaled, so it does not take part in the ratio.
+        """
+        if "run_id" not in trace.tags or trace.tags.get("rec") == "off" or self.store is None:
+            return
+        if not self.settings.run_metrics or not self._run_is_known(trace.tags["run_id"]):
+            return
+        reason = trace.tags.get("sampled_by")
+        if reason not in (None, "run"):
+            return
+        from .run_metrics import note_recording
+
+        note_recording(kept=reason == "run", ms=ms)
 
     def _finish_trace(
         self,
@@ -749,6 +777,8 @@ class Recorder:
             run="run_id" in trace.tags
             and getattr(self.store, "validates_run_tags", False) is True
             and self._run_is_known(trace.tags["run_id"]),
+            run_probe=trace.tags.get("step") == "probe",
+            run_mode=trace.tags.get("rec", "sampled"),
         )
         if (
             "run_id" in trace.tags
@@ -1488,6 +1518,9 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
 
 
 _TRACE_ID = re.compile(r"[0-9a-fA-F]{32}")
+#: ``rec=`` in ``X-Redline-Run``: ``full`` keeps every tagged request (no cap), ``sampled`` (the
+#: default) applies ``run_sample_rate`` and ``run_sample_max_per_s``, ``off`` records nothing.
+_REC_MODES = frozenset(("full", "sampled", "off"))
 
 
 def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
@@ -1522,6 +1555,8 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
             k2, _, v2 = part.partition("=")
             if k2.strip() == "step" and v2.strip():
                 builder.tags["step"] = v2.strip()[:16]
+            elif k2.strip() == "rec" and v2.strip() in _REC_MODES:
+                builder.tags["rec"] = v2.strip()
             elif k2.strip() == "identity" and _IDENTITY_TAG.fullmatch(v2.strip()):
                 builder.tags["identity"] = v2.strip()
             elif k2.strip() == "flow" and _IDENTITY_TAG.fullmatch(v2.strip()):

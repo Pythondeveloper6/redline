@@ -163,7 +163,11 @@ export interface RunSummary {
   generator?: { max_cpu_pct: number; limited_steps: number[] }; metric_source_errors?: string[]
 }
 export interface MetricStat { avg: number; max: number }
-export interface StepMetrics { step: number; samples: number; workers: number; metrics: Record<string, MetricStat> }
+export interface StepMetrics {
+  step: number; samples: number; workers: number; metrics: Record<string, MetricStat>
+  /** What the recorder did in the step (only when the app reported it; see `lib/recording.ts`). */
+  recording?: { seen: number; kept: number; dropped: number; ms_per_request: number | null; ratio: number | null }
+}
 export interface LimitingResource { resource: string; step: number; detail: string; note?: string }
 export interface RunMetrics { id: string; steps: StepMetrics[]; limiting_resource: LimitingResource | null }
 export interface RecoveryInfo { step: number; target_rps: number; baseline_step: number; baseline_p95_ms: number; peak_p95_ms: number; recovered_after_s: number | null; seconds_observed: number }

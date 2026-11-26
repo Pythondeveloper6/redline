@@ -36,6 +36,8 @@ class TraceReader:
     _period_stats = SQLiteStore._period_stats
     _period_where = staticmethod(SQLiteStore._period_where)
     run_bottlenecks = SQLiteStore.run_bottlenecks
+    _sampling_ratios = SQLiteStore._sampling_ratios
+    _budgeted_traces = SQLiteStore._budgeted_traces
     _callsite_for = SQLiteStore._callsite_for
 
     def __init__(self, path):

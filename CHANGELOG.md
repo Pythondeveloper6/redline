@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the
 version is below `1.0` the public API may change between minor versions.
 
+## Unreleased
+
+### Added
+
+- `redline load --recording sampled|full|off` sends the `rec=` part of `X-Redline-Run`.
+  `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a
+  known run's requests capture nothing (the application's latency without Redline).
+- Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
+  store queue, the recorder's own milliseconds per request, and the sampling ratio.
+
+### Changed
+
+- Requests tagged with a running load run are no longer all kept. The new settings
+  `run_sample_rate` (default 1.0) and `run_sample_max_per_s` (default 50, per process) cap
+  them; slow and failed requests and the probe are never capped. Set
+  `run_sample_max_per_s = 0` to keep every tagged request as before. Each worker process has
+  its own budget.
+- The bottleneck table scales each step's query and route counts by the sampling ratio
+  (requests seen over requests kept) and reports `sampling_ratio` per step. Means are not
+  scaled. Traces kept for another reason (error, slow, sample rate) are counted as they are.
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added

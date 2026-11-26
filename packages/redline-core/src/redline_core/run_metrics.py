@@ -30,6 +30,7 @@ __all__ = [
     "aggregate",
     "limiting_resource",
     "note_pool_wait",
+    "note_recording",
     "sampler_for",
 ]
 
@@ -41,6 +42,10 @@ IDLE_S = 8.0
 _pool_wait_ms = 0.0
 _gc_pause_ms = 0.0
 _gc_started = 0.0
+# the recorder's share of a run: tagged requests seen, kept, and the milliseconds it cost
+_rec_seen = 0
+_rec_kept = 0
+_rec_ms = 0.0
 _lock = threading.Lock()
 
 
@@ -48,6 +53,16 @@ def note_pool_wait(ms: float) -> None:
     """Called by the SQLAlchemy integration for every checkout it times."""
     global _pool_wait_ms
     _pool_wait_ms += ms
+
+
+def note_recording(*, kept: bool, ms: float) -> None:
+    """Called by the recorder for each tagged request of a known run that went through the
+    run budget: whether it was kept and what the recorder spent on it."""
+    global _rec_seen, _rec_kept, _rec_ms
+    with _lock:
+        _rec_seen += 1
+        _rec_kept += 1 if kept else 0
+        _rec_ms += ms
 
 
 def _gc_callback(phase: str, info: dict[str, Any]) -> None:
@@ -111,6 +126,7 @@ class RunMetricsSampler:
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
         self._guard = threading.Lock()
+        self._last_dropped = self._store_dropped() or 0
         if _gc_callback not in gc.callbacks:
             gc.callbacks.append(_gc_callback)
 
@@ -142,6 +158,25 @@ class RunMetricsSampler:
         self._known[run_id] = (ok, now)
         return ok
 
+    def _recording_numbers(self, seen: int, kept: int, rec_ms: float) -> dict[str, float]:
+        """The recorder's counters for the last second (``rec_*``), only when there is any."""
+        dropped = self._store_dropped()
+        delta = max(0, dropped - self._last_dropped) if dropped is not None else 0
+        if dropped is not None:
+            self._last_dropped = dropped
+        if not seen and not delta:
+            return {}
+        return {
+            "rec_seen": float(seen),
+            "rec_kept": float(kept),
+            "rec_ms": round(rec_ms, 3),
+            "rec_dropped": float(delta),
+        }
+
+    def _store_dropped(self) -> int | None:
+        value = getattr(self.store, "dropped", None)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     def _ensure_thread(self) -> None:
         if os.getpid() != self._pid:  # forked: the thread did not come along
             self._pid = os.getpid()
@@ -166,10 +201,12 @@ class RunMetricsSampler:
                     return
             wall = time.perf_counter()
             cpu = time.process_time()
-            global _pool_wait_ms, _gc_pause_ms
+            global _pool_wait_ms, _gc_pause_ms, _rec_seen, _rec_kept, _rec_ms
             with _lock:
                 wait, pause = _pool_wait_ms, _gc_pause_ms
                 _pool_wait_ms = _gc_pause_ms = 0.0
+                seen, kept, rec_ms = _rec_seen, _rec_kept, _rec_ms
+                _rec_seen, _rec_kept, _rec_ms = 0, 0, 0.0
             elapsed = max(wall - last_wall, 1e-6)
             sample: dict[str, float] = {
                 "cpu_pct": round((cpu - last_cpu) / elapsed * 100.0, 2),
@@ -181,6 +218,7 @@ class RunMetricsSampler:
             if rss is not None:
                 sample["rss_mb"] = round(rss, 2)
             sample.update(_pool_numbers())
+            sample.update(self._recording_numbers(seen, kept, rec_ms))
             last_wall, last_cpu = wall, cpu
             for run_id, (step, _) in active.items():
                 try:
@@ -228,21 +266,47 @@ def aggregate(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         metrics: dict[str, dict[str, float]] = {}
         names = {k for r in rows for k in r if k not in ("step", "ts", "pid")}
         for name in sorted(names, key=lambda n: (n not in _NAMES, n)):
+            if name.startswith("rec_"):
+                continue  # summed into the recording block below
             values = [float(r[name]) for r in rows if isinstance(r.get(name), (int, float))]
             if values:
                 metrics[name] = {
                     "avg": round(sum(values) / len(values), 3),
                     "max": round(max(values), 3),
                 }
-        out.append(
-            {
-                "step": step,
-                "samples": len(rows),
-                "workers": len({r.get("pid") for r in rows}),
-                "metrics": metrics,
-            }
-        )
+        entry: dict[str, Any] = {
+            "step": step,
+            "samples": len(rows),
+            "workers": len({r.get("pid") for r in rows}),
+            "metrics": metrics,
+        }
+        if any("rec_seen" in r for r in rows):
+            entry["recording"] = _recording(rows)
+        out.append(entry)
     return out
+
+
+def _recording(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What the recorder did during one step, summed over the samples of every process.
+
+    ``seen`` and ``kept`` count the tagged requests that went through the run budget (see
+    :meth:`Recorder._note_recording`). ``ratio`` is ``seen / kept``, the factor counts from
+    the stored traces are scaled by; it is ``None`` (no sample) when nothing was kept.
+    ``ms_per_request`` is the recorder's own time per seen request.
+    """
+
+    def total(name: str) -> float:
+        return sum(float(r[name]) for r in rows if isinstance(r.get(name), (int, float)))
+
+    seen, kept = int(total("rec_seen")), int(total("rec_kept"))
+    ms = total("rec_ms")
+    return {
+        "seen": seen,
+        "kept": kept,
+        "dropped": int(total("rec_dropped")),
+        "ms_per_request": round(ms / seen, 4) if seen else None,
+        "ratio": round(seen / kept, 6) if kept else None,
+    }
 
 
 def _avg(step: Mapping[str, Any], name: str) -> float | None:

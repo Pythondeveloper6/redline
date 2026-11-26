@@ -6002,8 +6002,18 @@ run with `--no-store`, or written to another store, does not tag the app's trace
 those tags with the per-query summaries, so the app must be recording the load. Remember
 [sampling](production.md#sampling): in a profile that keeps 5% of requests you still get
 enough traces at high rps, but at 5 rps you may get none. Requests tagged with a run that
-is registered in the app's store and running are always kept (`sampled_by` is `run`), so a
-low-rate step still produces traces without changing `sample_rate`.
+is registered in the app's store and running are kept (`sampled_by` is `run`), so a low-rate
+step still produces traces without changing `sample_rate`. They are kept at `run_sample_rate`
+(default 1.0) and at most `run_sample_max_per_s` a second (default 50) in each app process,
+so a high-rps run does not make the recorder the bottleneck. Each process has its own budget.
+Slow and failed requests and the probe are kept whatever the budget says.
+
+The header takes a `rec=` part as well, set by `redline load --recording`: `sampled` (the
+default, the budget above), `full` (every request is kept, no cap: measures the recorder at
+full load) or `off` (the app captures nothing for that run: the application's own latency
+without Redline). The bottleneck table scales each step's counts by the sampling ratio
+(requests seen over requests kept), so counts stay comparable to the generator's; the
+means are not scaled, and a step with nothing kept shows no sample.
 
 The run itself (its steps and latency histograms) is written to the same store the app
 uses. The default is `.redline/redline.db` in the working directory, and `--store` points
@@ -11758,6 +11768,8 @@ See [Flamegraphs](flamegraphs.md). Needs `redline-core[profile]`.
 | `badge` | `"auto"` or `bool` | `"auto"` | Inject the floating badge into HTML responses. `auto` means on when the framework is in debug mode (FastAPI, Flask and Litestar: the app's `debug` flag) |
 | `explain_url` | `str` | `None` | A SQLAlchemy URL for a separate plan-capable login (synchronous driver). EXPLAIN, plan and catalog requests for that database type use it so the application's own login stays least-privilege. The password is masked in `redline config` and the API |
 | `run_metrics` | `bool` | `True` | While a registered load run sends this process traffic, sample its CPU, memory, GC pauses and connection pool once a second into the store. Off in the `production` preset |
+| `run_sample_rate` | `float` | `1.0` | Share (0 to 1) of the requests tagged with a registered, running load run that is kept. Slow and failed requests are kept whatever this says |
+| `run_sample_max_per_s` | `int` | `50` | Most tagged load-run requests kept per second in each process (`0` = no cap). Each worker process has its own budget; slow and failed requests and the probe are never capped |
 | `accept_remote_runs` | `bool` | `False` | Accept load runs registered over HTTP by a generator on another host (`POST api/runs/register`, `.../steps`, `.../finish`). Refused while `read_only` is on |
 | `load_from_ui` | `bool` | `False` | Allow starting a [load run](load-testing.md#starting-a-run-from-the-ui) from the UI (`POST api/runs`). Needs `redline-core[load]`. Off whenever `read_only` is on or the `load` feature is off |
 | `checks_from_ui` | `"auto"` or `bool` | `"auto"` | Allow starting [refactor-check](refactor-check.md) baseline and compare runs from the UI (`POST api/checks/runs`). `auto` means on only while the framework is in debug mode; `true` and `false` force it. Needs `redline-core[load]` (httpx). Off whenever `read_only` is on or the `checks` feature is off; the `production` preset sets it to `false`. Reading suites and reports is not affected |

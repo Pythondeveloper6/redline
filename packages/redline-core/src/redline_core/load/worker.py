@@ -240,6 +240,9 @@ class _Worker:
         self.open_sessions = 0
         self.headers = dict(cfg.get("headers") or {})
         self.run_header = cfg["run_id"]
+        #: ``rec=`` for X-Redline-Run; the default ``sampled`` is left out of the header
+        mode = cfg.get("recording", "sampled")
+        self.recording_part = f";rec={mode}" if mode in ("full", "off") else ""
         self.window: dict[int, _Acc] = {}
         self.inflight_by_step: Counter[int] = Counter()
         self.inflight = 0
@@ -495,7 +498,7 @@ class _Worker:
                     for k, v in req.get("headers", {}).items()
                 }
             )
-            headers["X-Redline-Run"] = ctx.run_value + flow_tag
+            headers["X-Redline-Run"] = ctx.run_value + self.recording_part + flow_tag
             kwargs: dict[str, Any] = {"headers": headers}
             if req.get("has_json"):
                 body = render_vars_value(render_value(req["json"], lookup), variables)

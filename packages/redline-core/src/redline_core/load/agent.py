@@ -76,6 +76,7 @@ _ALLOWED_CFG_KEYS = frozenset(
         "worker", "workers", "run_id", "parent_pid", "base_url", "headers", "timeout_s",
         "connections", "max_inflight", "poisson", "seed", "requests", "flows", "steps",
         "identities", "identities_file", "identity_mode", "data", "data_rows", "auth", "base_dir",
+        "recording",
     }
 )  # fmt: skip
 MAX_REQUESTS_PER_CFG = 2_000

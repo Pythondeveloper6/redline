@@ -55,6 +55,8 @@ __all__ = ["RunResult", "default_workers", "run"]
 READY_TIMEOUT_S = 60.0
 START_DELAY_S = 0.25
 EXIT_GRACE_S = 5.0
+#: ``recording`` of :func:`run`: the ``rec=`` part of ``X-Redline-Run`` (see there)
+RECORDING_MODES = ("full", "sampled", "off")
 
 EventCallback = Callable[[str, Any], None]
 
@@ -224,8 +226,14 @@ def run(
     agents: Sequence[str] | None = None,
     agent_token: str | None = None,
     agent_verify: bool | str = True,
+    recording: str = "sampled",
 ) -> RunResult:
     """Run a load test and return its :class:`RunResult` (blocking).
+
+    ``recording`` is sent to every worker as the ``rec=`` part of ``X-Redline-Run``:
+    ``sampled`` (the default: the application's ``run_sample_rate`` and
+    ``run_sample_max_per_s``), ``full`` (keep every request, no cap; measures the recorder
+    at full load) or ``off`` (the application records nothing for this run).
 
     ``stop_event`` is anything with ``is_set()`` (``threading.Event``, a multiprocessing
     event, :class:`~redline_core.load.control.StopFile`); setting it stops the run
@@ -239,6 +247,8 @@ def run(
     Workers are started with the *spawn* method, so a script calling this must guard its
     entry point with ``if __name__ == "__main__":``.
     """
+    if recording not in RECORDING_MODES:
+        raise ScenarioError(f"must be one of {', '.join(RECORDING_MODES)} (got {recording!r})")
     sc = load_scenario(scenario)
     if base_url is not None:
         sc = sc.replace(base_url=validate_base_url(base_url, "--base-url"))
@@ -311,7 +321,16 @@ def run(
             )
 
     engine = _Engine(
-        sc, plans, n_workers, run_id, stop_event, sinks, emit, local_n=local, remote=remote_plan
+        sc,
+        plans,
+        n_workers,
+        run_id,
+        stop_event,
+        sinks,
+        emit,
+        local_n=local,
+        remote=remote_plan,
+        recording=recording,
     )
     status, message = engine.execute()
     steps = engine.finished_steps
@@ -479,7 +498,9 @@ class _Engine:
         *,
         local_n: int | None = None,
         remote: Sequence[tuple[Any, int]] = (),
+        recording: str = "sampled",
     ) -> None:
+        self.recording = recording
         self.local_n = n_workers if local_n is None else local_n
         #: ``[(agent, [global worker numbers])]``: local workers come first
         self.remote: list[tuple[Any, list[int]]] = []
@@ -513,6 +534,7 @@ class _Engine:
             "worker": k,
             "workers": self.n,
             "run_id": self.run_id,
+            "recording": self.recording,
             "parent_pid": os.getpid(),
             "base_url": sc.base_url,
             "headers": dict(sc.headers),
