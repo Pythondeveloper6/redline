@@ -171,9 +171,14 @@ restore = instrument_client_method(
     target=lambda self, args, kwargs: args[0],                      # e.g. the table name
     payload_bytes=lambda self, args, kwargs: payload_size(args[1]),  # request size
     result_bytes=payload_size,           # response size, from the return value
+    after=None,                          # (self, args, kwargs, result) -> None, after a successful call
 )
 # restore() puts the original method back
 ```
+
+`after` runs after each successful call, traced or not, and receives the return value. Use it
+to tag a returned cursor, so the batches it fetches later are named after the call that
+created it. A failing `after` is ignored and the call still returns its result.
 
 | Property | Behaviour |
 |---|---|

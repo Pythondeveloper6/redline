@@ -189,9 +189,21 @@ def fake_pymongo(monkeypatch):
         def find(self, flt=None):
             return Cursor(self)
 
+    class CommandCursor:
+        def _send_message(self, operation):
+            return None
+
+    class Database:
+        name = "app"
+
+        def command(self, command, *args, **kwargs):
+            return {"ok": 1.0}
+
     _module(monkeypatch, "pymongo")
     _module(monkeypatch, "pymongo.collection", Collection=Collection)
     _module(monkeypatch, "pymongo.cursor", Cursor=Cursor)
+    _module(monkeypatch, "pymongo.command_cursor", CommandCursor=CommandCursor)
+    _module(monkeypatch, "pymongo.database", Database=Database)
     from redline_core.contrib import pymongo as integration
 
     integration.uninstrument_pymongo()
@@ -377,8 +389,50 @@ def test_azure_blob_upload_download_delete(tracer, fake_azure):
 def test_missing_library_returns_false_and_never_raises(monkeypatch, module, function):
     from importlib import import_module
 
-    for name in ("pymongo", "kafka", "pika", "google.cloud.storage", "azure.storage.blob"):
+    names = {"pymongo", "kafka", "pika", "google.cloud.storage", "azure.storage.blob"}
+    names |= {n for n in sys.modules if n.startswith("pymongo.")}  # already-imported submodules
+    for name in names:
         monkeypatch.setitem(sys.modules, name, None)  # makes ``import name`` raise ImportError
     mod = import_module(f"redline_core.contrib.{module}")
     assert getattr(mod, function)() is False
     assert not mod._originals
+
+
+class _Cursorish:
+    def open(self, name):
+        return {"cursor": name}
+
+
+def test_after_hook_receives_the_result(tracer):
+    seen = []
+
+    def tag(self, args, kwargs, result):
+        seen.append((args, dict(result)))
+        result["tagged"] = True
+
+    restore = instrument_client_method(_Cursorish, "open", client="acme", after=tag)
+    try:
+        builder = tracer.start()
+        assert _Cursorish().open("orders") == {"cursor": "orders", "tagged": True}
+        tracer.finish(builder)
+        assert _Cursorish().open("x") == {"cursor": "x", "tagged": True}  # untraced too
+    finally:
+        restore()
+    assert seen == [(("orders",), {"cursor": "orders"}), (("x",), {"cursor": "x"})]
+
+
+def test_a_failing_after_hook_keeps_the_result(tracer):
+    seen = []
+
+    def boom(self, args, kwargs, result):
+        seen.append(result)
+        raise RuntimeError("hook")
+
+    restore = instrument_client_method(_Cursorish, "open", client="acme", after=boom)
+    try:
+        builder = tracer.start()
+        assert _Cursorish().open("orders") == {"cursor": "orders"}
+        tracer.finish(builder)
+    finally:
+        restore()
+    assert seen == [{"cursor": "orders"}]

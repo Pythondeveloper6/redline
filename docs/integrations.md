@@ -215,7 +215,7 @@ URLs and credentials are never captured, and an error is recorded as its class n
 
 | Integration | What a span covers | Target | Size |
 |---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, and each network batch of a `find()` cursor (`op="find"`) | `database.collection` | none |
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and `Database.command`, named by the command's first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none |
 | kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes |
 | pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body |
 | Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text |

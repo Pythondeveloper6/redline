@@ -4,13 +4,18 @@ Call :func:`instrument_pymongo` once at startup. Each ``Collection`` write, coun
 ``find_one`` call becomes one ``custom`` span with ``client="mongodb"``, the operation, the
 ``database.collection`` target and, on failure, the exception class. A ``find()`` cursor
 fetches lazily, so its network batches (``Cursor._refresh``) are recorded as ``find``
-spans instead of the cursor's construction. Filters, documents and results are never
-captured. Built on :func:`redline_core.extending.instrument_client_method`; pymongo is
-imported only when this function runs.
+spans instead of the cursor's construction. Aggregation (``aggregate``,
+``aggregate_raw_batches``) and ``list_indexes`` return command cursors: the call is one span,
+and each further batch fetched from the server is a span named after the call that created
+the cursor. Database commands (``Database.command``) are named by their first key only.
+Filters, pipelines, documents and results are never captured. Built on
+:func:`redline_core.extending.instrument_client_method`; pymongo is imported only when this
+function runs.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from redline_core.extending import instrument_client_method
@@ -35,7 +40,14 @@ _COLLECTION_OPS = (
     "estimated_document_count",
     "distinct",
     "create_index",
+    "aggregate",
+    "aggregate_raw_batches",
+    "list_indexes",
+    "drop",
+    "rename",
 )
+#: Collection calls that return a command cursor; their batches take the same operation name.
+_CURSOR_OPS = frozenset({"aggregate", "aggregate_raw_batches", "list_indexes"})
 
 
 def _collection_name(self: Any, args: Any, kwargs: Any) -> str | None:
@@ -47,23 +59,85 @@ def _cursor_target(self: Any, args: Any, kwargs: Any) -> str | None:
     return _collection_name(getattr(self, "collection", None), args, kwargs)
 
 
+def _command_cursor_target(self: Any, args: Any, kwargs: Any) -> str | None:
+    return _collection_name(getattr(self, "_collection", None), args, kwargs)
+
+
+def _command_cursor_op(self: Any, args: Any, kwargs: Any) -> str:
+    origin = getattr(self, "_redline_op", None)
+    return origin if isinstance(origin, str) and origin else "command_cursor"
+
+
+def _tag_cursor(op: str, command_cursor: type) -> Any:
+    """An ``after`` hook that names a returned command cursor after the call that made it."""
+
+    def tag(self: Any, args: Any, kwargs: Any, result: Any) -> None:
+        if isinstance(result, command_cursor):
+            result._redline_op = op
+
+    return tag
+
+
+def _database_target(self: Any, args: Any, kwargs: Any) -> str | None:
+    name = getattr(self, "name", None)
+    return name if isinstance(name, str) else None
+
+
+def _command_name(self: Any, args: Any, kwargs: Any) -> str | None:
+    """The command's name: its first key (or the string itself). Values are never read."""
+    command = args[0] if args else kwargs.get("command")
+    if isinstance(command, str):
+        return command or None
+    if isinstance(command, Mapping) and command:
+        first = next(iter(command))
+        return first if isinstance(first, str) and first else None
+    return None
+
+
 def instrument_pymongo() -> bool:
-    """Patch pymongo's ``Collection`` and ``Cursor``; ``False`` if pymongo is missing."""
+    """Patch pymongo's collections, cursors, command cursors and databases.
+
+    ``False`` if pymongo is missing.
+    """
     if _originals:
         return True
     try:
         from pymongo.collection import Collection
+        from pymongo.command_cursor import CommandCursor
         from pymongo.cursor import Cursor
+        from pymongo.database import Database
     except ImportError:
         return False
     for op in _COLLECTION_OPS:
         if hasattr(Collection, op):
             _originals[f"collection.{op}"] = instrument_client_method(
-                Collection, op, client="mongodb", operation=op, target=_collection_name
+                Collection,
+                op,
+                client="mongodb",
+                operation=op,
+                target=_collection_name,
+                after=_tag_cursor(op, CommandCursor) if op in _CURSOR_OPS else None,
             )
     if hasattr(Cursor, "_refresh"):
         _originals["cursor._refresh"] = instrument_client_method(
             Cursor, "_refresh", client="mongodb", operation="find", target=_cursor_target
+        )
+    if hasattr(CommandCursor, "_send_message"):
+        # one getMore round trip per span; _refresh can return without one, so wrap the send
+        _originals["command_cursor._send_message"] = instrument_client_method(
+            CommandCursor,
+            "_send_message",
+            client="mongodb",
+            operation=_command_cursor_op,
+            target=_command_cursor_target,
+        )
+    if hasattr(Database, "command"):
+        _originals["database.command"] = instrument_client_method(
+            Database,
+            "command",
+            client="mongodb",
+            operation=_command_name,
+            target=_database_target,
         )
     return True
 
