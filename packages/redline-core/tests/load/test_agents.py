@@ -303,6 +303,48 @@ def test_a_clean_inline_config_passes():
     assert validate_worker_cfg(cfg, ()) is None
 
 
+def test_agent_accepts_identity_fields_and_bounds_them():
+    user = {"name": "u1", "headers": {"X-Api-Key": "k1"}, "fields": {"user": "alice"}}
+    assert validate_worker_cfg({**BASE_CFG, "identities": [user]}, ()) is None
+    bad = [
+        ({"name": "u1", "fields": {"user": "x" * 5000}}, "fields"),  # value too long
+        ({"name": "u1", "fields": {f"f{i}": "v" for i in range(300)}}, "fields"),  # too many
+        ({"name": "u1", "fields": {"bad name": "v"}}, "fields"),  # not a field name
+        ({"name": "u1", "fields": {"user": "a\nb"}}, "fields"),  # line break
+        ({"name": "u1", "fields": "alice"}, "fields"),  # not a mapping
+        ({"name": "u1", "headers": {"X-Api-Key": "x" * 5000}}, "headers"),  # same bounds
+        ({"name": "u1", "headers": {"X-Api-Key": "a\rb"}}, "headers"),
+        ({"name": "bad name"}, "name"),
+        ({"name": "u1", "secrets": {}}, "unknown"),
+    ]
+    for identity, expected in bad:
+        problem = validate_worker_cfg({**BASE_CFG, "identities": [identity]}, ())
+        assert problem and expected in problem, (identity, problem)
+
+
+def test_remote_cfg_carries_identity_fields_to_the_agent(tmp_path):
+    from redline_core.load.engine import _Engine
+
+    sc = scenario(
+        "http://app.internal",
+        identities=[{"name": "u1", "fields": {"user": "alice"}, "headers": {"X-A": "1"}}],
+        auth={
+            "provider": "request",
+            "per_identity": True,
+            "request": {"path": "/login", "json": {"user": "{identity:user}"}},
+            "extract": "token",
+        },
+    )
+    engine_ = _Engine.__new__(_Engine)  # only the config builder is used
+    engine_.sc, engine_.plans, engine_.n = sc, [], 1
+    engine_.run_id, engine_.recording = "r1", "sampled"
+    cfg = engine_._remote_cfg(0)
+    assert cfg["identities"] == [
+        {"name": "u1", "headers": {"X-A": "1"}, "cookies": {}, "fields": {"user": "alice"}}
+    ]
+    assert validate_worker_cfg(cfg, ("http://app.internal",)) is None
+
+
 @pytest.mark.parametrize(
     ("target", "ok"),
     [

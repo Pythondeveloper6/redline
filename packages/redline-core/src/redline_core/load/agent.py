@@ -160,6 +160,51 @@ def _check_target(url: str, allow_targets: tuple[str, ...], what: str) -> str | 
     return None
 
 
+MAX_IDENTITY_ENTRIES = 256  # headers, cookies or fields of one identity
+MAX_IDENTITY_VALUE = 4_096  # characters of one identity value
+
+
+def _bounded_map(value: Any, name_pattern: Any, key: str) -> str | None:
+    """Headers, cookies and fields of an identity get the same bounds: a mapping of
+    well-formed names to short single-line strings, at most ``MAX_IDENTITY_ENTRIES``."""
+    if not isinstance(value, dict):
+        return f"identity {key} must be a mapping"
+    if len(value) > MAX_IDENTITY_ENTRIES:
+        return f"identity {key} has too many entries"
+    for k, v in value.items():
+        if not isinstance(k, str) or not name_pattern.match(k):
+            return f"identity {key} has an invalid name"
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, (str, int, float))
+            or len(str(v)) > MAX_IDENTITY_VALUE
+            or "\r" in str(v)
+            or "\n" in str(v)
+        ):
+            return f"identity {key} value is too long, not a string or has a line break"
+    return None
+
+
+def _identity_problem(ident: Any) -> str | None:
+    """Why an identity sent to an agent is refused, or ``None``."""
+    from .variation import _COOKIE, _FIELD, _HEADER, _NAME
+
+    if not isinstance(ident, dict):
+        return "an identity must be an object"
+    extra = sorted(set(ident) - {"name", "headers", "cookies", "fields"})
+    if extra:
+        return f"unknown identity key {extra[0]}"
+    name = ident.get("name")
+    if not isinstance(name, str) or not _NAME.match(name):
+        return "identity names are 1-64 letters, digits, '_', '.', '@' or '-'"
+    if "${" in json.dumps(ident):
+        return "identities must be sent already resolved (no ${VAR})"
+    for key, pattern in (("headers", _HEADER), ("cookies", _COOKIE), ("fields", _FIELD)):
+        if problem := _bounded_map(ident.get(key) or {}, pattern, key):
+            return problem
+    return None
+
+
 def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
     """Why a worker config from a controller is refused, or ``None``.
 
@@ -204,8 +249,8 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
     if cfg.get("identities_file"):
         return "identities must be sent inline, not as a file"
     for ident in cfg.get("identities") or ():
-        if not isinstance(ident, dict) or "${" in json.dumps(ident):
-            return "identities must be sent already resolved (no ${VAR})"
+        if problem := _identity_problem(ident):
+            return problem
     sources = cfg.get("data") or ()
     rows = cfg.get("data_rows")
     if sources and (not isinstance(rows, dict) or any(d.get("name") not in rows for d in sources)):

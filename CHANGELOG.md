@@ -127,6 +127,13 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- A stored run's config holds no value of the `[auth]` token request. Every literal header,
+  JSON or body value of `auth.request` is masked whatever its name (only `{identity:field}`
+  placeholders stay), so a credential under a name the key-based mask did not know is no
+  longer stored.
+- Agents received identities without their `fields`, so a per-identity token request could
+  not render `{identity:field}` on a remote generator. Identity headers, cookies and fields sent
+  to an agent are now bounded (256 entries, 4,096 characters each, no line breaks).
 - A token is read when each request is sent, not copied when the arrival starts. A flow with
   long think time no longer sends a token that expired during its pauses.
 - A token with a lifetime shorter than `refresh_before_s` is refreshed at half its lifetime

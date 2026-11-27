@@ -6878,6 +6878,29 @@ needs the run to exist in the app's store.
 `redline load init --from-traces --data-dir data/ --identities-file users.csv` writes a starting
 scenario with several of these.
 
+### Log each user in as itself
+
+When the app scopes data by user, one shared token is the wrong load. Give every row of
+`users.csv` its own login (the extra columns become identity fields) and ask for one token per
+identity:
+
+```toml
+identities_file = "users.csv"    # columns: name, username, password
+identity_mode = "round_robin"
+
+[auth]
+provider = "request"
+per_identity = true             # one token per user, fetched on first use, refreshed before expiry
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+fail_on_401_ratio = 0.5         # stop with "credentials rejected" if most responses are 401
+```
+
+A run longer than the token lifetime then keeps every user logged in, with no 401s from expiry.
+A JWT's `exp` sets the lifetime when no `expires_extract` or `ttl_s` does. The password column is
+masked in the stored run, and the token never is. For agents (`redline load agent`), identity
+fields travel with the identities, and the token request is the only auth provider they run.
+
 ## 3. Choose the shape
 
 `--steps` finds the knee; `--stages 10:1m,200:30s,10:3m` tests a spike and reports how long p95

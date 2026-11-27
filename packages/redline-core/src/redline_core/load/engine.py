@@ -635,7 +635,12 @@ class _Engine:
         cfg["base_dir"] = None
         if sc.identities or sc.identities_file:
             cfg["identities"] = [
-                {"name": i.name, "headers": dict(i.headers), "cookies": dict(i.cookies)}
+                {
+                    "name": i.name,
+                    "headers": dict(i.headers),
+                    "cookies": dict(i.cookies),
+                    "fields": dict(i.fields),  # the token request reads them ({identity:field})
+                }
                 for i in load_identities(sc.identities, sc.identities_file, sc.base_dir)
             ]
             cfg["identities_file"] = None

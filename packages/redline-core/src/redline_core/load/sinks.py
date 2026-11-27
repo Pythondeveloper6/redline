@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -41,6 +42,32 @@ __all__ = [
 log = logging.getLogger("redline.load")
 
 STORE_RUN_METHODS = ("save_run", "save_run_step", "finish_run")
+
+
+_PLACEHOLDER = re.compile(r"\{identity:[A-Za-z_][A-Za-z0-9_]{0,63}\}")
+
+
+def _masked_template(value: Any) -> Any:
+    """A value of the token request with every literal part masked and every
+    ``{identity:field}`` placeholder kept (it names where the value comes from)."""
+    if isinstance(value, Mapping):
+        return {k: _masked_template(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_masked_template(v) for v in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if not isinstance(value, str):
+        return MASK
+    out: list[str] = []
+    pos = 0
+    for m in _PLACEHOLDER.finditer(value):
+        if m.start() > pos:
+            out.append(MASK)
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(value):
+        out.append(MASK)
+    return "".join(out)
 
 
 def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, Any]:
@@ -153,12 +180,14 @@ def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, 
         request = auth.get("request")
         if isinstance(request, Mapping):
             request = dict(request)
-            if "headers" in request:
-                request["headers"] = headers(request["headers"])
+            # every literal value of the token request is a credential as far as a store is
+            # concerned, whatever its name; only {identity:field} placeholders stay visible
+            if "headers" in request and isinstance(request["headers"], Mapping):
+                request["headers"] = {k: _masked_template(v) for k, v in request["headers"].items()}
             if "json" in request:
-                request["json"] = r.mapping(request["json"])
-            if isinstance(request.get("body"), str):
-                request["body"] = MASK
+                request["json"] = _masked_template(request["json"])
+            if request.get("body") is not None:
+                request["body"] = _masked_template(request["body"])
             auth["request"] = request
         out["auth"] = auth
     return out
