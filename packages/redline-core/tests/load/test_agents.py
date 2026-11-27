@@ -379,3 +379,26 @@ def test_agent_tokens_need_16_characters_and_garbage_gets_a_400(agents):
     for body in ('{"run_id": 1, "workers": [{"auth": 5, "worker": 0}]}', "not json", "[]"):
         r = httpx.post(agents[0] + "/v1/prepare", content=body, headers=headers)
         assert r.status_code == 400
+
+
+def test_an_agent_declares_protocol_2_and_an_older_one_cannot_run_flows(
+    http_server, agents, monkeypatch
+):
+    from redline_core.load.agent import protocol_problem
+
+    _, url = http_server
+    current = RemoteAgent(agents[0], TOKEN).info()
+    assert current["v"] == 2
+    assert protocol_problem(current, flows=True) is None
+    old = {"version": "1", "cpus": 2, "time": 0.0}  # no protocol number: per-arrival latency
+    assert protocol_problem(old, flows=False) is None  # plain requests are the same in both
+    assert "protocol 2" in (protocol_problem(old, flows=True) or "")
+    monkeypatch.setattr(RemoteAgent, "info", lambda self: dict(old))
+    sc = scenario(url, flows=[{"name": "f", "steps": [{"path": "/a"}, {"path": "/a"}]}])
+    with pytest.raises(ScenarioError, match="protocol 2"):
+        engine.run(
+            sc,
+            profile={"mode": "constant", "rps": 5, "duration_s": 1},
+            agents=agents,
+            agent_token=TOKEN,
+        )

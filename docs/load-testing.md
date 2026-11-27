@@ -511,6 +511,10 @@ core is marked `generator_limited` (and listed in `summary.generator.limited_ste
 generator, not the app, may have capped the rate there, so add agents before believing the
 knee.
 
+An agent declares its message protocol (`v`, 2 in this build). A scenario with flows needs
+protocol 2 on every agent: an older agent's step histograms count whole journeys, so the
+controller refuses it before the run starts. Plain-request scenarios run on any agent.
+
 ### Streams and WebSockets
 
 Every request is timed to its **first byte** (headers received) as well as to its **last byte**.
@@ -715,6 +719,7 @@ SCENARIO = {
 | `--json OUT` | also write the results as JSON |
 | `--fail-p95-ms X` | exit 1 if the run-wide p95 exceeds X ms |
 | `--fail-error-rate Y` | exit 1 if the error rate exceeds Y (`0.01` or `1%`) |
+| `--fail-flow-p95-ms NAME=X` | exit 1 if flow NAME's p95 journey latency (think time included) exceeds X ms; repeatable |
 | `--quiet`, `-q` | only print the final table |
 | `--ui-url URL` | the Redline UI address printed in the "See bottlenecks in the Redline UI at ..." line after the run. Default: the scenario's host plus the `mount_path` setting (from `redline.toml` or `REDLINE_MOUNT_PATH`), else `/_redline` |
 
@@ -744,6 +749,11 @@ for numbers you trust, run it from another host.
 ![A load run: steps, latency chart, the knee and the bottlenecks found under load](assets/screenshots/fastapi-load-dark.png){ .rl-shot .rl-only-dark }
 
 ### The step table
+
+Latency and `sent`/`ok`/`errors` count requests (`summary.latency_unit` is `"request"`). A flow
+is one arrival: `arrivals` and `achieved` count arrivals, `request_rps` counts requests, and the
+flow's whole-journey numbers are in `summary.flows`. Runs recorded before this build have no
+`latency_unit`; their flow steps' latency includes think time.
 
 | Column | Meaning |
 |---|---|
@@ -847,8 +857,10 @@ to open a sample trace, with its callsite.
 
 ## CI usage
 
-`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. The exit code is `1` on a
-breach, with the reason printed:
+`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. `--fail-flow-p95-ms checkout=1500`
+gates a flow's journey latency the same way; a flow's p95 is its whole journey, so it is the
+number to compare with a user's wait, while a step's p95 is one request. The exit code is `1`
+on a breach, with the reason printed:
 
 ```yaml
 # .github/workflows/perf.yml (excerpt)

@@ -392,11 +392,20 @@ def check_thresholds(
     *,
     fail_p95_ms: float | None = None,
     fail_error_rate: float | None = None,
+    flow_p95_ms: dict[str, float] | None = None,
 ) -> list[str]:
-    """Breached ``--fail-*`` thresholds (run-wide p95 / error rate), as messages."""
+    """Breached ``--fail-*`` thresholds (run-wide p95 / error rate, and each flow's p95 journey
+    latency from ``summary["flows"]``), as messages."""
     breaches = []
     if fail_p95_ms is not None and summary.get("p95_ms", 0.0) > fail_p95_ms:
         breaches.append(f"p95 {summary['p95_ms']:.1f} ms > {fail_p95_ms:g} ms")
     if fail_error_rate is not None and summary.get("error_rate", 0.0) > fail_error_rate:
         breaches.append(f"error rate {summary['error_rate']:.2%} > {fail_error_rate:.2%}")
+    flows = summary.get("flows") or {}
+    for name, limit in (flow_p95_ms or {}).items():
+        stats = flows.get(name)
+        if not stats or not stats.get("count"):
+            breaches.append(f"flow {name} has no samples")
+        elif stats["p95_ms"] > limit:
+            breaches.append(f"flow {name} p95 {stats['p95_ms']:.1f} ms > {limit:g} ms")
     return breaches

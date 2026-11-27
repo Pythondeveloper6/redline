@@ -191,6 +191,13 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--fail-error-rate", type=_fraction, metavar="Y", help="exit 1 if error rate > Y"
     )
+    p.add_argument(
+        "--fail-flow-p95-ms",
+        action="append",
+        metavar="NAME=X",
+        help="exit 1 if the flow NAME's p95 journey latency (its whole flow, think time "
+        "included) is > X ms; repeat for several flows",
+    )
     p.add_argument("--quiet", "-q", action="store_true", help="only print the final table")
     p.add_argument("--run-id", help=argparse.SUPPRESS)
 
@@ -523,6 +530,25 @@ def _ui_hint(base_url: str, run_id: str, ui_url: str | None = None) -> str:
     return f"{ui.rstrip('/')}/#/load/{run_id}"
 
 
+def _flow_limits(values: list[str] | None, flows: set[str]) -> dict[str, float] | str:
+    """``--fail-flow-p95-ms NAME=X`` values as ``{name: X}``, or the reason one is wrong."""
+    limits: dict[str, float] = {}
+    for item in values or ():
+        name, sep, number = item.partition("=")
+        if not sep or not name:
+            return f"needs NAME=X (got {item!r})"
+        if name not in flows:
+            return f"names a flow the scenario does not have: {name!r}"
+        try:
+            limit = float(number)
+        except ValueError:
+            limit = 0.0
+        if not math.isfinite(limit) or limit <= 0:
+            return f"needs a positive number of milliseconds (got {item!r})"
+        limits[name] = limit
+    return limits
+
+
 def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.scenario == "init":  # pragma: no cover - routed before parsing
         return EXIT_USAGE
@@ -553,6 +579,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     if args.workers is not None and args.workers < 1:
         err.write("redline load: --workers must be ≥ 1\n")
+        return EXIT_USAGE
+    flow_limits = _flow_limits(args.fail_flow_p95_ms, {f.name for f in scenario.flows})
+    if isinstance(flow_limits, str):
+        err.write(f"redline load: --fail-flow-p95-ms {flow_limits}\n")
         return EXIT_USAGE
 
     agents, agent_token = None, None
@@ -665,7 +695,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err.write(f"redline load: run failed: {result.message}\n")
         return EXIT_FAIL
     breaches = check_thresholds(
-        result.summary, fail_p95_ms=args.fail_p95_ms, fail_error_rate=args.fail_error_rate
+        result.summary,
+        fail_p95_ms=args.fail_p95_ms,
+        fail_error_rate=args.fail_error_rate,
+        flow_p95_ms=flow_limits,
     )
     for b in breaches:
         printer.line(f"FAIL: {b}")

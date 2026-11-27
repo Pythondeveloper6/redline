@@ -66,6 +66,9 @@ __all__ = ["worker_main"]
 
 FLUSH_EVERY_S = 1.0
 STOP_POLL_S = 0.05
+#: Message protocol of a tick: 2 means step latency and counts are per request (a flow's
+#: steps each add one sample). Version 1 (no ``v`` key) counted whole journeys per arrival.
+PROTOCOL = 2
 
 
 class _Acc:
@@ -139,6 +142,7 @@ class _Acc:
 
     def to_msg(self) -> dict[str, Any]:
         return {
+            "v": PROTOCOL,
             "ttfb": self.ttfb.to_bytes() if self.ttfb.count else b"",
             "extra": self.extras(),
             "identities": dict(self.identities),
@@ -369,6 +373,7 @@ class _Worker:
         wall = now_wall - self._last_wall
         msg: dict[str, Any] = {
             "type": "tick",
+            "v": PROTOCOL,
             "worker": self.k,
             "t": now_wall - self.t0,
             "steps": steps,

@@ -36,6 +36,8 @@ from urllib.parse import parse_qs, urlsplit
 
 __all__ = ["AgentError", "AgentServer", "RemoteAgent", "decode_event", "serve"]
 
+from .worker import PROTOCOL
+
 MAX_BODY = 64 * 1024 * 1024
 MAX_AGENT_WORKERS = 64
 READY_TIMEOUT_S = 60.0
@@ -158,6 +160,22 @@ def _check_target(url: str, allow_targets: tuple[str, ...], what: str) -> str | 
     if allow_targets and not _target_allowed(url, allow_targets):
         return f"{what} is not in this agent's allowed targets"
     return None
+
+
+def protocol_problem(info: Any, *, flows: bool) -> str | None:
+    """Why an agent cannot run a scenario, or ``None``. From protocol 2 on, a flow's step
+    latency is per request. An older agent sends per-arrival histograms, which must not be
+    mixed with request-level ones, so it cannot run a scenario with flows (plain requests
+    mean the same thing in both)."""
+    if not flows:
+        return None
+    version = info.get("v", 1) if isinstance(info, dict) else 1
+    if isinstance(version, int) and version >= PROTOCOL:
+        return None
+    return (
+        f"the agent runs an older build (protocol {version}); a scenario with flows needs "
+        "protocol 2 on every agent: upgrade the agent"
+    )
 
 
 MAX_IDENTITY_ENTRIES = 256  # headers, cookies or fields of one identity
@@ -518,6 +536,7 @@ class _Handler(BaseHTTPRequestHandler):
                     200,
                     {
                         "version": "1",
+                        "v": PROTOCOL,
                         "cpus": self.agent.max_workers,
                         "time": time.time(),
                         "busy": bool(self.agent.run and not self.agent.run.finished),

@@ -1388,6 +1388,13 @@
         },
         {
           "name": [
+            "--fail-flow-p95-ms"
+          ],
+          "required": false,
+          "help": "exit 1 if the flow NAME's p95 journey latency (its whole flow, think time included) is > X ms; repeat for several flows"
+        },
+        {
+          "name": [
             "--quiet",
             "-q"
           ],

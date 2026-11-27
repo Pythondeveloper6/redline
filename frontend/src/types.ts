@@ -156,6 +156,8 @@ export interface RunSummary {
   knee_step: number | null; max_ok_rps: number | null; verdict: string | null; verdict_detail?: string | null; knee_reason?: string | null
   sent?: number; ok?: number; errors?: number; dropped?: number; error_rate?: number; p50_ms?: number; p95_ms?: number; p99_ms?: number; max_ms?: number
   ttfb_p50_ms?: number; ttfb_p95_ms?: number
+  /** 'request' from per-request latency on; absent on runs recorded before it */
+  latency_unit?: string
   limiting_resource?: LimitingResource; resources?: StepMetrics[]
   recovery?: RecoveryInfo[]; drift?: DriftInfo[]; drift_verdict?: string
   flows?: Record<string, FlowStats>; identities?: { count: number; requests: number; by_name?: Record<string, number>; min?: number; max?: number }

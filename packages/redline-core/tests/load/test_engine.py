@@ -159,3 +159,37 @@ def test_connection_errors_are_classified():
     (st,) = run(sc, workers=1).steps
     assert st.errors == 5 and st.ok == 0
     assert set(st.error_breakdown) == {"ConnectError"}
+
+
+def _tick(values, v=None):
+    """A worker tick's step message: one histogram sample per value, all requests ok."""
+    from redline_core.histogram import Histogram
+
+    h = Histogram()
+    for x in values:
+        h.record(x)
+    msg = {
+        "sent": len(values), "ok": len(values), "errors": 0, "dropped": 0, "breakdown": {},
+        "hist": h.to_bytes(), "svc": b"", "ttfb": b"", "extra": {},
+    }  # fmt: skip
+    if v is not None:
+        msg["v"] = v
+    return msg
+
+
+def test_v1_worker_messages_still_merge():
+    from redline_core.load.engine import _StepAgg
+    from redline_core.load.profile import StepPlan
+
+    plan = StepPlan(1, 10.0, 0.0, 10.0)
+    # a scenario without flows: an arrival of an older worker is one request, so it merges
+    plain = _StepAgg(plan)
+    plain.add(_tick([10.0] * 5))
+    assert plain.sent == 5 and plain.hist.count == 5 and not plain.legacy
+    # with flows, an older worker's histogram holds whole journeys: it is not mixed in
+    flows = _StepAgg(plan, flows=True)
+    flows.add(_tick([900.0] * 5))  # version 1: per arrival
+    flows.add(_tick([12.0] * 3, v=2))  # version 2: per request
+    assert flows.legacy
+    assert flows.sent == 3 and flows.hist.count == 3
+    assert flows.hist.percentile(95) < 100
