@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import base64
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +38,13 @@ __all__ = [
     "analyze",
     "check_thresholds",
     "find_knee",
+    "recording_notes",
 ]
+
+#: The recording warnings: store-queue drops above this share of the tagged requests, and the
+#: recorder's own time above this share of the step's mean request time.
+RECORDING_DROP_WARN = 0.01
+RECORDING_COST_WARN = 0.05
 
 #: A recovered p95 is within this factor of the level before the spike, for 3 seconds running.
 RECOVERY_FACTOR = 1.25
@@ -385,6 +391,47 @@ def analyze(
         "p99_ms": _r(total.percentile(99)) if total.count else 0.0,
         "max_ms": _r(total.max) if total.count else 0.0,
     }
+
+
+def recording_notes(
+    resources: Sequence[Mapping[str, Any]] | None, steps: Sequence[StepResult]
+) -> list[str]:
+    """Lines for the console about the recorder's share of each step: tagged requests kept and
+    seen, the store-queue drops, and the recorder's time per request. A warning follows a
+    step's line when drops pass ``RECORDING_DROP_WARN`` of the tagged requests, or the
+    recorder's time per request passes ``RECORDING_COST_WARN`` of the step's mean request time.
+    A step with nothing kept says "no sample", not zero. Steps without a ``recording`` block
+    print nothing."""
+    means = {s.step: s.hist.mean for s in steps}
+    lines: list[str] = []
+    for entry in resources or []:
+        rec = entry.get("recording")
+        if not isinstance(rec, Mapping):
+            continue
+        number = int(entry["step"])
+        seen, kept = int(rec.get("seen") or 0), int(rec.get("kept") or 0)
+        dropped = int(rec.get("dropped") or 0)
+        if kept == 0:
+            lines.append(f"recording step {number}: no sample (no tagged request was kept)")
+        else:
+            lines.append(
+                f"recording step {number}: kept {kept:,} of {seen:,} tagged requests "
+                f"(ratio {rec['ratio']}), dropped {dropped:,}, "
+                f"recorder {rec.get('ms_per_request')} ms per request"
+            )
+        if seen and dropped / seen > RECORDING_DROP_WARN:
+            lines.append(
+                f"  warning: the store queue dropped {dropped / seen:.1%} of the tagged "
+                "requests; their counts are incomplete"
+            )
+        per_request = rec.get("ms_per_request")
+        mean = means.get(number)
+        if per_request and mean and per_request / mean > RECORDING_COST_WARN:
+            lines.append(
+                f"  warning: the recorder takes {per_request / mean:.0%} of the mean request "
+                "time; compare with --recording off"
+            )
+    return lines
 
 
 def check_thresholds(

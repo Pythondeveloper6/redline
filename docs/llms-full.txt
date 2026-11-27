@@ -5205,13 +5205,15 @@ Limits:
   first span it records after the response becomes a trace with method `TASK`, route
   `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
   `late_thread_work` with the number of thread tasks still running when it ended, so the
-  request page can show that work continued. Late jobs are kept when their request was kept,
+  request page shows a "Work continued after the response" notice that links to the job
+  traces tagged with the request's id (or says that none was recorded). Late jobs are kept when their request was kept,
   stop `late_thread_job_max_s` (300 s) after the request ended, and are off with
   `late_thread_jobs = False`. A thread that never returns never produces a stored job. Wait
   for the futures before returning if you want the work in the request's own trace.
 
 The timeline groups the spans of a request into one **lane per thread** when work ran on more
-than one thread, the main thread first. Time that only pool threads covered does not count
+than one thread, the main thread first. A late job is not drawn in the request's timeline; it
+is its own trace, reached from the notice above. Time that only pool threads covered does not count
 as covered for the [unattributed-time](detectors.md#unattributed-time) check, so a parallel
 pool cannot hide a gap on the request thread; the finding reports `thread_ms`, the time only
 other threads covered.
@@ -6095,6 +6097,10 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   instance recorded the run; a warning names the instances that did not. The probe request
   goes to the scenario's `base_url` only, so with a load balancer in front of the instances
   the probe can fail for the instances it did not reach: use `--no-probe` there.
+  The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
+  it later, from the instances' stores, run
+  `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
+  (optionally `--json OUT`, which writes `{run_id, bottlenecks}`).
 
 ## Profiles
 
@@ -8886,7 +8892,13 @@ library that renames a patched method makes `instrument_*()` report `partial` in
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
-Asynchronous drivers (motor, aiokafka) are not covered; wrap their coroutine methods with the helper.
+The asynchronous MongoDB driver, motor, is covered by `instrument_motor()` (in the pymongo
+module): each awaited collection call is one span that lasts until its result arrives. Its
+cursor batches are not separate spans, and it was checked against a stand-in library in the
+test suite, not against a live motor install (motor is not in the CI job). Motor runs each call
+in a worker thread, so with `instrument_threads()` and `instrument_pymongo()` both on, the same
+call is also recorded as a pymongo span; use `instrument_motor()` alone for a motor application.
+aiokafka is not covered; wrap its coroutine methods with the helper.
 
 ## Threads and pools
 
@@ -9189,7 +9201,7 @@ created it. A failing `after` is ignored and the call still returns its result.
 | Sizes | `payload_size(value)` measures only bytes-like and text values; anything else is `None` rather than serialized to be measured |
 | Errors | the exception class name only, never its message; the exception is re-raised unchanged |
 | Safety | a hook that raises is ignored (the call still runs and is recorded); the target is redacted and capped at 200 characters |
-| Async | coroutine functions are wrapped as coroutines |
+| Async | coroutine functions are wrapped as coroutines; a plain method that returns an awaitable (a future) is timed until that awaitable completes |
 | Idempotent | wrapping an already wrapped method does nothing; the undo function restores the original and does nothing if another patch replaced yours |
 | Cost | outside a traced request, one `ContextVar` read per call |
 
@@ -11517,6 +11529,12 @@ Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved
 unknown scheme fails with the list of installed backends. The registry lives in
 `redline_core.storage.registry`.
 
+A backend author can run the run checks of the store contract against a new backend:
+subclass `redline_core.testing.store_contract.StoreRunContract` in a test module and give it a
+`store` fixture that returns a fresh, empty store. The checks cover saving and listing runs,
+deleting them, the per-step bottleneck counts of tagged traces, and that other runs' traces are
+not counted. The kit does not import pytest.
+
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an
 **extended** protocol, `redline_core.storage.ExtendedStore`. A store that lacks a method, or
@@ -13326,6 +13344,7 @@ redline export --store DB [ID --html OUT]   OTLP preview/send, or one HTML summa
 redline digest --store DB --webhook URL    post newly seen issues to a chat webhook
 redline init                          write a starter redline.toml and update .gitignore
 redline load init ...                 write a scenario file
+redline load report RUN_ID --register-url URL ...   rebuild a run's merged bottleneck table
 redline check record|compare|run|init|show|ratchet|comment|verify|findings|compare-live   refactor check: prove a refactor is safe
 redline instrumentation --store DB    what redline cannot see (inactive integrations, truncated traces, drops)
 redline mcp --store DB                serve read-only tools to an AI agent over MCP (stdio)

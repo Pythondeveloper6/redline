@@ -247,7 +247,13 @@ library that renames a patched method makes `instrument_*()` report `partial` in
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
-Asynchronous drivers (motor, aiokafka) are not covered; wrap their coroutine methods with the helper.
+The asynchronous MongoDB driver, motor, is covered by `instrument_motor()` (in the pymongo
+module): each awaited collection call is one span that lasts until its result arrives. Its
+cursor batches are not separate spans, and it was checked against a stand-in library in the
+test suite, not against a live motor install (motor is not in the CI job). Motor runs each call
+in a worker thread, so with `instrument_threads()` and `instrument_pymongo()` both on, the same
+call is also recorded as a pymongo span; use `instrument_motor()` alone for a motor application.
+aiokafka is not covered; wrap its coroutine methods with the helper.
 
 ## Threads and pools
 

@@ -36,6 +36,7 @@ __all__ = [
     "batched_sql",
     "build_helper_fix",
     "build_raw_fix",
+    "is_dynamic_statement",
     "param_limit",
     "why_not_batched",
 ]
@@ -79,6 +80,11 @@ REASON_AGG = (
 REASON_NO_PREDICATE = "the WHERE clause has no equality predicate of {col} against one bound value"
 REASON_REUSED = "the bound value is used more than once in the statement"
 REASON_MANY = "the statement has more than one placeholder, so the keys cannot go in one IN list"
+REASON_DYNAMIC = (
+    "the statement is built at run time (an f-string, concatenation, format() or a variable), "
+    "so its text is not in the source to rewrite in place; write the batched statement by hand "
+    "from the SQL the trace recorded"
+)
 
 
 def param_limit(vendor: str) -> int:
@@ -386,6 +392,25 @@ def _query_lines(
         f"{inner}    {rows}.setdefault(_row.{_bare(rewrite.key)}, []).append(_row)\n",
     ]
     return lines
+
+
+def is_dynamic_statement(tree: ast.Module, line: int) -> bool:
+    """Whether the ``execute()`` call on ``line`` takes a statement that is not one plain string
+    (``text("...")`` or a driver string literal): an f-string, a concatenation, ``format()``,
+    or a variable. Such a statement cannot be rewritten in the source, so the reason is
+    :data:`REASON_DYNAMIC`, not the generic batching hint."""
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+            and node.args
+            and node.lineno <= line <= (node.end_lineno or node.lineno)
+        ):
+            continue
+        if _statement_sql(node) is None:
+            return True
+    return False
 
 
 def _enclosing_function(

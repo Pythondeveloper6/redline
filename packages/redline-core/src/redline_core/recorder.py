@@ -147,6 +147,10 @@ def current() -> TraceBuilder | None:
     return None if builder is None or builder.finished else builder
 
 
+#: Why the hook takes the builder and not the span: it is asked where a span goes before the
+#: span is built, at the three call sites that create spans (``_live_builder``). A late span
+#: whose request has no job to go to is then dropped without building it, and the first late
+#: span of a thread task is the one that starts the job. Passing the span would build it first.
 #: Set by ``contrib.threads``: called with a finished request's builder when work that
 #: outlived the request records a span. It returns the builder the span belongs to (a job
 #: trace it started and switched into the context) or ``None`` to drop the span.

@@ -168,6 +168,27 @@ def _run_after(
         pass
 
 
+async def _await_recorded(
+    awaitable: Any,
+    kind: SpanKind,
+    client: str,
+    operation: str,
+    target: Any,
+    start: float,
+    payload: int | None,
+    sized: Callable[[Any], int | None],
+) -> Any:
+    """Await the result of a traced call that returned an awaitable and record the span when it
+    completes (or fails), so the span covers the wait."""
+    try:
+        value = await awaitable
+    except BaseException as exc:
+        _record(kind, client, operation, target, start, payload, exc, None)
+        raise
+    _record(kind, client, operation, target, start, payload, None, sized(value))
+    return value
+
+
 def instrument_client_method(
     owner: Any,
     method: str,
@@ -265,18 +286,18 @@ def instrument_client_method(
                 _run_after(after, bound[0], bound[1], kwargs, result)
                 return result
             op, tgt, size = describe(bound[0], bound[1], kwargs)
-            start, error, result = _perf(), None, None
+            start = _perf()
             try:
                 result = original(*args, **kwargs)
                 _run_after(after, bound[0], bound[1], kwargs, result)
-                return result
             except BaseException as exc:
-                error = exc
+                _record(kind, client, op, tgt, start, size, exc, None)
                 raise
-            finally:
-                _record(
-                    kind, client, op, tgt, start, size, error, sized(result) if not error else None
-                )
+            if inspect.isawaitable(result):
+                # a driver whose call returns a future: the call lasts until the future is done
+                return _await_recorded(result, kind, client, op, tgt, start, size, sized)
+            _record(kind, client, op, tgt, start, size, None, sized(result))
+            return result
 
     setattr(wrapper, _MARK, True)
     setattr(owner, method, wrapper)

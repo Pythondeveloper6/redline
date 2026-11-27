@@ -379,18 +379,20 @@ def _open_http_sink(url: str, token: str | None, err: TextIO) -> Any:
     return sink
 
 
-def _print_merged_bottlenecks(
-    printer: Any, urls: list[str], token: str | None, run_id: str
-) -> None:
-    """The bottleneck table of a run registered with several applications, merged (top rows)."""
+def _merged_bottlenecks(urls: list[str], token: str | None, run_id: str) -> dict[str, Any] | None:
+    """The bottleneck table of a run registered with several applications, merged over them."""
     from .load.sinks import HttpSink, MultiSink
 
     readers = [HttpSink(url, token) for url in urls]
     try:
-        table = MultiSink(readers).bottlenecks(run_id)
+        return MultiSink(readers).bottlenecks(run_id)
     finally:
         for reader in readers:
             reader.close()
+
+
+def _print_merged_bottlenecks(printer: Any, urls: list[str], table: dict[str, Any] | None) -> None:
+    """The top rows of a merged bottleneck table (nothing when it has no rows)."""
     if not table or not table["items"]:
         return
     printer.line(f"bottlenecks merged over {len(urls)} applications (top by growth):")
@@ -521,6 +523,59 @@ def _ui_hint(base_url: str, run_id: str, ui_url: str | None = None) -> str:
         parts = urlsplit(base_url)
         ui = f"{parts.scheme}://{parts.netloc}/" + ui.lstrip("/")
     return f"{ui.rstrip('/')}/#/load/{run_id}"
+
+
+def _add_to_json(path: str, extra: dict[str, Any]) -> None:
+    """Adds the keys of ``extra`` to the top level of the JSON document at ``path``."""
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    doc.update(extra)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, default=str)
+
+
+def _configure_load_report(p: argparse.ArgumentParser) -> None:
+    p.add_argument("run_id", help="the run id the load run printed")
+    p.add_argument(
+        "--register-url",
+        action="append",
+        metavar="URL",
+        help="an application that recorded the run (its Redline mount, e.g. "
+        "https://app.example/_redline); repeat for each application instance",
+    )
+    p.add_argument(
+        "--token-file", metavar="PATH", help="file holding the Redline access token (one line)"
+    )
+    p.add_argument(
+        "--json", metavar="OUT", help="also write the merged table as JSON (key bottlenecks)"
+    )
+
+
+def _cmd_load_report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """Rebuilds the merged bottleneck table of a run from the applications that recorded it."""
+    urls = [u.strip() for u in args.register_url or []]
+    if not urls:
+        err.write("redline load report: needs --register-url (one per application)\n")
+        return EXIT_USAGE
+    if not all(url.startswith(("http://", "https://")) for url in urls):
+        err.write("redline load report: --register-url must be an http:// or https:// URL\n")
+        return EXIT_USAGE
+    ok, token = _register_token(args, err)
+    if not ok:
+        return EXIT_USAGE
+    try:
+        table = _merged_bottlenecks(urls, token, args.run_id)
+    except Exception as exc:
+        err.write(f"redline load report: cannot read the applications: {exc}\n")
+        return EXIT_FAIL
+    if not table or not table["items"]:
+        err.write(f"redline load report: no traces tagged with run {args.run_id}\n")
+        return EXIT_FAIL
+    _print_merged_bottlenecks(_Printer(out, quiet=False), urls, table)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump({"run_id": args.run_id, "bottlenecks": table}, fh, indent=2, default=str)
+    return EXIT_OK
 
 
 def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -655,7 +710,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             printer.line(f"Open the run in Redline: {shown}/#/load/{run_id}")
         if len(register_urls) > 1:
             try:
-                _print_merged_bottlenecks(printer, register_urls, register_token, run_id)
+                table = _merged_bottlenecks(register_urls, register_token, run_id)
+                _print_merged_bottlenecks(printer, register_urls, table)
+                if table and args.json:
+                    _add_to_json(args.json, {"merged_bottlenecks": table})
             except Exception as exc:  # the run is over: a failed merge must not fail it
                 err.write(f"warning: cannot merge the bottleneck tables: {exc}\n")
     elif store_path and sinks and not isinstance(sinks[0], JsonSink):
@@ -698,6 +756,10 @@ def _print_final(printer: _Printer, result: Any) -> None:
             breakdown[key] = breakdown.get(key, 0) + n
     if breakdown:
         printer.line("errors: " + ", ".join(f"{k} ×{v}" for k, v in sorted(breakdown.items())))
+    from .load.analysis import recording_notes
+
+    for line in recording_notes(s.get("resources"), result.steps):
+        printer.line(line)
     if "ttfb_p95_ms" in s:
         printer.line(
             f"first byte: p50 {fmt_ms(s['ttfb_p50_ms'])}  p95 {fmt_ms(s['ttfb_p95_ms'])}"
@@ -2470,6 +2532,11 @@ COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], Handle
         {
             "init": ("write a scenario file", _configure_init, _cmd_init),
             "agent": ("run a remote load generator for a controller", _configure_agent, _cmd_agent),
+            "report": (
+                "rebuild the merged bottleneck table of a run registered with several apps",
+                _configure_load_report,
+                _cmd_load_report,
+            ),
         },
     ),
     "check": (

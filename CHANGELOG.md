@@ -27,13 +27,19 @@ version is below `1.0` the public API may change between minor versions.
   `list_indexes`, `drop`, `rename`, each further batch of an aggregation cursor (named after
   the call that created it) and `Database.command` (named by the command's first key). Before,
   their time appeared as unattributed time.
+- `instrument_motor()` (in the pymongo module) records the awaited collection calls of motor,
+  the asyncio MongoDB driver: one span per call, lasting until its result arrives. It is
+  tested against a stand-in motor module; the real-library test is skipped when motor is not
+  installed, and motor is not in the CI job.
 - `instrument_client_method` takes an `after` hook, called with the result of each successful
   call, traced or not. It lets a method that returns a cursor tag it for later spans.
 - The raw-SQL N+1 rewrite covers joins, a key predicate anywhere in an `AND` chain, driver
   `?`/`%s` placeholders, `.first()`/`.fetchone()` results (code block), aggregates with
   `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
   Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
-  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`.
+  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`, and
+  a statement built at run time (an f-string, concatenation, `format()` or a variable), which
+  gets its own reason instead of the generic batching hint.
 - `redline load --register-url` can be repeated: one run is registered with several
   application instances, each with its own store, and no PostgreSQL is needed. The recording
   probe passes only when every instance recorded the run (a warning names the others); the
@@ -41,17 +47,31 @@ version is below `1.0` the public API may change between minor versions.
   samples are merged per step.
 - Store backends by URL scheme: a package registers a `redline.stores` entry point, and
   `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
+- `redline load report RUN_ID --register-url URL ...` rebuilds a run's merged bottleneck table
+  from the applications that recorded it (`--json OUT` writes `{run_id, bottlenecks}`).
+  `redline load --json` adds the merged table under `merged_bottlenecks` when several
+  `--register-url` flags are given.
+- `redline_core.testing.store_contract.StoreRunContract`: a contract kit for store backends.
+  A backend's test module subclasses it with a `store` fixture and runs the run checks
+  (run round trip, listing, deletion, per-step bottleneck counts, other runs not counted).
+  The `testing` module is now a package; its names are unchanged.
 
 - `redline load --recording sampled|full|off` sends the `rec=` part of `X-Redline-Run`.
   `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a
   known run's requests capture nothing (the application's latency without Redline).
 - Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
-  store queue, the recorder's own milliseconds per request, and the sampling ratio.
+  store queue, the recorder's own milliseconds per request, and the sampling ratio. The
+  console prints one `recording step N` line per step, and warns when drops pass 1% of the
+  tagged requests or the recorder's time passes 5% of the mean request time. The
+  `shared-dev` and `production` presets name the run budget (`run_sample_rate`,
+  `run_sample_max_per_s`) with its default values.
 
 - Work a request started on a thread that outlives it is recorded as a job trace
   (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
   `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
 - The timeline shows one lane per thread when a request ran work on several threads.
+- A request whose thread work was still running when it ended shows a "Work continued after
+  the response" notice that links to its job traces, found by the `parent_trace_id` tag.
 
 - Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
   integrations run against the real libraries in the integration CI job. They check that each
@@ -151,6 +171,9 @@ version is below `1.0` the public API may change between minor versions.
 - SQL that an application ran through a direct driver connection was recorded twice when an
   engine on the same driver was also instrumented.
 - `note_pool_wait` updates its counter under the same lock the sampler reads it with.
+- A wrapped client method that returns an awaitable without being a coroutine function (a
+  future, as some asyncio drivers do) is timed until the awaitable completes. Before, its span
+  was recorded at the moment the future was returned, so it showed no wait.
 
 
 - The Celery integration recorded no jobs in a worker that starts its pre-fork children with
