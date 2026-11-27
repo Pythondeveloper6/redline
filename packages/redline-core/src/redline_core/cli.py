@@ -756,6 +756,10 @@ def _print_final(printer: _Printer, result: Any) -> None:
             breakdown[key] = breakdown.get(key, 0) + n
     if breakdown:
         printer.line("errors: " + ", ".join(f"{k} ×{v}" for k, v in sorted(breakdown.items())))
+    from .load.analysis import recording_notes
+
+    for line in recording_notes(s.get("resources"), result.steps):
+        printer.line(line)
     if "ttfb_p95_ms" in s:
         printer.line(
             f"first byte: p50 {fmt_ms(s['ttfb_p50_ms'])}  p95 {fmt_ms(s['ttfb_p95_ms'])}"

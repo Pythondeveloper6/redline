@@ -56,7 +56,11 @@ version is below `1.0` the public API may change between minor versions.
   `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a
   known run's requests capture nothing (the application's latency without Redline).
 - Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
-  store queue, the recorder's own milliseconds per request, and the sampling ratio.
+  store queue, the recorder's own milliseconds per request, and the sampling ratio. The
+  console prints one `recording step N` line per step, and warns when drops pass 1% of the
+  tagged requests or the recorder's time passes 5% of the mean request time. The
+  `shared-dev` and `production` presets name the run budget (`run_sample_rate`,
+  `run_sample_max_per_s`) with its default values.
 
 - Work a request started on a thread that outlives it is recorded as a job trace
   (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
