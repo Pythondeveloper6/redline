@@ -66,6 +66,8 @@ version is below `1.0` the public API may change between minor versions.
   (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
   `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
 - The timeline shows one lane per thread when a request ran work on several threads.
+- A request whose thread work was still running when it ended shows a "Work continued after
+  the response" notice that links to its job traces, found by the `parent_trace_id` tag.
 
 - Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
   integrations run against the real libraries in the integration CI job. They check that each
