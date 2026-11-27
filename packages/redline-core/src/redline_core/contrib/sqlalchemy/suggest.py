@@ -196,7 +196,7 @@ class SQLAlchemyFixSuggester:
                 docs_url=DOCS_RAW,
             )
         many = bool(spans[0].data.get("many"))
-        from .rawfix import PARAM_LIMITS, param_limit, why_not_batched
+        from .rawfix import PARAM_LIMITS, REASON_DYNAMIC, param_limit, why_not_batched
 
         vendor = str(spans[0].data.get("vendor") or "other")
         limit = param_limit(vendor)
@@ -206,6 +206,8 @@ class SQLAlchemyFixSuggester:
             else "databases cap at about 1,000 to 65,000"
         )
         reason = None if many else why_not_batched(str(spans[0].data.get("sql", "")), column)
+        if not many and self._is_dynamic(callsite):
+            reason = REASON_DYNAMIC
         if many:
             batch = "executemany() already batches these writes"
         elif reason:
@@ -233,6 +235,17 @@ class SQLAlchemyFixSuggester:
             confidence="medium" if callsite and callsite.code else "low",
             docs_url=DOCS_RAW,
         )
+
+    def _is_dynamic(self, callsite: Any) -> bool:
+        """Whether the callsite's ``execute()`` takes a statement built at run time."""
+        from .rawfix import is_dynamic_statement
+
+        if callsite is None:
+            return False
+        loaded = self._read(callsite.file)
+        if loaded is None:
+            return False
+        return is_dynamic_statement(loaded[1], callsite.line)
 
     def _calls_text(self, callsite: Any) -> bool:
         """Whether the statement at the callsite (up to 8 lines of it) calls ``text(``."""

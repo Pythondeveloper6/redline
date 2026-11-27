@@ -33,7 +33,9 @@ version is below `1.0` the public API may change between minor versions.
   `?`/`%s` placeholders, `.first()`/`.fetchone()` results (code block), aggregates with
   `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
   Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
-  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`.
+  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`, and
+  a statement built at run time (an f-string, concatenation, `format()` or a variable), which
+  gets its own reason instead of the generic batching hint.
 - `redline load --register-url` can be repeated: one run is registered with several
   application instances, each with its own store, and no PostgreSQL is needed. The recording
   probe passes only when every instance recorded the run (a warning names the others); the

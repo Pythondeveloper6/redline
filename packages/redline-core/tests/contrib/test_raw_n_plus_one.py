@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import shutil
 import subprocess
@@ -131,12 +132,24 @@ def test_a_dynamic_statement_gets_the_code_block_not_a_diff(tracer, project):
     issue = next(i for i in detect(trace, tmp_path) if i.kind == "n_plus_one")
     assert issue.suggestion.diff is None
     assert "bindparam" in issue.suggestion.code
-    assert "32,766" in issue.suggestion.summary
+    assert "built at run time" in issue.suggestion.summary  # the reason, not the generic hint
+    assert "replace the per-row SELECT" not in issue.suggestion.summary
+
+
+def test_a_statement_built_at_run_time_is_detected_at_the_callsite():
+    from redline_core.contrib.sqlalchemy.rawfix import is_dynamic_statement
+
+    dynamic = (
+        "def f(conn, y):\n"
+        '    rows = conn.execute(f"SELECT id FROM items WHERE order_id = {y}").all()\n'
+        "    return rows\n"
+    )
+    assert is_dynamic_statement(ast.parse(dynamic), 2)
+    assert not is_dynamic_statement(ast.parse(SOURCE), 7)  # a literal text() is not dynamic
+    assert not is_dynamic_statement(ast.parse(SOURCE), 1)  # no statement on that line
 
 
 # ── wider raw-SQL shapes (joins, driver placeholders, helpers, reasons) ─────────────────
-
-import ast  # noqa: E402
 
 from redline_core.contrib.sqlalchemy.rawfix import (  # noqa: E402
     build_helper_fix,
