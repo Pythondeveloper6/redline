@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .model import Trace
+from ..model import Trace
 
 _capture: ContextVar[tuple[str, list[Trace]] | None] = ContextVar(
     "redline_test_capture", default=None
@@ -76,7 +76,7 @@ def assert_traces(
 @contextmanager
 def assert_no_queries() -> Iterator[None]:
     """Assert a block inside an active instrumented request does not access SQL."""
-    from .recorder import current
+    from ..recorder import current
 
     builder = current()
     if builder is None or not builder.active:

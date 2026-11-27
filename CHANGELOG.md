@@ -43,6 +43,14 @@ version is below `1.0` the public API may change between minor versions.
   samples are merged per step.
 - Store backends by URL scheme: a package registers a `redline.stores` entry point, and
   `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
+- `redline load report RUN_ID --register-url URL ...` rebuilds a run's merged bottleneck table
+  from the applications that recorded it (`--json OUT` writes `{run_id, bottlenecks}`).
+  `redline load --json` adds the merged table under `merged_bottlenecks` when several
+  `--register-url` flags are given.
+- `redline_core.testing.store_contract.StoreRunContract`: a contract kit for store backends.
+  A backend's test module subclasses it with a `store` fixture and runs the run checks
+  (run round trip, listing, deletion, per-step bottleneck counts, other runs not counted).
+  The `testing` module is now a package; its names are unchanged.
 
 - `redline load --recording sampled|full|off` sends the `rec=` part of `X-Redline-Run`.
   `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a

@@ -6095,6 +6095,10 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   instance recorded the run; a warning names the instances that did not. The probe request
   goes to the scenario's `base_url` only, so with a load balancer in front of the instances
   the probe can fail for the instances it did not reach: use `--no-probe` there.
+  The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
+  it later, from the instances' stores, run
+  `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
+  (optionally `--json OUT`, which writes `{run_id, bottlenecks}`).
 
 ## Profiles
 
@@ -11517,6 +11521,12 @@ Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved
 unknown scheme fails with the list of installed backends. The registry lives in
 `redline_core.storage.registry`.
 
+A backend author can run the run checks of the store contract against a new backend:
+subclass `redline_core.testing.store_contract.StoreRunContract` in a test module and give it a
+`store` fixture that returns a fresh, empty store. The checks cover saving and listing runs,
+deleting them, the per-step bottleneck counts of tagged traces, and that other runs' traces are
+not counted. The kit does not import pytest.
+
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an
 **extended** protocol, `redline_core.storage.ExtendedStore`. A store that lacks a method, or
@@ -13326,6 +13336,7 @@ redline export --store DB [ID --html OUT]   OTLP preview/send, or one HTML summa
 redline digest --store DB --webhook URL    post newly seen issues to a chat webhook
 redline init                          write a starter redline.toml and update .gitignore
 redline load init ...                 write a scenario file
+redline load report RUN_ID --register-url URL ...   rebuild a run's merged bottleneck table
 redline check record|compare|run|init|show|ratchet|comment|verify|findings|compare-live   refactor check: prove a refactor is safe
 redline instrumentation --store DB    what redline cannot see (inactive integrations, truncated traces, drops)
 redline mcp --store DB                serve read-only tools to an AI agent over MCP (stdio)

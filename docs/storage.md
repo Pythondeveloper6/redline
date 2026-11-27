@@ -341,6 +341,12 @@ Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved
 unknown scheme fails with the list of installed backends. The registry lives in
 `redline_core.storage.registry`.
 
+A backend author can run the run checks of the store contract against a new backend:
+subclass `redline_core.testing.store_contract.StoreRunContract` in a test module and give it a
+`store` fixture that returns a fresh, empty store. The checks cover saving and listing runs,
+deleting them, the per-step bottleneck counts of tagged traces, and that other runs' traces are
+not counted. The kit does not import pytest.
+
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an
 **extended** protocol, `redline_core.storage.ExtendedStore`. A store that lacks a method, or

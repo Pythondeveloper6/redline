@@ -219,6 +219,10 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   instance recorded the run; a warning names the instances that did not. The probe request
   goes to the scenario's `base_url` only, so with a load balancer in front of the instances
   the probe can fail for the instances it did not reach: use `--no-probe` there.
+  The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
+  it later, from the instances' stores, run
+  `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
+  (optionally `--json OUT`, which writes `{run_id, bottlenecks}`).
 
 ## Profiles
 
