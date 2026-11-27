@@ -97,11 +97,22 @@ version is below `1.0` the public API may change between minor versions.
 - Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
   `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
   An empty list ends the flow with error class `empty`.
+- A users profile holds N virtual users open: `mode = "users"` with `stages = [{ users, duration_s }]`
+  (or `users` and `duration_s`), or `redline load --users N --duration D` and
+  `--user-stages 50:2m,100:2m`. This is a closed model: the number held does not depend on the
+  server's speed, each stage reports its users and request rate, and the verdict is
+  `closed model` with no knee. Users are split over the workers and agents.
+- `redline load --fail-flow-p95-ms NAME=X` (repeatable) exits 1 when flow NAME's p95 journey
+  latency, think time included, exceeds X ms. An unknown flow name is a usage error. Runs
+  carry `summary.latency_unit = "request"`; the step table notes the unit.
 - The `json_count` response check: `{ json_count = "$.items[*]", min = 1 }` (with `min`,
   `max` or both) fails a response whose list is too short or too long (`assertion`).
 
 ### Changed
 
+- Remote agents declare their message protocol (`v`, now 2). A scenario with flows needs
+  protocol 2 on every agent: an older agent is refused before the run starts, because its
+  step histograms count whole journeys. Plain-request scenarios run on any agent.
 - `max_inflight` counts plain requests on the wire. Flows are limited by `max_sessions`.
 - For scenarios with flows, a step's latency and counts are per request. Before, each step
   recorded the whole journey, so a step's p95 included its flow's think time. A request is
@@ -147,6 +158,13 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- A stored run's config holds no value of the `[auth]` token request. Every literal header,
+  JSON or body value of `auth.request` is masked whatever its name (only `{identity:field}`
+  placeholders stay), so a credential under a name the key-based mask did not know is no
+  longer stored.
+- Agents received identities without their `fields`, so a per-identity token request could
+  not render `{identity:field}` on a remote generator. Identity headers, cookies and fields sent
+  to an agent are now bounded (256 entries, 4,096 characters each, no line breaks).
 - A token is read when each request is sent, not copied when the arrival starts. A flow with
   long think time no longer sends a token that expired during its pauses.
 - A token with a lifetime shorter than `refresh_before_s` is refreshed at half its lifetime

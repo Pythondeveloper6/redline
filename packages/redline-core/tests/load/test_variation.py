@@ -560,3 +560,25 @@ def test_a_burst_of_401_stops_the_run_with_a_clear_error(token_app):
     result = run_scenario(url, data, rps=40, duration=20)
     assert result.status == "failed"
     assert "credentials rejected" in result.message
+
+
+def test_stored_run_config_holds_no_token_and_no_auth_request_secret(token_app):
+    state, url = token_app
+    data = {"name": "pi", "requests": [{"path": "/me"}], **PER_IDENTITY}
+    data["auth"] = {
+        **data["auth"],
+        "request": {
+            **data["auth"]["request"],
+            # credentials under names that a key-based mask does not know
+            "headers": {"X-Session": "static-sess-123"},
+            "json": {"user": "{identity:user}", "password": "pw-hunter2", "grant": "gr-555"},
+            "body": "grant_type=static&client=cid-777",
+        },
+    }
+    result = run_scenario(url, data, rps=10, duration=2)
+    assert result.status == "done" and state.tokens  # tokens were issued during the run
+    stored = json.dumps(result.config)
+    assert not [tok for tok in state.tokens if tok in stored]
+    for secret in ("static-sess-123", "pw-hunter2", "gr-555", "cid-777"):
+        assert secret not in stored, secret
+    assert "{identity:user}" in stored  # the placeholder is stored, not a value

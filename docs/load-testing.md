@@ -59,7 +59,8 @@ the session waits `think_s` between its steps like a person reading a page, and 
 law the number of sessions in flight is the arrival rate times the session length. 20 arrivals
 per second with 5 s of think time holds about 100 sessions at once, and the run reports the
 peak per step ([Sessions and think time](#sessions-and-think-time)). The offered load still
-does not fall when the server slows.
+does not fall when the server slows. To ask the question directly, with N users held open
+whatever the server does, use the [users mode](#users-closed-model) (a closed model).
 
 ### Coordinated omission
 
@@ -239,6 +240,24 @@ Results are reported **per step**. A ramp is reported in steps too (each at the 
 rate at the step's midpoint), so the knee finder works on it. Prefer `steps` when looking
 for a knee: each step is long enough for a stable p95, and "the server held 70 rps and
 broke at 80" is a sentence you can act on.
+
+### Users (closed model)
+
+When the question is "how does it behave with N people logged in", set the users, not a rate:
+
+```toml
+[profile]
+mode = "users"
+stages = [{ users = 50, duration_s = 120 }, { users = 100, duration_s = 120 }]
+```
+
+On the command line: `--users 100 --duration 2m` or `--user-stages 50:2m,100:2m`. Each user runs
+its sessions one after another (a request, or a flow with its think time), so the number open
+stays at the stage's count whatever the server's speed: a slow app gets fewer requests per second,
+not more users. Users are split over the workers (and agents) and each stage reports its users,
+request rate and latency. The verdict is `closed model`: there is no rate to find a knee for. A
+zero-think plain request is a loop at full speed, so cap it with `connections`. `poisson`, `rps`
+and the ramp keys do not apply to this mode.
 
 ### Spikes, soaks and custom shapes
 
@@ -458,8 +477,13 @@ short. The flow's latency includes the pauses, a step's own latency does not. Wi
 `own_connection` the session does not share the worker's keep-alive pool: it connects, sends
 its steps and closes, so the server sees as many connections as there are sessions. Every
 step of the run table reports the **peak sessions in flight** (summed over the workers' own
-peaks), printed by the CLI and in `summary.sessions`. To hold N sessions of length L seconds,
-use `rps = N / L`.
+peaks), printed by the CLI and in `summary.sessions`. To hold N users, use the
+[users mode](#users-closed-model): `rps = N / L` holds N sessions only while the server keeps
+its speed, because a slower server makes each session longer and more of them overlap.
+
+A thinking session holds one of `max_sessions` slots per worker (default 10,000), not a request
+slot: `max_inflight` counts only requests on the wire, so a long think time never drops arrivals
+at the request cap.
 
 ### Response checks
 
@@ -514,6 +538,10 @@ Each worker also reports its own CPU use. A step where a generator worker was ab
 core is marked `generator_limited` (and listed in `summary.generator.limited_steps`): the
 generator, not the app, may have capped the rate there, so add agents before believing the
 knee.
+
+An agent declares its message protocol (`v`, 2 in this build). A scenario with flows needs
+protocol 2 on every agent: an older agent's step histograms count whole journeys, so the
+controller refuses it before the run starts. Plain-request scenarios run on any agent.
 
 ### Streams and WebSockets
 
@@ -698,6 +726,8 @@ SCENARIO = {
 | `--rps N` | constant rate |
 | `--ramp A:B` | ramp from A to B rps over `--duration` |
 | `--stages RPS:DURATION,...` | ordered stages, for example `10:1m,200:30s,10:3m` (spike) or `40:30m` (soak) |
+| `--users N` | hold N virtual users for `--duration`: a closed model ([Users](#users-closed-model)) |
+| `--user-stages USERS:DURATION,...` | stages of virtual users, for example `50:2m,100:2m` |
 | `--agents URL,URL` | run workers on remote `redline load agent` hosts; the controller runs none unless `--workers` is given |
 | `--agent-token-file PATH`, `--agent-ca PATH` | the agents' token (else `REDLINE_AGENT_TOKEN`) and the CA bundle that verifies their TLS certificates |
 | `--steps A:B:STEP` | steps from A to B rps, STEP apart, each `--step-duration` |
@@ -719,10 +749,11 @@ SCENARIO = {
 | `--json OUT` | also write the results as JSON |
 | `--fail-p95-ms X` | exit 1 if the run-wide p95 exceeds X ms |
 | `--fail-error-rate Y` | exit 1 if the error rate exceeds Y (`0.01` or `1%`) |
+| `--fail-flow-p95-ms NAME=X` | exit 1 if flow NAME's p95 journey latency (think time included) exceeds X ms; repeatable |
 | `--quiet`, `-q` | only print the final table |
 | `--ui-url URL` | the Redline UI address printed in the "See bottlenecks in the Redline UI at ..." line after the run. Default: the scenario's host plus the `mount_path` setting (from `redline.toml` or `REDLINE_MOUNT_PATH`), else `/_redline` |
 
-`--rps`, `--ramp`, `--steps` and `--stages` are mutually exclusive. `redline load init` writes
+`--rps`, `--ramp`, `--steps`, `--stages`, `--users` and `--user-stages` are mutually exclusive. `redline load init` writes
 scenarios; see [Generating scenarios](#generating-scenarios). A TOML scenario it writes ends
 with a commented-out example of the optional keys (`[auth]`, `[[flows]]` with `extract`,
 `expect`, `max_ms`, `think_s` and `own_connection`): uncomment the lines you need and edit them.
@@ -748,6 +779,11 @@ for numbers you trust, run it from another host.
 ![A load run: steps, latency chart, the knee and the bottlenecks found under load](assets/screenshots/fastapi-load-dark.png){ .rl-shot .rl-only-dark }
 
 ### The step table
+
+Latency and `sent`/`ok`/`errors` count requests (`summary.latency_unit` is `"request"`). A flow
+is one arrival: `arrivals` and `achieved` count arrivals, `request_rps` counts requests, and the
+flow's whole-journey numbers are in `summary.flows`. Runs recorded before this build have no
+`latency_unit`; their flow steps' latency includes think time.
 
 | Column | Meaning |
 |---|---|
@@ -851,8 +887,10 @@ to open a sample trace, with its callsite.
 
 ## CI usage
 
-`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. The exit code is `1` on a
-breach, with the reason printed:
+`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. `--fail-flow-p95-ms checkout=1500`
+gates a flow's journey latency the same way; a flow's p95 is its whole journey, so it is the
+number to compare with a user's wait, while a step's p95 is one request. The exit code is `1`
+on a breach, with the reason printed:
 
 ```yaml
 # .github/workflows/perf.yml (excerpt)

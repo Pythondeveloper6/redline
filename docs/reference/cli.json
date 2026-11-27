@@ -1227,6 +1227,20 @@
         },
         {
           "name": [
+            "--users"
+          ],
+          "required": false,
+          "help": "hold N virtual users open for --duration (closed model: each user runs its sessions one after another, so the server's speed does not change the number open)"
+        },
+        {
+          "name": [
+            "--user-stages"
+          ],
+          "required": false,
+          "help": "stages of virtual users, e.g. 50:2m,100:2m (closed model, see --users)"
+        },
+        {
+          "name": [
             "--duration"
           ],
           "required": false,
@@ -1385,6 +1399,13 @@
           ],
           "required": false,
           "help": "exit 1 if error rate > Y"
+        },
+        {
+          "name": [
+            "--fail-flow-p95-ms"
+          ],
+          "required": false,
+          "help": "exit 1 if the flow NAME's p95 journey latency (its whole flow, think time included) is > X ms; repeat for several flows"
         },
         {
           "name": [

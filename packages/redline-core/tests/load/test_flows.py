@@ -555,6 +555,14 @@ def test_achieved_rate_counts_arrivals_and_request_rate_counts_requests():
     assert step.request_rps == 15.0
 
 
+def test_summary_states_that_latency_is_per_request(shop):
+    _, url = shop
+    flow = {"name": "f", "flows": [{"name": "one", "steps": [{"path": "/items"}]}]}
+    assert run(url, flow, rps=3, duration=2).summary["latency_unit"] == "request"
+    plain = run(url, {"name": "p", "requests": [{"path": "/items"}]}, rps=3, duration=1)
+    assert plain.summary["latency_unit"] == "request"
+
+
 # ------------------------------------------------------------------ sessions and slots
 def test_thinking_sessions_do_not_use_request_slots(shop):
     _, url = shop

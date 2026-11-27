@@ -225,8 +225,9 @@ def load_identities(
 ) -> list[Identity]:
     """Resolve the scenario's identities: inline ones, then the file's, ``${VAR}`` expanded.
 
-    CSV columns: ``name``, ``header:<Header-Name>`` and ``cookie:<name>``. JSON Lines
-    objects: ``{"name": ..., "headers": {...}, "cookies": {...}}``.
+    CSV columns: ``name``, ``header:<Header-Name>``, ``cookie:<name>``; any other column is an
+    identity field (``{identity:column}`` in a token request). JSON Lines objects:
+    ``{"name": ..., "headers": {...}, "cookies": {...}, "fields": {...}}``.
     """
     out = [_identity(item, f"identities[{i}]", expand=True) for i, item in enumerate(items)]
     if file:

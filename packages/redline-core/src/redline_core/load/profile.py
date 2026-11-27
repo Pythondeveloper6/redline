@@ -46,11 +46,13 @@ __all__ = [
     "parse_rate",
 ]
 
-MODES = ("constant", "ramp", "steps", "stages")
+MODES = ("constant", "ramp", "steps", "stages", "users")
 DEFAULT_RAMP_STEP_S = 5.0
 DEFAULT_STEPS_STEP_S = 30.0
 DEFAULT_DURATION_S = 30.0
 MAX_STEPS = 1_000
+#: Virtual users held open at once in a ``users`` stage (closed model).
+MAX_USERS = 100_000
 #: Sanity caps (every mode). A run longer than a day or faster than 100k rps is a typo.
 MAX_DURATION_S = 86_400.0
 MAX_RPS = 100_000.0
@@ -119,6 +121,8 @@ class StepPlan:
     target_rps: float
     start_s: float
     duration_s: float
+    #: For a ``users`` stage: the virtual users held open (``target_rps`` is 0 then).
+    target_users: int = 0
 
     @property
     def end_s(self) -> float:
@@ -154,6 +158,9 @@ class Profile:
     poisson: bool = False
     #: ``(rps, duration_s)`` per stage for ``mode == "stages"``.
     stages: tuple[tuple[float, float], ...] = ()
+    #: ``(users, duration_s)`` per stage for ``mode == "users"`` (closed model: each user runs
+    #: its sessions back to back, so the number open is the stage's, whatever the server does).
+    user_stages: tuple[tuple[int, float], ...] = ()
 
     # ------------------------------------------------------------------ factories
     @classmethod
@@ -189,6 +196,8 @@ class Profile:
             return 1
         if self.mode == "stages":
             return len(self.stages)
+        if self.mode == "users":
+            return len(self.user_stages)
         if self.mode == "ramp":
             total = float(self.duration_s or DEFAULT_DURATION_S)
             step = float(self.step_duration_s or DEFAULT_RAMP_STEP_S)
@@ -211,6 +220,12 @@ class Profile:
             plans, start = [], 0.0
             for i, (rate, dur) in enumerate(self.stages):
                 plans.append(StepPlan(i + 1, rate, start, dur))
+                start += dur
+            return plans
+        if self.mode == "users":
+            plans, start = [], 0.0
+            for i, (users, dur) in enumerate(self.user_stages):
+                plans.append(StepPlan(i + 1, 0.0, start, dur, target_users=users))
                 start += dur
             return plans
         if self.mode == "ramp":
@@ -250,6 +265,8 @@ class Profile:
             return float(self.duration_s or 0.0)
         if self.mode == "stages":
             return float(sum(d for _, d in self.stages))
+        if self.mode == "users":
+            return float(sum(d for _, d in self.user_stages))
         if self.mode == "ramp":
             return float(self.duration_s or DEFAULT_DURATION_S)
         n = self.step_count()
@@ -263,6 +280,8 @@ class Profile:
             return float(self.rps or 0.0)
         if self.mode == "stages":
             return float(max((r for r, _ in self.stages), default=0.0))
+        if self.mode == "users":  # no rate: the most users held at once bounds the workers
+            return float(max((u for u, _ in self.user_stages), default=0))
         assert self.start_rps is not None and self.end_rps is not None
         if self.mode == "ramp":
             total = float(self.duration_s or DEFAULT_DURATION_S)
@@ -285,6 +304,8 @@ class Profile:
             text = f"constant {self.rps:g} rps for {self.duration_s:g}s"
         elif self.mode == "stages":
             text = "stages " + ", ".join(f"{r:g} rps × {d:g}s" for r, d in self.stages)
+        elif self.mode == "users":
+            text = "users " + ", ".join(f"{u} for {d:g}s" for u, d in self.user_stages)
         elif self.mode == "ramp":
             text = (
                 f"ramp {self.start_rps:g} → {self.end_rps:g} rps over "
@@ -309,6 +330,8 @@ class Profile:
                 out[key] = value
         if self.stages:
             out["stages"] = [{"rps": r, "duration_s": d} for r, d in self.stages]
+        if self.user_stages:
+            out["stages"] = [{"users": u, "duration_s": d} for u, d in self.user_stages]
         stop = self.stop_on.to_dict()
         if stop:
             out["stop_on"] = stop
@@ -328,6 +351,7 @@ _PROFILE_KEYS = {
     "stop_on",
     "poisson",
     "stages",
+    "users",
 }
 
 
@@ -358,13 +382,19 @@ def parse_profile(data: Any, path: str = "profile") -> Profile:
     mode = data.get("mode")
     if mode is None:  # infer
         if "stages" in data:
-            mode = "stages"
+            stages = data["stages"]
+            first = stages[0] if isinstance(stages, (list, tuple)) and stages else None
+            mode = "users" if isinstance(first, Mapping) and "users" in first else "stages"
+        elif "users" in data:
+            mode = "users"
         elif "start_rps" in data or "end_rps" in data:
             mode = "steps" if "step_rps" in data else "ramp"
         else:
             mode = "constant"
     if mode not in MODES:
         raise ScenarioError(f"must be one of {', '.join(MODES)} (got {mode!r})", f"{path}.mode")
+    if "users" in data and mode != "users":
+        raise ScenarioError("applies to mode 'users' only", f"{path}.users")
 
     def rate(key: str, *, required: bool = False, default: float | None = None) -> float | None:
         if data.get(key) is None:
@@ -390,7 +420,24 @@ def parse_profile(data: Any, path: str = "profile") -> Profile:
     if not isinstance(poisson, bool):
         raise ScenarioError(f"must be true or false (got {poisson!r})", f"{path}.poisson")
 
-    if mode == "stages":
+    if mode == "users":
+        if poisson:
+            raise ScenarioError("does not apply to mode 'users'", f"{path}.poisson")
+        for key in ("rps", "start_rps", "end_rps", "step_rps", "step_duration_s"):
+            if key in data:
+                raise ScenarioError("does not apply to mode 'users'", f"{path}.{key}")
+        if "stages" in data:
+            user_stages = _user_stages(data["stages"], f"{path}.stages")
+        elif data.get("users") is not None:
+            users = _users(data["users"], f"{path}.users")
+            user_stages = ((users, dur("duration_s", DEFAULT_DURATION_S) or 0.0),)
+        else:
+            raise ScenarioError(
+                "is required: users (a count) or stages (a list of {users, duration_s})",
+                f"{path}.users",
+            )
+        profile = Profile(mode="users", user_stages=user_stages, stop_on=stop_on)
+    elif mode == "stages":
         profile = Profile(
             mode="stages",
             stages=_stages(data.get("stages"), f"{path}.stages"),
@@ -453,6 +500,34 @@ def _stages(raw: Any, path: str) -> tuple[tuple[float, float], ...]:
         out.append(
             (
                 parse_rate(item["rps"], f"{where}.rps", allow_zero=True),
+                parse_duration(item["duration_s"], f"{where}.duration_s"),
+            )
+        )
+    return tuple(out)
+
+
+def _users(value: Any, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_USERS:
+        raise ScenarioError(f"must be a whole number from 1 to {MAX_USERS} (got {value!r})", path)
+    return value
+
+
+def _user_stages(raw: Any, path: str) -> tuple[tuple[int, float], ...]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ScenarioError("is required: a non-empty list of {users, duration_s}", path)
+    if len(raw) >= MAX_STEPS:
+        raise ScenarioError(f"at most {MAX_STEPS - 1} stages", path)
+    out = []
+    for i, item in enumerate(raw):
+        where = f"{path}[{i}]"
+        if not isinstance(item, Mapping):
+            raise ScenarioError("must be a table with users and duration_s", where)
+        _unknown(item, {"users", "duration_s"}, where)
+        if item.get("users") is None or item.get("duration_s") is None:
+            raise ScenarioError("needs both users and duration_s", where)
+        out.append(
+            (
+                _users(item["users"], f"{where}.users"),
                 parse_duration(item["duration_s"], f"{where}.duration_s"),
             )
         )

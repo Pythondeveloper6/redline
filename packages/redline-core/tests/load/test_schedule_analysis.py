@@ -151,6 +151,17 @@ def test_thresholds():
     assert len(breaches) == 2 and "p95" in breaches[0] and "error rate" in breaches[1]
 
 
+def test_flow_thresholds_use_the_flow_latency():
+    s = analyze([step(1, 10, p95=200)])
+    s["flows"] = {
+        "visit": {"count": 9, "p95_ms": 1500.0},
+        "quick": {"count": 9, "p95_ms": 40.0},
+    }
+    assert check_thresholds(s, flow_p95_ms={"quick": 50}) == []
+    breaches = check_thresholds(s, flow_p95_ms={"visit": 1000, "missing": 5})
+    assert breaches == ["flow visit p95 1500.0 ms > 1000 ms", "flow missing has no samples"]
+
+
 def test_step_to_dict_has_the_api_step_shape():
     d = step(1, 10).to_dict()
     for key in (

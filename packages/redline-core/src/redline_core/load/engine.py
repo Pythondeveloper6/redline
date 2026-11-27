@@ -102,8 +102,12 @@ class RunResult:
 
 
 class _StepAgg:
-    def __init__(self, plan: StepPlan) -> None:
+    def __init__(self, plan: StepPlan, flows: bool = False) -> None:
         self.plan = plan
+        #: the scenario has flows: a message of an older protocol is not merged (see ``add``)
+        self.flows = flows
+        #: a message of an older protocol arrived (for a scenario with flows)
+        self.legacy = False
         self.sent = self.ok = self.errors = self.dropped = 0
         self.arrivals = self.arrivals_done = 0
         self.breakdown: Counter[str] = Counter()
@@ -122,7 +126,14 @@ class _StepAgg:
         return bool(self.ok or self.errors)
 
     def add(self, m: Mapping[str, Any], worker: int = -1) -> None:
-        # messages from workers of an older build have no arrival counts: requests stand in
+        from .worker import PROTOCOL
+
+        if self.flows and int(m.get("v", 1)) < PROTOCOL:
+            # per-arrival numbers of an older worker: a journey is not a request, so they are
+            # not mixed in (the run is failed; the controller also refuses such agents)
+            self.legacy = True
+            return
+        # plain requests mean the same per arrival and per request: older counts merge as is
         self.arrivals += m.get("arrivals", m["sent"])
         self.arrivals_done += m.get("arrivals_done", m["ok"] + m["errors"])
         self.sent += m["sent"]
@@ -267,13 +278,15 @@ def run(
     plans = prof.plan()
     remote_plan: list[tuple[Any, int]] = []
     if agents:
-        from .agent import RemoteAgent
+        from .agent import RemoteAgent, protocol_problem
 
         if not agent_token:
             raise ScenarioError("agents need a token (--agent-token-file or REDLINE_AGENT_TOKEN)")
         for url in agents:
             handle = RemoteAgent(url, agent_token, verify=agent_verify)
-            handle.info()  # reachable, token accepted, clock offset measured
+            info = handle.info()  # reachable, token accepted, clock offset measured
+            if problem := protocol_problem(info, flows=bool(sc.flows)):
+                raise ScenarioError(f"agent {url}: {problem}")
             remote_plan.append((handle, min(handle.cpus, 8)))
         local = workers if workers is not None else (sc.workers or 0)
     else:
@@ -339,6 +352,8 @@ def run(
     status, message = engine.execute()
     steps = engine.finished_steps
     summary = analyze(steps, engine.seconds, {p.index: p.start_s for p in plans})
+    #: runs of this build measure step latency per request; older stored runs have no key
+    summary["latency_unit"] = "request"
     _attach_resources(summary, sc, steps, sinks, run_id)
     if engine.flow_stats:
         by_name = {f.name: f for f in sc.flows}
@@ -521,7 +536,7 @@ class _Engine:
         self.external_stop = stop_event
         self.sinks = sinks
         self.emit = emit
-        self.aggs = {p.index: _StepAgg(p) for p in plans}
+        self.aggs = {p.index: _StepAgg(p, flows=bool(sc.flows)) for p in plans}
         self.finished_steps: list[StepResult] = []
         self.seconds: list[dict[str, Any]] = []
         self.window = _Window()
@@ -559,6 +574,16 @@ class _Engine:
                 for f in sc.flows
             ],
             "steps": [(p.index, p.target_rps, p.start_s, p.duration_s) for p in self.plans],
+            # a users run: (index, users, start, duration) per stage; workers hold their share
+            **(
+                {
+                    "user_steps": [
+                        (p.index, p.target_users, p.start_s, p.duration_s) for p in self.plans
+                    ]
+                }
+                if any(p.target_users for p in self.plans)
+                else {}
+            ),
             "_crash_after_s": sc.extra.get("_crash_after_s"),
             "identities": [dict(i) for i in sc.identities],
             "identities_file": sc.identities_file,
@@ -635,7 +660,12 @@ class _Engine:
         cfg["base_dir"] = None
         if sc.identities or sc.identities_file:
             cfg["identities"] = [
-                {"name": i.name, "headers": dict(i.headers), "cookies": dict(i.cookies)}
+                {
+                    "name": i.name,
+                    "headers": dict(i.headers),
+                    "cookies": dict(i.cookies),
+                    "fields": dict(i.fields),  # the token request reads them ({identity:field})
+                }
                 for i in load_identities(sc.identities, sc.identities_file, sc.base_dir)
             ]
             cfg["identities_file"] = None
@@ -808,6 +838,11 @@ class _Engine:
                 agg = self.aggs.get(step)
                 if agg is not None:
                     agg.add(m, k)
+                    if agg.legacy:
+                        return (
+                            f"worker {k} is of an older build (protocol 1): a scenario with "
+                            "flows needs protocol 2 on every agent"
+                        )
                 self.window.add(m)
                 if m.get("identities"):
                     self.identity_counts.update(m["identities"])
@@ -863,6 +898,7 @@ class _Engine:
             sent=agg.sent,
             arrivals=agg.arrivals,
             arrivals_done=agg.arrivals_done,
+            target_users=plan.target_users,
             ok=agg.ok,
             errors=agg.errors,
             dropped=agg.dropped,

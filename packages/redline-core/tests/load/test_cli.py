@@ -276,6 +276,23 @@ def test_cli_run_json_and_threshold(tmp_path, capsys, http_server):
 
 
 @pytest.mark.slow
+def test_fail_flow_p95(tmp_path, capsys, http_server):
+    _, url = http_server
+    sc = tmp_path / "flow.json"
+    flow = {"name": "visit", "steps": [{"path": "/a"}, {"path": "/a"}]}
+    sc.write_text(json.dumps({"name": "fl", "base_url": url, "flows": [flow]}))
+    base = [
+        "load", str(sc), "--rps", "5", "--duration", "2s", "--workers", "1", "--no-store",
+    ]  # fmt: skip
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit=0.001"]) == 1
+    assert "FAIL: flow visit p95" in capsys.readouterr().out
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit=60000"]) == 0
+    # a flow the scenario does not have is a usage error, before any run
+    assert cli.main([*base, "--fail-flow-p95-ms", "nope=5"]) == 2
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit"]) == 2
+
+
+@pytest.mark.slow
 def test_cli_store_sink_and_ui_hint(tmp_path, capsys, http_server, monkeypatch):
     _, url = http_server
     fake = FakeStore()

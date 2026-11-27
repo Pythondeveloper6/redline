@@ -56,6 +56,35 @@ def _numbers(value: str, count: int, label: str) -> list[float]:
     return nums
 
 
+def _users_arg(value: str) -> int:
+    from .load.profile import MAX_USERS
+
+    try:
+        users = int(value)
+    except ValueError:
+        users = 0
+    if not 1 <= users <= MAX_USERS:
+        raise argparse.ArgumentTypeError(f"expected a number of users from 1 to {MAX_USERS}")
+    return users
+
+
+def _user_stages_arg(value: str) -> list[dict[str, Any]]:
+    from .load.profile import ScenarioError, parse_duration
+
+    stages = []
+    for part in value.split(","):
+        users, sep, duration = part.strip().partition(":")
+        try:
+            if not sep:
+                raise ValueError
+            stages.append({"users": _users_arg(users), "duration_s": parse_duration(duration)})
+        except (ValueError, ScenarioError, argparse.ArgumentTypeError):
+            raise argparse.ArgumentTypeError(
+                f"expected USERS:DURATION,... such as 50:2m,100:2m (got {part.strip()!r})"
+            ) from None
+    return stages
+
+
 def _stages_arg(value: str) -> list[dict[str, Any]]:
     from .load.profile import ScenarioError, parse_duration
 
@@ -109,6 +138,19 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
         "--stages",
         metavar="RPS:DURATION,...",
         help="ordered stages, e.g. 10:30s,200:20s,10:60s for a spike (rps 0 pauses)",
+    )
+    shape.add_argument(
+        "--users",
+        type=_users_arg,
+        metavar="N",
+        help="hold N virtual users open for --duration (closed model: each user runs its "
+        "sessions one after another, so the server's speed does not change the number open)",
+    )
+    shape.add_argument(
+        "--user-stages",
+        type=_user_stages_arg,
+        metavar="USERS:DURATION,...",
+        help="stages of virtual users, e.g. 50:2m,100:2m (closed model, see --users)",
     )
     p.add_argument("--duration", type=_duration, metavar="60s", help="total duration")
     p.add_argument("--step-duration", type=_duration, metavar="30s", help="duration of each step")
@@ -191,6 +233,13 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--fail-error-rate", type=_fraction, metavar="Y", help="exit 1 if error rate > Y"
     )
+    p.add_argument(
+        "--fail-flow-p95-ms",
+        action="append",
+        metavar="NAME=X",
+        help="exit 1 if the flow NAME's p95 journey latency (its whole flow, think time "
+        "included) is > X ms; repeat for several flows",
+    )
     p.add_argument("--quiet", "-q", action="store_true", help="only print the final table")
     p.add_argument("--run-id", help=argparse.SUPPRESS)
 
@@ -212,6 +261,11 @@ def _cli_profile(args: argparse.Namespace, scenario: Any) -> Any:
             data["step_duration_s"] = args.step_duration
     elif args.stages:
         data = {"mode": "stages", "stages": _stages_arg(args.stages)}
+    elif args.users is not None:
+        data = {"mode": "users", "users": args.users}
+        data["duration_s"] = args.duration or base.get("duration_s") or 30
+    elif args.user_stages:
+        data = {"mode": "users", "stages": args.user_stages}
     elif args.steps:
         a, b, step = _numbers(args.steps, 3, "A:B:STEP")
         data = {"mode": "steps", "start_rps": a, "end_rps": b, "step_rps": step}
@@ -259,8 +313,9 @@ class _Printer:
     def row(self, s: Any) -> str:
         d = s.to_dict()
         flag = " (partial)" if s.partial else ""
+        target = f"{d['target_users']}u" if d.get("target_users") else f"{d['target_rps']:.1f}"
         return (
-            f"{d['step']:>4} {d['target_rps']:>8.1f} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
+            f"{d['step']:>4} {target:>8} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
             f"{d['ok']:>7} {d['errors']:>6} {d['dropped']:>6} {fmt_ms(d['p50_ms']):>8} "
             f"{fmt_ms(d['p95_ms']):>8} {fmt_ms(d['p99_ms']):>8} {fmt_ms(d['max_ms']):>8} "
             f"{d['error_rate'] * 100:>5.1f}%{flag}"
@@ -578,6 +633,25 @@ def _cmd_load_report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
+def _flow_limits(values: list[str] | None, flows: set[str]) -> dict[str, float] | str:
+    """``--fail-flow-p95-ms NAME=X`` values as ``{name: X}``, or the reason one is wrong."""
+    limits: dict[str, float] = {}
+    for item in values or ():
+        name, sep, number = item.partition("=")
+        if not sep or not name:
+            return f"needs NAME=X (got {item!r})"
+        if name not in flows:
+            return f"names a flow the scenario does not have: {name!r}"
+        try:
+            limit = float(number)
+        except ValueError:
+            limit = 0.0
+        if not math.isfinite(limit) or limit <= 0:
+            return f"needs a positive number of milliseconds (got {item!r})"
+        limits[name] = limit
+    return limits
+
+
 def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.scenario == "init":  # pragma: no cover - routed before parsing
         return EXIT_USAGE
@@ -608,6 +682,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     if args.workers is not None and args.workers < 1:
         err.write("redline load: --workers must be ≥ 1\n")
+        return EXIT_USAGE
+    flow_limits = _flow_limits(args.fail_flow_p95_ms, {f.name for f in scenario.flows})
+    if isinstance(flow_limits, str):
+        err.write(f"redline load: --fail-flow-p95-ms {flow_limits}\n")
         return EXIT_USAGE
 
     agents, agent_token = None, None
@@ -723,7 +801,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err.write(f"redline load: run failed: {result.message}\n")
         return EXIT_FAIL
     breaches = check_thresholds(
-        result.summary, fail_p95_ms=args.fail_p95_ms, fail_error_rate=args.fail_error_rate
+        result.summary,
+        fail_p95_ms=args.fail_p95_ms,
+        fail_error_rate=args.fail_error_rate,
+        flow_p95_ms=flow_limits,
     )
     for b in breaches:
         printer.line(f"FAIL: {b}")
