@@ -73,6 +73,10 @@ class StepResult:
     ok: int = 0
     errors: int = 0
     dropped: int = 0  # arrivals refused by the per-worker in-flight cap
+    #: Arrivals scheduled and finished. A flow is one arrival and several requests, so
+    #: ``achieved_rps`` counts arrivals and ``request_rps`` counts requests.
+    arrivals: int = 0
+    arrivals_done: int = 0
     error_breakdown: dict[str, int] = field(default_factory=dict)
     hist: Histogram = field(default_factory=Histogram)  # latency from the scheduled time
     service_hist: Histogram = field(default_factory=Histogram)  # from the actual send
@@ -93,6 +97,12 @@ class StepResult:
 
     @property
     def achieved_rps(self) -> float:
+        """Arrivals finished per second (requests, for a step without flows)."""
+        done = self.arrivals_done if self.arrivals else self.completed
+        return done / self.duration_s if self.duration_s > 0 else 0.0
+
+    @property
+    def request_rps(self) -> float:
         return self.completed / self.duration_s if self.duration_s > 0 else 0.0
 
     @property
@@ -108,6 +118,9 @@ class StepResult:
             "step": self.step,
             "target_rps": _r(self.target_rps),
             "achieved_rps": _r(self.achieved_rps),
+            "request_rps": _r(self.request_rps),
+            "arrivals": self.arrivals,
+            "arrivals_done": self.arrivals_done,
             "sent": self.sent,
             "ok": self.ok,
             "errors": self.errors,

@@ -75,8 +75,8 @@ _ALLOWED_CFG_KEYS = frozenset(
     {
         "worker", "workers", "run_id", "parent_pid", "base_url", "headers", "timeout_s",
         "connections", "max_inflight", "poisson", "seed", "requests", "flows", "steps",
-        "identities", "identities_file", "identity_mode", "data", "data_rows", "auth", "base_dir",
-        "recording",
+        "identities", "identities_file", "identity_mode", "cookies", "data", "data_rows", "auth",
+        "base_dir", "recording", "sticky_scope", "max_sessions",
     }
 )  # fmt: skip
 MAX_REQUESTS_PER_CFG = 2_000
@@ -173,6 +173,17 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
     extra = sorted(set(cfg) - _ALLOWED_CFG_KEYS)
     if extra:
         return f"unknown key {extra[0]}"
+    if cfg.get("cookies", "per_user") not in ("per_user", "none"):
+        return "cookies must be per_user or none"
+    if cfg.get("sticky_scope", "worker") not in ("worker", "session"):
+        return "sticky_scope must be worker or session"
+    sessions = cfg.get("max_sessions", 10_000)
+    if (
+        isinstance(sessions, bool)
+        or not isinstance(sessions, int)
+        or not 1 <= sessions <= MAX_INFLIGHT
+    ):
+        return "max_sessions is out of range"
     for key in ("worker", "workers", "connections", "max_inflight"):
         if isinstance(cfg.get(key), bool) or not isinstance(cfg.get(key), int) or cfg[key] < 0:
             return f"{key} must be a non-negative integer"

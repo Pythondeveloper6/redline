@@ -50,6 +50,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from .profile import Profile, ScenarioError, _unknown, parse_duration, parse_profile
 from .variation import (
@@ -75,6 +76,8 @@ METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_CONNECTIONS = 64
 DEFAULT_MAX_INFLIGHT = 1_000
+#: Flows open per worker at once (a thinking session holds a session, not a request slot).
+DEFAULT_MAX_SESSIONS = 10_000
 MAX_WORKERS = 256
 MAX_CONNECTIONS = 10_000
 MAX_INFLIGHT = 100_000
@@ -90,11 +93,14 @@ _SCENARIO_KEYS = {
     "workers",
     "connections",
     "max_inflight",
+    "max_sessions",
+    "sticky_scope",
     "seed",
     "ui_url",
     "identities",
     "identities_file",
     "identity_mode",
+    "cookies",
     "data",
     "auth",
     "flows",
@@ -220,6 +226,11 @@ class Scenario:
     workers: int | None = None
     connections: int = DEFAULT_CONNECTIONS
     max_inflight: int = DEFAULT_MAX_INFLIGHT
+    #: Flows (sessions with think time) open per worker at once; they do not use max_inflight.
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    #: ``worker``: a sticky identity is one per worker process (the old meaning); ``session``:
+    #: sticky means one identity per arrival, the next one in turn.
+    sticky_scope: str = "worker"
     seed: int | None = None
     #: Where the Redline UI is mounted (a path on ``base_url`` or an absolute URL); only
     #: used for the link ``redline load`` prints.
@@ -230,6 +241,9 @@ class Scenario:
     identities: tuple[dict[str, Any], ...] = ()
     identities_file: str | None = None
     identity_mode: str = "round_robin"
+    #: ``per_user``: each virtual user keeps the cookies its own responses set (its jar);
+    #: ``none``: only cookies the scenario declares are sent.
+    cookies: str = "per_user"
     #: CSV / JSON Lines files filling ``{data:source.column}``.
     data: tuple[DataSource, ...] = ()
     auth: AuthSpec | None = None
@@ -255,6 +269,10 @@ class Scenario:
             "connections": self.connections,
             "max_inflight": self.max_inflight,
         }
+        if self.max_sessions != DEFAULT_MAX_SESSIONS:
+            out["max_sessions"] = self.max_sessions
+        if self.sticky_scope != "worker":
+            out["sticky_scope"] = self.sticky_scope
         if self.workers is not None:
             out["workers"] = self.workers
         if self.seed is not None:
@@ -267,6 +285,8 @@ class Scenario:
             out["identities_file"] = self.identities_file
         if self.identities or self.identities_file:
             out["identity_mode"] = self.identity_mode
+        if self.cookies != "per_user":
+            out["cookies"] = self.cookies
         if self.data:
             out["data"] = [d.to_dict() for d in self.data]
         if self.auth is not None:
@@ -353,8 +373,21 @@ def parse_scenario(
 
     base_dir = str(Path(source).resolve().parent) if source and Path(source).is_file() else None
     identities, identities_file, identity_mode = parse_identities(data)
+    cookies = data.get("cookies", "per_user")
+    if cookies not in ("per_user", "none"):
+        raise ScenarioError("must be per_user or none", "cookies")
     sources = parse_data_sources(data.get("data"), base_dir)
     auth = parse_auth(data.get("auth"))
+    if auth is not None and auth.per_identity and not (identities or identities_file):
+        raise ScenarioError("needs identities: one token per identity", "auth.per_identity")
+    if auth is not None:
+        for i, ident in enumerate(identities):
+            names = (ident.get("headers") or {}).keys()
+            if any(h.lower() == auth.header.lower() for h in names):
+                raise ScenarioError(
+                    f"an identity must not set {auth.header}; the token header is set last",
+                    f"identities[{i}].headers",
+                )
 
     raw_requests = data.get("requests")
     raw_flows = data.get("flows")
@@ -390,6 +423,13 @@ def parse_scenario(
         _int(data.get("max_inflight"), "max_inflight", minimum=1, maximum=MAX_INFLIGHT)
         or DEFAULT_MAX_INFLIGHT
     )
+    max_sessions = (
+        _int(data.get("max_sessions"), "max_sessions", minimum=1, maximum=MAX_INFLIGHT)
+        or DEFAULT_MAX_SESSIONS
+    )
+    sticky_scope = data.get("sticky_scope", "worker")
+    if sticky_scope not in ("worker", "session"):
+        raise ScenarioError("must be worker or session", "sticky_scope")
     seed = data.get("seed")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise ScenarioError(f"must be an integer (got {seed!r})", "seed")
@@ -407,6 +447,8 @@ def parse_scenario(
         workers=workers,
         connections=connections,
         max_inflight=max_inflight,
+        max_sessions=max_sessions,
+        sticky_scope=sticky_scope,
         seed=seed,
         ui_url=ui_url,
         source=source,
@@ -414,6 +456,7 @@ def parse_scenario(
         identities=identities,
         identities_file=identities_file,
         identity_mode=identity_mode,
+        cookies=cookies,
         data=sources,
         auth=auth,
         base_dir=base_dir,
@@ -713,6 +756,9 @@ class _AnyVars(dict):  # type: ignore[type-arg]
         return "x"
 
 
+_WHOLE_DATA = re.compile(r"/?\{data:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\}")
+
+
 def render_path(
     path: str,
     rng: random.Random,
@@ -724,40 +770,69 @@ def render_path(
 
     ``{var:name}`` reads a variable extracted by an earlier step of a flow (``variables``).
     Raises ``ValueError`` for anything else in braces.
+
+    Values from ``{var:...}`` and ``{data:...}`` are URL-encoded: ``/`` and ``?`` inside a
+    path segment, and ``&``, ``=`` and ``+`` inside the query, stay part of one value. Write
+    ``{raw:var:name}`` or ``{raw:data:source.column}`` to insert a value unchanged. A path
+    that is exactly one ``{data:...}`` placeholder, or one after a single ``/``, is raw.
+    Random placeholders are never encoded.
     """
     if "{" not in path:
         return path
+    whole_raw = _WHOLE_DATA.fullmatch(path) is not None
+    head, sep, query = path.partition("?")
 
-    def sub(m: re.Match[str]) -> str:
-        token = m.group(1).strip()
-        if token.startswith("var:"):
-            if variables is None:
-                raise ValueError("{var:...} can only be used in the steps of a flow")
-            name = token[4:]
-            if name not in variables:
-                from .flows import ExtractError
+    def expander(quote_value: Callable[[str], str]) -> Callable[[re.Match[str]], str]:
+        def sub(m: re.Match[str]) -> str:
+            token = m.group(1).strip()
+            raw = whole_raw or token.startswith("raw:")
+            if token.startswith("raw:"):
+                token = token[4:]
+            value = _expand_placeholder(token, rng, data, variables)
+            if raw or not (token.startswith("var:") or token.startswith("data:")):
+                return value
+            return quote_value(value)
 
-                raise ExtractError(f"variable {name!r} was not extracted")
-            return variables[name]
-        if token.startswith("data:"):
-            ref = re.fullmatch(r"data:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", token)
-            if ref is None or data is None:
-                raise ValueError(f"bad placeholder {{{token}}}; use {{data:source.column}}")
-            return data(ref.group(1), ref.group(2))
-        if token == "uuid":
-            return uuid.UUID(int=rng.getrandbits(128), version=4).hex
-        im = _RANDOM_INT.match(token)
-        if im:
-            lo, hi = int(im.group(1)), int(im.group(2))
-            if hi < lo:
-                raise ValueError(f"placeholder {{{token}}}: B must be ≥ A")
-            return str(rng.randint(lo, hi))
-        cm = _RANDOM_CHOICE.match(token)
-        if cm:
-            return rng.choice(cm.group(1).split("|"))
-        raise ValueError(
-            f"unknown placeholder {{{token}}}; use a concrete value or "
-            "{random_int:A:B}, {random_choice:a|b} or {uuid}"
-        )
+        return sub
 
-    return _PLACEHOLDER.sub(sub, path)
+    out = _PLACEHOLDER.sub(expander(lambda v: quote(v, safe="")), head)
+    if sep:
+        out += "?" + _PLACEHOLDER.sub(expander(lambda v: quote_plus(v, safe="")), query)
+    return out
+
+
+def _expand_placeholder(
+    token: str,
+    rng: random.Random,
+    data: Callable[[str, str], str] | None,
+    variables: Mapping[str, str] | None,
+) -> str:
+    if token.startswith("var:"):
+        if variables is None:
+            raise ValueError("{var:...} can only be used in the steps of a flow")
+        name = token[4:]
+        if name not in variables:
+            from .flows import ExtractError
+
+            raise ExtractError(f"variable {name!r} was not extracted")
+        return variables[name]
+    if token.startswith("data:"):
+        ref = re.fullmatch(r"data:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", token)
+        if ref is None or data is None:
+            raise ValueError(f"bad placeholder {{{token}}}; use {{data:source.column}}")
+        return data(ref.group(1), ref.group(2))
+    if token == "uuid":
+        return uuid.UUID(int=rng.getrandbits(128), version=4).hex
+    im = _RANDOM_INT.match(token)
+    if im:
+        lo, hi = int(im.group(1)), int(im.group(2))
+        if hi < lo:
+            raise ValueError(f"placeholder {{{token}}}: B must be ≥ A")
+        return str(rng.randint(lo, hi))
+    cm = _RANDOM_CHOICE.match(token)
+    if cm:
+        return rng.choice(cm.group(1).split("|"))
+    raise ValueError(
+        f"unknown placeholder {{{token}}}; use a concrete value or "
+        "{random_int:A:B}, {random_choice:a|b} or {uuid}"
+    )

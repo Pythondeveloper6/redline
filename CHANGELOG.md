@@ -9,7 +9,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). W
 version is below `1.0` the public API may change between minor versions.
 
 ## Unreleased
-
 ### Added
 
 - The load run's limiting-resource verdict can name **server workers**. Each process counts
@@ -61,8 +60,45 @@ version is below `1.0` the public API may change between minor versions.
   when an installed library lacks a method an integration patches. The docs table lists the
   library version the contract tests ran against.
 
+- `max_sessions` (default 10000) caps the flows open per worker. Thinking sessions no longer
+  use `max_inflight`, so a long think time does not drop arrivals at the request cap.
+- `sticky_scope = "session"`: with `identity_mode = "sticky"`, each arrival takes the next
+  identity in turn. The default `"worker"` keeps the old meaning (one identity per worker
+  process).
+- `[auth] per_identity = true` gives each identity its own token, fetched on its first send
+  and refreshed before it expires. Identities take extra `fields` (extra CSV columns or a
+  JSON Lines `fields` object) that the token request reads as `{identity:field}`; a command
+  reads `REDLINE_IDENTITY_<FIELD>`. `max_concurrent_refresh` bounds the token requests in
+  flight.
+- A JWT's `exp` claim sets the token lifetime when no `expires_extract` or `ttl_s` does.
+- `[auth] fail_on_401_ratio` (default 0.5) stops a run when most responses are 401 for three
+  seconds, with the error `credentials rejected`. Responses the scenario expects to be 401
+  are not counted; `0` turns the guard off.
+- Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
+  `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
+  An empty list ends the flow with error class `empty`.
+- The `json_count` response check: `{ json_count = "$.items[*]", min = 1 }` (with `min`,
+  `max` or both) fails a response whose list is too short or too long (`assertion`).
+
 ### Changed
 
+- `max_inflight` counts plain requests on the wire. Flows are limited by `max_sessions`.
+- For scenarios with flows, a step's latency and counts are per request. Before, each step
+  recorded the whole journey, so a step's p95 included its flow's think time. A request is
+  timed from its own start, and `sent`, `ok` and `err` count requests. A flow is one arrival:
+  the new `arrivals` count and the `achieved` rate count arrivals, `request_rps` counts
+  requests, and the flow's whole-journey numbers stay in `summary.flows`. Scenarios without
+  flows are unchanged.
+- Load scenarios no longer send one virtual user's cookies to another. A scenario that
+  depended on the shared cookies (one login request, then many cookie-less requests) must
+  declare the cookie as an identity `cookies` entry. `cookies = "none"` turns off the
+  response cookies altogether, so only declared cookies are sent.
+- Load scenarios: values from `{var:...}` and `{data:...}` in a request path are URL-encoded
+  (`/` and `?` inside a value stay in one segment; query values use `+`/`%` encoding). Use
+  `{raw:var:name}` or `{raw:data:source.column}` for the old, unencoded insert. A path that
+  is exactly one `{data:source.path}` placeholder, or one after a single `/`, stays raw.
+  Generated scenarios from
+  `load init --from-traces` use `{raw:data:...}`.
 - `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
   that SQLAlchemy opens on the driver unwrapped while an engine is instrumented, and
   `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
@@ -91,6 +127,24 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- A token is read when each request is sent, not copied when the arrival starts. A flow with
+  long think time no longer sends a token that expired during its pauses.
+- A token with a lifetime shorter than `refresh_before_s` is refreshed at half its lifetime
+  (at most once a second) instead of every 0.5 s.
+- An identity's `Authorization` header no longer overrides the refreshed token; the scenario
+  is refused when an identity sets the token header.
+- The recording probe is built like a worker's request: scenario headers, the first
+  identity, the `[auth]` token and one data row, and it can be a flow's first `GET` step
+  when a scenario has no plain `GET`. Before, a scenario that needed a token or a
+  `{data:...}` path had its probe rejected or raised an uncaught error. A rejected
+  credential (`401`/`403` with no trace) and a request that cannot be built are reported as
+  probe failures, and a skipped probe prints a note (a failure with `--require-recording`).
+- Virtual users on one worker no longer share cookies. A `Set-Cookie` from one user's
+  response was sent on the next user's requests through the shared connection pool. Each
+  arrival now keeps its own jar (`cookies = "per_user"`, the default).
+
+
+
 - The raw-cursor proxy forwards `execute`, `executemany` and `callproc` arguments exactly as
   the application passed them. A `None` parameter is no longer dropped, and positional
   parameters after the first are no longer lost. Recording still reads the same values.
@@ -103,7 +157,6 @@ version is below `1.0` the public API may change between minor versions.
   the spawn method (the macOS default): a spawned child rebuilds the app object when it
   unpickles a task, so the identity check dropped every task. It now compares the app's main
   name as well.
-
 
 ## 0.5.0b2 (2026-11-26)
 

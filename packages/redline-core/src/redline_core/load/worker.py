@@ -34,17 +34,27 @@ import signal
 import time
 import traceback
 from collections import Counter
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
 from ..histogram import Histogram
-from .flows import ExtractError, check_expect, render_vars, render_vars_value, run_extract
+from .flows import (
+    EmptyError,
+    ExtractError,
+    check_expect,
+    render_vars,
+    render_vars_value,
+    run_extract,
+)
 from .profile import arrival_offsets
-from .scenario import render_path
+from .scenario import DEFAULT_MAX_SESSIONS, render_path
 from .variation import (
+    AuthError,
     DataFeed,
     DataSource,
     IdentityPicker,
     TokenManager,
+    TokenPool,
     identity_tag,
     load_identities,
     parse_auth,
@@ -60,6 +70,8 @@ STOP_POLL_S = 0.05
 
 class _Acc:
     __slots__ = (
+        "arrivals",
+        "arrivals_done",
         "breakdown",
         "dropped",
         "errors",
@@ -82,6 +94,10 @@ class _Acc:
     )
 
     def __init__(self) -> None:
+        #: Arrivals scheduled and finished (a flow is one arrival); ``sent``, ``ok`` and
+        #: ``errors`` count requests, so a flow of three steps adds three to each.
+        self.arrivals = 0
+        self.arrivals_done = 0
         self.sent = 0
         self.ok = 0
         self.errors = 0
@@ -126,6 +142,8 @@ class _Acc:
             "ttfb": self.ttfb.to_bytes() if self.ttfb.count else b"",
             "extra": self.extras(),
             "identities": dict(self.identities),
+            "arrivals": self.arrivals,
+            "arrivals_done": self.arrivals_done,
             "sent": self.sent,
             "ok": self.ok,
             "errors": self.errors,
@@ -136,14 +154,59 @@ class _Acc:
         }
 
 
+#: Limits on one arrival's cookie jar (``cookies = "per_user"``).
+JAR_MAX_COOKIES = 50
+JAR_MAX_VALUE = 4_096
+
+
+def _jar_from_header(value: str | None) -> dict[str, str]:
+    """``a=1; b=2`` (a ``Cookie`` header written by an identity) as a jar."""
+    jar: dict[str, str] = {}
+    for part in (value or "").split(";"):
+        name, sep, cookie_value = part.strip().partition("=")
+        if sep and name:
+            jar[name] = cookie_value
+    return jar
+
+
+def _absorb_set_cookies(jar: dict[str, str], set_cookies: list[str]) -> None:
+    """Keep the name and value of each ``Set-Cookie``; ``Max-Age=0`` (or a negative one)
+    deletes. Path and Domain are ignored: a run has one base URL."""
+    for line in set_cookies:
+        parsed = SimpleCookie()
+        try:
+            parsed.load(line)
+        except CookieError:
+            continue
+        for name, morsel in parsed.items():
+            max_age = morsel["max-age"]
+            if max_age and max_age.lstrip("-").isdigit() and int(max_age) <= 0:
+                jar.pop(name, None)
+            elif len(morsel.value) <= JAR_MAX_VALUE and (name in jar or len(jar) < JAR_MAX_COOKIES):
+                jar[name] = morsel.value
+
+
 class _Ctx:
     """The per-arrival state shared by every request of a flow."""
 
-    __slots__ = ("client", "headers", "lookup", "observed_end", "run_value", "step", "variables")
+    __slots__ = (
+        "client",
+        "headers",
+        "identity",
+        "jar",
+        "lookup",
+        "observed_end",
+        "run_value",
+        "step",
+        "variables",
+    )
 
     def __init__(self) -> None:
         self.step = 0
         self.client: Any = None  # a session's own connection; ``None`` = the shared pool
+        #: The cookies this arrival holds (``cookies = "per_user"``); empty otherwise.
+        self.jar: dict[str, str] = {}
+        self.identity: Any = None  # the identity this arrival runs as, if any
         #: perf_counter time to take as the end of the latency (first byte of a held stream,
         #: the websocket handshake) instead of the end of the request; ``None`` = the end.
         self.observed_end: float | None = None
@@ -226,6 +289,8 @@ class _Worker:
         self.q = out_q
         self.stop_event = stop
         self.stopping = False
+        #: ``per_user``: each arrival has its own cookie jar; ``none``: only declared cookies.
+        self.cookies: str = cfg.get("cookies", "per_user")
         seed = cfg.get("seed")
         self.rng = random.Random(None if seed is None else seed * 1_000 + self.k)
         self.items: list[tuple[str, dict[str, Any]]] = [
@@ -245,7 +310,9 @@ class _Worker:
         self.recording_part = f";rec={mode}" if mode in ("full", "off") else ""
         self.window: dict[int, _Acc] = {}
         self.inflight_by_step: Counter[int] = Counter()
-        self.inflight = 0
+        self.inflight = 0  # plain requests on this worker, against max_inflight
+        self.sessions = 0  # flows open on this worker, against max_sessions
+        self.max_sessions = int(cfg.get("max_sessions") or DEFAULT_MAX_SESSIONS)
         self.closed: dict[int, tuple[float, bool]] = {}
         self.done_sent: set[int] = set()
         self.tasks: set[asyncio.Task[None]] = set()
@@ -256,7 +323,13 @@ class _Worker:
             cfg.get("identities") or (), cfg.get("identities_file"), cfg.get("base_dir")
         )
         self.picker = (
-            IdentityPicker(identities, cfg.get("identity_mode", "round_robin"), self.k, self.n)
+            IdentityPicker(
+                identities,
+                cfg.get("identity_mode", "round_robin"),
+                self.k,
+                self.n,
+                cfg.get("sticky_scope", "worker"),
+            )
             if identities
             else None
         )
@@ -265,7 +338,17 @@ class _Worker:
             DataFeed(sources, self.k, self.n, rows=cfg.get("data_rows")) if sources else None
         )
         spec = parse_auth(cfg.get("auth"))
-        self.tokens = TokenManager(spec, cfg.get("base_url")) if spec else None
+        self.auth_spec = spec
+        # one token for everyone, or one per identity (``per_identity = true``)
+        self.tokens = (
+            TokenManager(spec, cfg.get("base_url")) if spec and not spec.per_identity else None
+        )
+        self.pool = (
+            TokenPool(spec, cfg.get("base_url"), identities) if spec and spec.per_identity else None
+        )
+        #: Responses seen, and 401 responses among them (for the credentials guard).
+        self.completed = 0
+        self.rejected = 0
         self.auth_error: str | None = None
 
     # ------------------------------------------------------------------ plumbing
@@ -345,6 +428,23 @@ class _Worker:
                 return
             await asyncio.sleep(min(delay, STOP_POLL_S))
 
+    def _new_client(self, **kwargs: Any) -> Any:
+        """An ``httpx.AsyncClient`` that keeps no cookies of its own. A response hook drops
+        the cookies a response set before any other coroutine can send a request, so a
+        virtual user never sends a cookie that another one received. Cookies live only in
+        the arrival's jar (``_Ctx.jar``), and only with ``cookies = "per_user"``."""
+        import httpx
+
+        clients: list[Any] = []
+
+        async def forget(_response: Any) -> None:
+            for client in clients:
+                client.cookies.clear()
+
+        client = httpx.AsyncClient(event_hooks={"response": [forget]}, **kwargs)
+        clients.append(client)
+        return client
+
     # ------------------------------------------------------------------ main
     async def run(self, go: Any, start_at: Any) -> None:
         import httpx
@@ -354,7 +454,7 @@ class _Worker:
         limits = httpx.Limits(max_connections=conns, max_keepalive_connections=conns)
         timeout = httpx.Timeout(float(cfg["timeout_s"]))
         self.sem = asyncio.Semaphore(conns)
-        async with httpx.AsyncClient(
+        async with self._new_client(
             base_url=cfg["base_url"],
             limits=limits,
             timeout=timeout,
@@ -378,38 +478,82 @@ class _Worker:
             self.t0 = time.perf_counter() + (start_at.value - time.time())
             watcher = asyncio.create_task(self._watch())
             flusher = asyncio.create_task(self._flusher())
-            refresher = asyncio.create_task(self._refresh_token()) if self.tokens else None
+            refresher = (
+                asyncio.create_task(self._refresh_token()) if self.tokens or self.pool else None
+            )
+            guard = (
+                asyncio.create_task(self._auth_guard())
+                if self.auth_spec and self.auth_spec.fail_on_401_ratio > 0
+                else None
+            )
             try:
                 await self._schedule()
                 await self._drain(float(cfg["timeout_s"]) + 2.0)
             finally:
                 watcher.cancel()
                 flusher.cancel()
-                if refresher is not None:
-                    refresher.cancel()
+                for task in (refresher, guard):
+                    if task is not None:
+                        task.cancel()
                 self.flush()
             if self.auth_error:
                 raise RuntimeError(self.auth_error)
 
     async def _refresh_token(self) -> None:
-        """Refresh before expiry, off the request path; two failures in a row stop the run."""
-        tokens = self.tokens
-        assert tokens is not None
+        """Refresh tokens before they expire, off the request path. Two failures in a row for
+        one token stop the run."""
         while not self.stopping:
-            wait = tokens.due_in()
-            if wait is None:
-                return
-            await asyncio.sleep(max(wait, 0.5))
+            await asyncio.sleep(0.5)
             for attempt in (1, 2):
                 try:
-                    await tokens.refresh()
+                    if self.pool is not None:
+                        await self.pool.refresh_due()
+                    elif self.tokens is not None:
+                        wait = self.tokens.due_in()
+                        if wait is not None and wait <= 0:
+                            await self.tokens.refresh()
                     break
                 except Exception as exc:
                     if attempt == 2:
-                        self.auth_error = f"token refresh failed: {exc}"
+                        reason = str(exc) if isinstance(exc, AuthError) else type(exc).__name__
+                        self.auth_error = f"token refresh failed: {reason}"
                         self.stopping = True
                         return
                     await asyncio.sleep(2.0)
+
+    async def _auth_guard(self) -> None:
+        """Stop the run when most responses are 401 for three seconds in a row: the
+        credentials are not accepted, so the run would only measure refusals."""
+        spec = self.auth_spec
+        assert spec is not None
+        bad = 0
+        last_done = last_rejected = 0
+        while not self.stopping:
+            await asyncio.sleep(1.0)
+            done = self.completed - last_done
+            rejected = self.rejected - last_rejected
+            last_done, last_rejected = self.completed, self.rejected
+            bad = bad + 1 if done >= 10 and rejected > spec.fail_on_401_ratio * done else 0
+            if bad >= 3:
+                self.auth_error = (
+                    "credentials rejected (HTTP 401): most responses were refused; check the "
+                    "scenario's credentials"
+                )
+                self.stopping = True
+                return
+
+    async def _auth_header(self, ctx: _Ctx) -> tuple[str, str] | None:
+        """The token header for this arrival, read now (not when the arrival started)."""
+        if self.pool is not None:
+            if ctx.identity is None:
+                return None
+            try:
+                return await asyncio.wait_for(
+                    self.pool.header(ctx.identity), self.pool.spec.timeout_s
+                )
+            except asyncio.TimeoutError:
+                raise AuthError("the identity's token was not ready in time") from None
+        return self.tokens.header() if self.tokens is not None else None
 
     async def _schedule(self) -> None:
         cfg = self.cfg
@@ -432,17 +576,24 @@ class _Worker:
                 if self.crash_after is not None and at - self.t0 >= self.crash_after:
                     os._exit(3)  # test hook: simulate a hard crash
                 acc = self._acc(index)
-                if self.inflight >= max_inflight:
-                    acc.dropped += 1
-                    continue
-                acc.sent += 1
-                self.inflight += 1
-                self.inflight_by_step[index] += 1
                 item = (
                     self.items[0]
                     if len(self.items) == 1
                     else self.rng.choices(self.items, self.weights)[0]
                 )
+                if item[0] == "req":
+                    if self.inflight >= max_inflight:
+                        acc.dropped += 1
+                        continue
+                    self.inflight += 1
+                    acc.sent += 1  # a flow counts its requests as it runs them
+                elif self.sessions >= self.max_sessions:
+                    acc.dropped += 1  # a thinking session holds a session, not a request slot
+                    continue
+                else:
+                    self.sessions += 1
+                acc.arrivals += 1
+                self.inflight_by_step[index] += 1
                 task = asyncio.create_task(self._one(at, index, item))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
@@ -470,24 +621,23 @@ class _Worker:
         ctx.step = step
         ctx.lookup = self.feed.new_context(self.rng) if self.feed is not None else None
         ctx.headers = dict(self.headers)
-        if self.tokens is not None:
-            pair = self.tokens.header()
-            if pair:
-                ctx.headers[pair[0]] = pair[1]
         ctx.run_value = f"{self.run_header};step={step}"
         if self.picker is not None:
             identity = self.picker.pick(self.rng)
+            ctx.identity = identity
             ctx.headers.update(identity.request_headers())
             ctx.run_value += f";identity={identity_tag(identity.name)}"
             self._acc(step).identities[identity.name] += 1
+        if self.cookies == "per_user":  # an identity's Cookie header seeds the jar
+            ctx.jar = _jar_from_header(ctx.headers.pop("Cookie", None))
         return ctx
 
     async def _send(
         self, req: dict[str, Any], ctx: _Ctx, flow_tag: str = ""
     ) -> tuple[str | None, float | None]:
         """Send one request. Returns ``(failure, sent_at)``: ``failure`` is ``None`` for a
-        success, else the error class (a status code, an exception name, ``assertion`` or
-        ``extract``)."""
+        success, else the error class (a status code, an exception name, ``assertion``,
+        ``extract`` or ``empty``)."""
         sent_at: float | None = None
         try:
             lookup, variables = ctx.lookup, ctx.variables
@@ -498,7 +648,12 @@ class _Worker:
                     for k, v in req.get("headers", {}).items()
                 }
             )
+            pair = await self._auth_header(ctx)  # last: it wins over an identity's headers
+            if pair:
+                headers[pair[0]] = pair[1]
             headers["X-Redline-Run"] = ctx.run_value + self.recording_part + flow_tag
+            if ctx.jar:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in ctx.jar.items())
             kwargs: dict[str, Any] = {"headers": headers}
             if req.get("has_json"):
                 body = render_vars_value(render_value(req["json"], lookup), variables)
@@ -528,10 +683,17 @@ class _Worker:
             raise
         except ExtractError:
             return "extract", sent_at
+        except AuthError:
+            return "auth", sent_at
         except Exception as exc:
             return type(exc).__name__, sent_at
+        if self.cookies == "per_user":
+            _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
         status = response.status_code
         expect = req.get("expect_status")
+        self.completed += 1
+        if status == 401 and not (expect and 401 in expect):
+            self.rejected += 1
         if not (status in expect if expect else status < 400):
             return str(status), sent_at
         rules = req.get("expect") or ()
@@ -542,7 +704,11 @@ class _Worker:
         specs = req.get("extract")
         if specs:
             try:
-                ctx.variables.update(run_extract(specs, response.headers, response.content))
+                ctx.variables.update(
+                    run_extract(specs, response.headers, response.content, self.rng)
+                )
+            except EmptyError:
+                return "empty", sent_at
             except ExtractError:
                 return "extract", sent_at
         return None, sent_at
@@ -566,6 +732,8 @@ class _Worker:
         try:
             async with self.client.stream(req["method"], path, **kwargs) as response:
                 first = time.perf_counter()
+                if self.cookies == "per_user":
+                    _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
                 expect = req.get("expect_status")
                 if not (response.status_code in expect if expect else response.status_code < 400):
                     return str(response.status_code), sent_at
@@ -686,15 +854,20 @@ class _Worker:
             if kind == "req" and ctx is not None and ctx.observed_end is not None:
                 end = ctx.observed_end  # a held stream or websocket: latency ends at the first byte
             acc = self._acc(step)
-            acc.hist.record((end - scheduled) * 1000.0)
-            if sent_at is not None:
-                acc.svc.record((end - sent_at) * 1000.0)
-            if failure is None:
-                acc.ok += 1
+            acc.arrivals_done += 1
+            if kind == "req":  # a flow's requests are recorded one by one in _flow
+                acc.hist.record((end - scheduled) * 1000.0)
+                if sent_at is not None:
+                    acc.svc.record((end - sent_at) * 1000.0)
+                if failure is None:
+                    acc.ok += 1
+                else:
+                    acc.errors += 1
+                    acc.breakdown[failure or "Error"] += 1
+            if kind == "req":
+                self.inflight -= 1
             else:
-                acc.errors += 1
-                acc.breakdown[failure or "Error"] += 1
-            self.inflight -= 1
+                self.sessions -= 1
             self.inflight_by_step[step] -= 1
             self._maybe_done(step)
 
@@ -718,7 +891,7 @@ class _Worker:
         acc.f_max_open = max(acc.f_max_open, self.open_sessions)
         try:
             if flow.get("own_connection"):
-                own = ctx.client = httpx.AsyncClient(
+                own = ctx.client = self._new_client(
                     base_url=self.cfg["base_url"],
                     limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
                     timeout=httpx.Timeout(float(self.cfg["timeout_s"])),
@@ -728,9 +901,17 @@ class _Worker:
             for index, req in enumerate(flow["steps"]):
                 if index and think:
                     await self._think(self.rng.uniform(think[0], think[1]))
+                    if self.stopping:
+                        break  # a stop during a pause: the remaining steps are not sent
                 tag = f";flow={identity_tag(flow['name'])};fstep={index + 1}"
                 started = time.perf_counter()
+                ctx.observed_end = None
                 failure, sent_at = await self._send(req, ctx, tag)
+                ended = ctx.observed_end if ctx.observed_end is not None else time.perf_counter()
+                # a request's latency runs from its own start (the first step from the
+                # arrival's schedule), never through think time
+                origin = scheduled if index == 0 else started
+                self._count_flow_request(ctx.step, origin, ended, sent_at, failure)
                 if first_sent is None:
                     first_sent = sent_at
                 # looked up each time: a flush between steps swaps the accumulator out
@@ -752,6 +933,26 @@ class _Worker:
         if failure is not None:
             stats.errors += 1
         return failure, first_sent
+
+    def _count_flow_request(
+        self,
+        step: int,
+        origin: float,
+        end: float,
+        sent_at: float | None,
+        failure: str | None,
+    ) -> None:
+        """One request of a flow, into the step's request numbers."""
+        acc = self._acc(step)
+        acc.sent += 1
+        if sent_at is not None:
+            acc.hist.record((end - origin) * 1000.0)
+            acc.svc.record((end - sent_at) * 1000.0)
+        if failure is None:
+            acc.ok += 1
+        else:
+            acc.errors += 1
+            acc.breakdown[failure] += 1
 
     async def _think(self, seconds: float) -> None:
         """Sleep like a user between steps; a stop cuts it short."""

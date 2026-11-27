@@ -343,7 +343,7 @@ def from_traces(
                 _write_paths_csv(Path(data_dir) / file_name, seen)
                 ref = (data_ref_dir or data_dir).rstrip("/\\")
                 data_sources.append({"name": source, "file": f"{ref}/{file_name}", "pick": "zipf"})
-                path = "/{data:" + source + ".path}"
+                path = "/{raw:data:" + source + ".path}"
         requests.append(
             {
                 "name": f"{method} {route}",
@@ -535,6 +535,8 @@ def to_toml(scenario: Mapping[str, Any]) -> str:
             tables[key] = value
             continue
         lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    if "cookies" not in scenario:  # a commented example, one uncomment away
+        lines.append('# cookies = "per_user"   # or "none": one cookie jar per virtual user')
     for req in tables.get("requests", []):
         lines += ["", "[[requests]]"]
         for key, value in req.items():

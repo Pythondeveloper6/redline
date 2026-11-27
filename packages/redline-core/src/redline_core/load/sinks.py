@@ -87,6 +87,19 @@ def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, 
             item["body"] = r.body(item["body"], ctype)[0]
         return item
 
+    def identity(item: Any) -> Any:
+        if not isinstance(item, Mapping):
+            return item
+        item = dict(item)
+        if "headers" in item:
+            item["headers"] = headers(item["headers"])
+        for key in ("cookies", "fields"):  # values are secrets as far as a store is concerned
+            if isinstance(item.get(key), Mapping):
+                item[key] = dict.fromkeys(item[key], MASK)
+        return item
+
+    if isinstance(out.get("identities"), (list, tuple)):
+        out["identities"] = [identity(item) for item in out["identities"]]
     requests = out.get("requests")
     if isinstance(requests, (list, tuple)):
         out["requests"] = [request(item) for item in requests]

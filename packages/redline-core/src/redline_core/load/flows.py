@@ -13,6 +13,7 @@ Extraction and assertions only read the response. Nothing here is ever sent anyw
 from __future__ import annotations
 
 import json
+import random
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -20,9 +21,11 @@ from typing import Any
 from .profile import ScenarioError, _unknown
 
 __all__ = [
+    "EmptyError",
     "ExtractError",
     "check_expect",
     "jsonpath",
+    "jsonpath_all",
     "parse_expect",
     "parse_extract",
     "render_vars",
@@ -33,7 +36,7 @@ __all__ = [
 
 _VAR = re.compile(r"\{var:([A-Za-z_][A-Za-z0-9_]*)\}")
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
-_TOKEN = re.compile(r"\.([A-Za-z0-9_-]+)|\[(-?\d+)\]")
+_TOKEN = re.compile(r"\.([A-Za-z0-9_-]+)|\[(-?\d+)\]|\[\*\]")
 _MISSING = object()
 MAX_VALUE = 4_096
 
@@ -42,25 +45,63 @@ class ExtractError(ValueError):
     """A step's response did not hold a value a later step needs."""
 
 
+class EmptyError(ExtractError):
+    """A ``[*]`` path matched no item: the list the step should pick from is empty."""
+
+
 # ---------------------------------------------------------------------------- json path
-def jsonpath(obj: Any, path: str) -> Any:
-    """``$.a.b[0].c`` against parsed JSON; ``_MISSING`` when something on the way is absent."""
+def _tokens(path: str) -> list[tuple[str, Any]]:
+    """Split ``$.a[0].b[*]`` into ``("key", "a")``, ``("index", 0)`` and ``("all", None)``."""
     if not path.startswith("$"):
         raise ValueError(f"a JSON path starts with '$' (got {path!r})")
     rest = path[1:]
     pos = 0
-    cur = obj
+    out: list[tuple[str, Any]] = []
     while pos < len(rest):
         m = _TOKEN.match(rest, pos)
         if m is None:
             raise ValueError(f"cannot read JSON path {path!r} at {rest[pos:]!r}")
         pos = m.end()
-        if m.group(1) is not None:
-            if not isinstance(cur, Mapping) or m.group(1) not in cur:
-                return _MISSING
-            cur = cur[m.group(1)]
+        if m.group(0) == "[*]":
+            out.append(("all", None))
+        elif m.group(1) is not None:
+            out.append(("key", m.group(1)))
         else:
-            i = int(m.group(2))
+            out.append(("index", int(m.group(2))))
+    return out
+
+
+def jsonpath_all(obj: Any, path: str) -> list[Any]:
+    """Every value a JSON path reaches. ``[*]`` fans out over a list; a branch whose key or
+    index is absent contributes nothing. Without ``[*]`` the result has at most one item."""
+    current: list[Any] = [obj]
+    for kind, arg in _tokens(path):
+        nxt: list[Any] = []
+        for cur in current:
+            if kind == "all":
+                if isinstance(cur, list):
+                    nxt.extend(cur)
+            elif kind == "key":
+                if isinstance(cur, Mapping) and arg in cur:
+                    nxt.append(cur[arg])
+            elif isinstance(cur, list) and -len(cur) <= arg < len(cur):
+                nxt.append(cur[arg])
+        current = nxt
+    return current
+
+
+def jsonpath(obj: Any, path: str) -> Any:
+    """``$.a.b[0].c`` against parsed JSON; ``_MISSING`` when something on the way is absent."""
+    if "[*]" in path:
+        raise ValueError(f"{path!r} has [*]; use jsonpath_all for a list of values")
+    cur = obj
+    for kind, arg in _tokens(path):
+        if kind == "key":
+            if not isinstance(cur, Mapping) or arg not in cur:
+                return _MISSING
+            cur = cur[arg]
+        else:
+            i = arg
             if not isinstance(cur, list) or not -len(cur) <= i < len(cur):
                 return _MISSING
             cur = cur[i]
@@ -71,7 +112,7 @@ def _check_path(path: Any, where: str) -> str:
     if not isinstance(path, str):
         raise ScenarioError("must be a JSON path such as '$.items[0].id'", where)
     try:
-        jsonpath({}, path)
+        jsonpath_all({}, path)
     except ValueError as exc:
         raise ScenarioError(str(exc), where) from None
     return path
@@ -120,13 +161,21 @@ def parse_extract(raw: Any, where: str) -> dict[str, dict[str, Any]]:
             spec = {"json": spec}
         if not isinstance(spec, Mapping):
             raise ScenarioError("must be a JSON path or {json|header|regex = ...}", w)
-        _unknown(spec, {"json", "header", "regex", "group"}, w)
+        _unknown(spec, {"json", "header", "regex", "group", "pick"}, w)
         kinds = [k for k in ("json", "header", "regex") if k in spec]
         if len(kinds) != 1:
             raise ScenarioError("set exactly one of json, header or regex", w)
         kind = kinds[0]
+        if "pick" in spec and kind != "json":
+            raise ScenarioError("pick is only for json sources", f"{w}.pick")
         if kind == "json":
-            out[name] = {"json": _check_path(spec["json"], f"{w}.json")}
+            path = _check_path(spec["json"], f"{w}.json")
+            pick = spec.get("pick", "first")
+            if pick not in ("first", "random", "last"):
+                raise ScenarioError("must be first, random or last", f"{w}.pick")
+            if pick == "random" and "[*]" not in path:
+                raise ScenarioError("pick = random needs a [*] path", f"{w}.pick")
+            out[name] = {"json": path, "pick": pick}
         elif kind == "header":
             h = spec["header"]
             if not isinstance(h, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", h):
@@ -155,8 +204,13 @@ def run_extract(
     specs: Mapping[str, Mapping[str, Any]],
     headers: Mapping[str, str],
     body: bytes,
+    rng: random.Random | None = None,
 ) -> dict[str, str]:
-    """Read every variable out of one response; :class:`ExtractError` names the first miss."""
+    """Read every variable out of one response; :class:`ExtractError` names the first miss.
+
+    A ``[*]`` JSON path picks one of its matches by ``pick`` (``first``, ``last`` or
+    ``random``; ``random`` draws from ``rng``). No match at all is an :class:`EmptyError`.
+    """
     parsed: Any = _MISSING
     text: str | None = None
     out: dict[str, str] = {}
@@ -168,8 +222,20 @@ def run_extract(
                     parsed = json.loads(body)
                 except ValueError:
                     parsed = None
-            found = jsonpath(parsed, spec["json"]) if parsed is not None else _MISSING
-            value = None if found is _MISSING else found
+            if "[*]" in spec["json"]:
+                matches = jsonpath_all(parsed, spec["json"]) if parsed is not None else []
+                if not matches:
+                    raise EmptyError(f"could not extract {name!r}: the list is empty")
+                pick = spec.get("pick", "first")
+                if pick == "last":
+                    value = matches[-1]
+                elif pick == "random":
+                    value = (rng or random.Random()).choice(matches)
+                else:
+                    value = matches[0]
+            else:
+                found = jsonpath(parsed, spec["json"]) if parsed is not None else _MISSING
+                value = None if found is _MISSING else found
         elif "header" in spec:
             value = headers.get(spec["header"])
         else:
@@ -187,7 +253,7 @@ def run_extract(
 
 
 # ---------------------------------------------------------------------------- expect
-_RULE_KINDS = ("json", "contains", "not_contains", "min_bytes", "header")
+_RULE_KINDS = ("json", "json_count", "contains", "not_contains", "min_bytes", "header")
 
 
 def parse_expect(raw: Any, where: str) -> tuple[dict[str, Any], ...]:
@@ -202,14 +268,30 @@ def parse_expect(raw: Any, where: str) -> tuple[dict[str, Any], ...]:
         w = f"{where}[{i}]"
         if not isinstance(rule, Mapping):
             raise ScenarioError("must be a table", w)
-        _unknown(rule, {*_RULE_KINDS, "exists", "equals"}, w)
+        _unknown(rule, {*_RULE_KINDS, "exists", "equals", "min", "max"}, w)
         kinds = ["header"] if "header" in rule else [k for k in _RULE_KINDS if k in rule]
         if len(kinds) != 1:
             raise ScenarioError(f"set exactly one of {', '.join(_RULE_KINDS)}", w)
         kind = kinds[0]
         clean: dict[str, Any] = {kind: rule[kind]}
-        if kind == "json":
+        if ("min" in rule or "max" in rule) and kind != "json_count":
+            raise ScenarioError("min and max are for json_count rules", w)
+        if kind == "json_count":
+            _check_path(rule["json_count"], f"{w}.json_count")
+            if "min" not in rule and "max" not in rule:
+                raise ScenarioError("set min, max or both", w)
+            for bound in ("min", "max"):
+                if bound in rule:
+                    n = rule[bound]
+                    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                        raise ScenarioError("must be an integer ≥ 0", f"{w}.{bound}")
+                    clean[bound] = n
+            if "min" in clean and "max" in clean and clean["min"] > clean["max"]:
+                raise ScenarioError("min is larger than max", w)
+        elif kind == "json":
             _check_path(rule["json"], f"{w}.json")
+            if "[*]" in rule["json"]:
+                raise ScenarioError("a [*] path is counted with json_count", f"{w}.json")
             if "equals" in rule:
                 clean["equals"] = rule["equals"]
             clean["exists"] = bool(rule.get("exists", True))
@@ -239,7 +321,18 @@ def check_expect(
     """``None`` when every rule holds, else a short reason (never a body or header value)."""
     parsed: Any = _MISSING
     for rule in rules:
-        if "json" in rule:
+        if "json_count" in rule:
+            if parsed is _MISSING:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    parsed = None
+            count = len(jsonpath_all(parsed, rule["json_count"])) if parsed is not None else 0
+            if "min" in rule and count < rule["min"]:
+                return f"json {rule['json_count']} has fewer items than {rule['min']}"
+            if "max" in rule and count > rule["max"]:
+                return f"json {rule['json_count']} has more items than {rule['max']}"
+        elif "json" in rule:
             if parsed is _MISSING:
                 try:
                     parsed = json.loads(body)

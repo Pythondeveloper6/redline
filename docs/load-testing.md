@@ -176,9 +176,16 @@ it under **Load**.
 ### Checking that the app records the run
 
 Before the first step, `redline load` can send one harmless request (the scenario's first
-enabled `GET`, tagged `step=probe`, which the bottleneck analysis ignores) and look for the
-trace it should have produced. If none appears it says why it usually happens: the app uses
-a different store than the run, sampling dropped the request, or recording is disabled.
+enabled `GET`, or, when there is none, the first step of the first flow if that step is a
+`GET` without extracted values; tagged `step=probe`, which the bottleneck analysis ignores)
+and look for the trace it should have produced. The probe is built the way a worker builds a
+request: it sends the scenario and request headers, the first identity, a token from `[auth]`
+and one data row, so a scenario that needs a login reaches the application as a logged-in
+user. If none appears it says why it usually happens: the app uses a different store than
+the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer with
+no trace is reported as a rejected credential. A request that cannot be built (a missing
+data column, a token that cannot be fetched) is a probe failure, with the reason but never a
+token. When the scenario has nothing safe to send, the probe is skipped with a note.
 
 - With `--store-url` or `--register-url` the probe is on by default and only warns.
 - With a file store it is off, so existing runs send no extra request; add `--probe` to turn
@@ -322,10 +329,13 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `profile` | constant 10 rps for 30 s | See [Profiles](#profiles) |
 | `workers` | min(CPUs, 8) | Worker **processes** |
 | `connections` | `64` | Keep-alive connections per worker |
-| `max_inflight` | `1000` | In-flight cap per worker; arrivals beyond it are counted `dropped` |
+| `max_inflight` | `1000` | In-flight cap per worker for plain requests; arrivals beyond it are counted `dropped`. Flows are capped by `max_sessions` instead |
+| `max_sessions` | `10000` | Flows (sessions) open at once per worker. A thinking session holds a session, not a request slot |
+| `sticky_scope` | `"worker"` | With `identity_mode = "sticky"`: `"worker"` gives each worker process one identity; `"session"` gives each arrival the next identity in turn |
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
 | `ui_url` | config `mount_path`, else `/_redline` | Where the Redline UI is mounted (path on `base_url`'s host, or a full URL); only used for the printed link |
 | `identities`, `identities_file`, `identity_mode` | none | Many users instead of one: see [Identities](#identities) |
+| `cookies` | `"per_user"` | `"per_user"`: each virtual user (flow or request) keeps the cookies its own responses set. `"none"`: only the cookies a scenario declares are sent. See [Cookies](#cookies) |
 | `data` | none | CSV / JSON Lines files that fill `{data:source.column}`: see [Data feeds](#data-feeds) |
 | `auth` | none | A token provider refreshed during the run: see [Token refresh](#token-refresh) |
 | `flows` | none | Weighted journeys of chained requests: see [Flows](#flows). `requests` may then be empty |
@@ -357,8 +367,16 @@ Rendered separately for every request:
 | `{random_int:A:B}` | a random integer from A to B, inclusive |
 | `{random_choice:a\|b\|c}` | one of the listed values |
 | `{uuid}` | a fresh random UUID (32 hex digits, no dashes) |
-
 | `{data:source.column}` | a value from a [data feed](#data-feeds); also works in headers, JSON and raw bodies |
+| `{var:name}` | a value extracted by an earlier step of a [flow](#flows) |
+
+Values from `{var:...}` and `{data:...}` are **URL-encoded** in the path and in the query
+string: `a b/c` arrives as one path segment (`a%20b%2Fc`) and `a&b` as one query value. Write
+`{raw:var:name}` or `{raw:data:source.column}` to insert the value unchanged, for example
+`/files/{raw:var:path}` when the value is a path of its own. A path that is exactly one
+`{data:source.path}` placeholder, or one after a single `/` (the form `load init --from-traces`
+wrote), is never encoded.
+Random placeholders are not encoded. Headers, JSON and raw bodies are never encoded.
 
 Any other `{...}` in a path is an **error**, so an OpenAPI path such as `/orders/{id}` can
 never be sent by accident.
@@ -378,21 +396,41 @@ weight = 3
 path = "/items"
 extract = { id = "$.items[0].id" }          # a JSON path (shorthand), or ...
 # extract = { tok = { header = "X-Next" }, n = { regex = "id=(\\d+)", group = 1 } }
+# extract = { id = { json = "$.items[*].id", pick = "random" } }   # one of many; see below
 
 [[flows.steps]]
 path = "/items/{var:id}"                    # {var:name} works in the path, headers, JSON and body
 expect = [{ json = "$.name" }]
 ```
 
+A JSON path with `[*]` reads every item of a list, and `pick` chooses one: `first` (the
+default), `last` or `random`. `random` draws from the worker's seeded generator, so a `seed`
+reproduces the run. Use it so that sessions open different items instead of all the same
+one: the list step extracts `$.items[*].id` with `pick = "random"` and the detail step
+requests `/items/{var:id}`. An empty list ends the flow with error class `empty`.
+
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
-measured from its scheduled start to the end of its last step, and each step has its own
-numbers. A failed step ends the flow and is counted **once** as a flow error, with the class
+measured from its scheduled start to the end of its last step (`summary.flows`). The step
+numbers are **per request**: each request of a flow adds one latency sample to its step, measured
+from its own start (the first step from the arrival's schedule), so think time never counts. An
+arrival is counted once as `arrivals` and each of its requests in `sent`, `ok` and `err`; the
+`achieved` rate counts arrivals, `request_rps` counts requests. A failed step ends the flow and is counted **once** as a flow error, with the class
 of the failing step (a status code, an exception, `assertion`, or `extract` when a value the
 next step needs was not in the response). The identity and data row stay the same for the
 whole flow. The run summary has a `flows` entry (runs, errors, p50/p95/p99, per-step counts and
 percentiles) that the CLI prints, and the app's traces carry `flow` and `fstep` tags next to
 `run_id` and `step`, so the bottleneck table gets rows for every step of the journey. Plain
 requests and flows can be mixed; each arrival picks one by weight.
+
+### Cookies
+
+By default each arrival has its own cookie jar. A `Set-Cookie` from a response is sent back
+on that arrival's later requests (a login cookie reaches the steps after the login step), and
+never on another virtual user's requests, even when both run on the same worker. Cookie
+`Path` and `Domain` are ignored because a run has one base URL; `Max-Age=0` deletes a
+cookie. A jar holds at most 50 cookies of up to 4 KB each. A `Cookie` header from an identity
+seeds the jar. Set `cookies = "none"` to send only what the scenario declares. In both modes
+the shared connection pool keeps no cookies of its own.
 
 ### Sessions and think time
 
@@ -428,6 +466,7 @@ by default those count as successes. Add `expect` to a request (one rule or a li
 |---|---|
 | `{ json = "$.items[0].id" }` | the JSON path exists (`exists = false` to require it absent) |
 | `{ json = "$.status", equals = "ok" }` | the value equals this |
+| `{ json_count = "$.items[*]", min = 1 }` | the list has at least `min` items (`max` sets an upper bound; either or both) |
 | `{ contains = "text" }` / `{ not_contains = "text" }` | the body does / does not contain it |
 | `{ min_bytes = 200 }` | the body is at least this large |
 | `{ header = "Content-Type", contains = "json" }` | the header exists (and `equals` / `contains` match) |
@@ -544,7 +583,9 @@ scenario `headers`, then the identity's, then the request's own.
 
 `round_robin` cycles through every identity (all workers together visit them in order),
 `random` picks with the scenario `seed`, and `sticky` gives each worker process one fixed
-identity (one virtual user per process).
+identity (one virtual user per process). With `sticky_scope = "session"` each arrival takes
+the next identity in turn instead, so a flow keeps one identity for all its steps and the
+identities are spread over the sessions.
 
 Only the identity **name** is ever recorded: as the `identity` tag on the app's traces
 (filter with `tag=identity:alice`), and as per-identity request counts in the run summary.
@@ -598,6 +639,33 @@ errors. The stored config masks command arguments and request credentials.
 
 `auth`, `identities`, `identities_file` and `data` can run a program or read a file, so they
 are accepted only from a scenario file, never from the UI or `POST api/runs`.
+
+A JWT is refreshed when its `exp` claim says so, even without `expires_extract`. A lifetime
+shorter than `refresh_before_s` is refreshed at half its length (at most once a second). The
+token is read when each request is sent, so a flow with long think time sends the current
+token at every step.
+
+**One token per identity.** With `identities` and `per_identity = true`, each identity fetches
+its own token the first time it sends, and refreshes it before it expires. An identity's
+values are its `fields` (from extra CSV columns or a JSON Lines `fields` object) and they can
+go into the token request as `{identity:field}`, in the path, headers and JSON body. A
+`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment.
+
+```toml
+identities_file = "users.csv"        # columns: name, username, password
+[auth]
+provider = "request"
+per_identity = true
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+expires_extract = "expires_in"
+max_concurrent_refresh = 4           # token requests in flight at once (1 to 64)
+fail_on_401_ratio = 0.5              # stop when this share of responses is 401 for 3 s; 0 turns it off
+```
+
+An identity must not set the token header itself (`Authorization` here): it is refused when
+the scenario is read. The guard counts only responses that the scenario did not expect to be
+401 (`expect_status`). The fields are masked in the stored config.
 
 ### Authentication
 
@@ -680,7 +748,7 @@ for numbers you trust, run it from another host.
 | Column | Meaning |
 |---|---|
 | `target`, `achieved` | the offered rate, and what was actually completed per second |
-| `sent`, `ok`, `err` | requests started, successful, failed |
+| `sent`, `ok`, `err` | requests started, successful, failed (a flow adds one per request) |
 | `drop` | arrivals that could not start because the in-flight cap was reached. Non-zero means the **generator** or the server's queue was saturated |
 | `p50`, `p95`, `p99`, `max` | latency, from the *scheduled* time |
 | `err%` | errors divided by completed requests |

@@ -380,7 +380,7 @@ def test_load_init_writes_data_files_and_identity_keys(tmp_path, capsys):
     assert code == 0
     text = out.read_text()
     assert "[[data]]" in text and 'pick = "zipf"' in text
-    assert "{data:ep1.path}" in text
+    assert "/{raw:data:ep1.path}" in text
     assert 'identities_file = "users.csv"' in text and 'identity_mode = "random"' in text
     rows = (tmp_path / "data" / "ep1.csv").read_text().split()
     assert rows[0] == "path" and len(rows) == 4  # header + 3 distinct paths
@@ -414,3 +414,149 @@ def test_the_bottleneck_table_can_be_split_by_identity(tmp_path):
     assert routes({"identity": "bob"}) == {"GET /b"}
     assert api.dispatch("GET", "api/runs/r1/bottlenecks", {"identity": "a b"})[0] == 400
     store.close()
+
+
+# ------------------------------------------------------------------ token lifetimes and identities
+def _jwt(expires_in: float) -> str:
+    import base64
+    import time
+
+    def b64(value: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+    return f"{b64({'alg': 'none'})}.{b64({'sub': 'u', 'exp': int(time.time() + expires_in)})}.sig"
+
+
+def test_jwt_exp_is_used_when_no_lifetime_is_configured():
+    from redline_core.load.variation import AuthSpec, TokenManager
+
+    manager = TokenManager(AuthSpec(provider="command", command=("true",)))
+    token, lifetime = manager._parse(_jwt(120))
+    assert lifetime is not None and 100 < lifetime <= 120
+    assert token.count(".") == 2
+    assert manager._parse("opaque-value")[1] is None  # not a JWT: no lifetime
+
+
+def test_short_lifetime_does_not_spin_the_refresh_loop():
+    import time
+
+    from redline_core.load.variation import AuthSpec, TokenManager
+
+    manager = TokenManager(AuthSpec(provider="command", command=("true",), refresh_before_s=30.0))
+    manager.value = "x"
+    manager.lifetime = 2.0
+    manager.issued_at = time.monotonic()
+    manager.expires_at = manager.issued_at + 2.0
+    assert manager.due_in() >= 0.9  # at most one refresh a second, never a busy loop
+
+
+def test_identity_header_cannot_shadow_the_auth_header():
+    with pytest.raises(ScenarioError, match="Authorization"):
+        parse_scenario(
+            base(
+                auth={"provider": "command", "command": ["true"]},
+                identities=[{"name": "u1", "headers": {"Authorization": "Bearer other"}}],
+            )
+        )
+
+
+@pytest.fixture
+def token_app():
+    """Issues a token per ``POST /login`` (JSON ``user``) that lives ``TOKEN_LIFE`` seconds.
+    Any other request is answered 200 only with a live token; ``seen`` holds (user, status)."""
+    import http.server
+    import threading
+    import time
+    import uuid
+
+    life = 1.5
+    state = type("State", (), {})()
+    state.lock = threading.Lock()
+    state.tokens = {}
+    state.seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _reply(self, status, body):
+            raw = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(size) or b"{}")
+            tok = uuid.uuid4().hex
+            with state.lock:
+                state.tokens[tok] = (body.get("user"), time.monotonic() + life)
+            self._reply(200, {"token": tok, "expires_in": life})
+
+        def do_GET(self):
+            tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+            with state.lock:
+                entry = state.tokens.get(tok)
+            ok = entry is not None and entry[1] > time.monotonic()
+            with state.lock:
+                state.seen.append((entry[0] if ok else None, 200 if ok else 401))
+            self._reply(200 if ok else 401, {"ok": ok})
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    host, port = server.server_address[:2]
+    yield state, f"http://{host}:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+PER_IDENTITY = {
+    "identities": [
+        {"name": "u1", "fields": {"user": "alice"}},
+        {"name": "u2", "fields": {"user": "bob"}},
+        {"name": "u3", "fields": {"user": "carol"}},
+    ],
+    "auth": {
+        "provider": "request",
+        "request": {"method": "POST", "path": "/login", "json": {"user": "{identity:user}"}},
+        "extract": "token",
+        "expires_extract": "expires_in",
+        "per_identity": True,
+    },
+}
+
+
+def test_per_identity_tokens_are_refreshed_past_their_lifetime(token_app):
+    state, url = token_app
+    data = {"name": "pi", "requests": [{"path": "/me"}], **PER_IDENTITY}
+    result = run_scenario(url, data, rps=20, duration=4)
+    assert result.status == "done"
+    statuses = [code for _, code in state.seen]
+    assert len(statuses) > 40 and set(statuses) == {200}
+    assert {user for user, _ in state.seen} == {"alice", "bob", "carol"}
+
+
+def test_long_think_time_flow_sends_the_fresh_token(token_app):
+    state, url = token_app
+    flow = {"name": "s", "think_s": [1.6, 1.6], "steps": [{"path": "/me"}, {"path": "/me"}]}
+    data = {"name": "fl", "flows": [flow], **PER_IDENTITY}
+    run_scenario(url, data, rps=2, duration=5)
+    assert len(state.seen) >= 4
+    assert {code for _, code in state.seen} == {200}
+
+
+def test_a_burst_of_401_stops_the_run_with_a_clear_error(token_app):
+    _, url = token_app
+    data = {
+        "name": "g",
+        "requests": [{"path": "/me"}],
+        "auth": {"provider": "command", "command": ["sh", "-c", "echo not-a-live-token"]},
+    }
+    result = run_scenario(url, data, rps=40, duration=20)
+    assert result.status == "failed"
+    assert "credentials rejected" in result.message

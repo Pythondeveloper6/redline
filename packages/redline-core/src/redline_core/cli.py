@@ -422,7 +422,9 @@ def _make_probe(
 
     def probe() -> None:
         try:
-            run_probe(scenario, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0)
+            sent = run_probe(
+                scenario, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0
+            )
         except ProbeFailed as exc:
             missing = group.missing_applications(run_id) if len(finders) > 1 else []
             detail = f" Not recording this run: {', '.join(missing)}." if missing else ""
@@ -431,6 +433,15 @@ def _make_probe(
             err.write(
                 f"warning: {exc}{detail}\nthe run continues; its bottleneck table may be empty\n"
             )
+            return
+        if not sent:
+            message = (
+                "the recording probe was skipped: the scenario has no GET request and no flow "
+                "whose first step is a GET without extracted values"
+            )
+            if args.require_recording:
+                raise ProbeFailed(message)
+            err.write(f"note: {message}\n")
 
     return probe
 
