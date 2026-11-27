@@ -154,3 +154,49 @@ def uninstrument_pymongo() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+
+
+_motor_originals: dict[str, Any] = {}
+#: The collection calls that motor awaits. ``aggregate`` and ``list_indexes`` are not among
+#: them: motor returns their cursor at once, without a round trip.
+_MOTOR_OPS = tuple(op for op in _COLLECTION_OPS if op not in _CURSOR_OPS)
+
+
+def _motor_target(self: Any, args: Any, kwargs: Any) -> str | None:
+    name = getattr(self, "full_name", None)
+    return name if isinstance(name, str) else None
+
+
+def instrument_motor() -> bool:
+    """Patch motor's ``AsyncIOMotorCollection`` (the asyncio driver for MongoDB).
+
+    Each awaited collection call is one ``custom`` span (``client="mongodb"``) that lasts until
+    its result arrives. Cursor batches are not separate spans. ``False`` if motor is missing.
+
+    Motor runs each call in a worker thread. With :func:`~redline_core.contrib.threads.
+    instrument_threads` on, pymongo's own spans from that thread appear too, so a motor
+    application should use one of the two integrations for the same calls.
+    """
+    if _motor_originals:
+        return True
+    try:
+        from motor.motor_asyncio import AsyncIOMotorCollection
+    except ImportError:
+        return False
+    for op in _MOTOR_OPS:
+        if hasattr(AsyncIOMotorCollection, op):
+            _motor_originals[f"motor.collection.{op}"] = instrument_client_method(
+                AsyncIOMotorCollection,
+                op,
+                client="mongodb",
+                operation=op,
+                target=_motor_target,
+            )
+    return True
+
+
+def uninstrument_motor() -> None:
+    """Undo :func:`instrument_motor`."""
+    for restore in list(_motor_originals.values()):
+        restore()
+    _motor_originals.clear()

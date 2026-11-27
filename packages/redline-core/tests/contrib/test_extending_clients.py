@@ -27,6 +27,34 @@ class AcmeClient:
         return b"x" * 7
 
 
+class FutureClient:
+    """A driver whose call returns a future that completes later: not a coroutine function."""
+
+    def fetch(self, table):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        loop.call_later(0.03, future.set_result, b"row")
+        return future
+
+
+def test_a_method_returning_an_awaitable_is_timed_until_it_completes(tracer):
+    client = FutureClient()
+    restore = instrument_client_method(client, "fetch", client="acme", target="things")
+
+    async def main():
+        return await client.fetch("x")
+
+    try:
+        builder = tracer.start()
+        assert asyncio.run(main()) == b"row"
+        (span,) = tracer.finish(builder)
+    finally:
+        restore()
+    # the wait for the future is part of the call, not zero time at the moment it was returned
+    assert span.duration_ms >= 25
+    assert span.data["target"] == "things" and span.data["op"] == "fetch"
+
+
 def test_payload_size_only_measures_bytes_and_text():
     assert payload_size(b"abc") == 3
     assert payload_size(bytearray(4)) == 4

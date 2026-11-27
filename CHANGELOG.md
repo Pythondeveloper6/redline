@@ -27,6 +27,10 @@ version is below `1.0` the public API may change between minor versions.
   `list_indexes`, `drop`, `rename`, each further batch of an aggregation cursor (named after
   the call that created it) and `Database.command` (named by the command's first key). Before,
   their time appeared as unattributed time.
+- `instrument_motor()` (in the pymongo module) records the awaited collection calls of motor,
+  the asyncio MongoDB driver: one span per call, lasting until its result arrives. It is
+  tested against a stand-in motor module; the real-library test is skipped when motor is not
+  installed, and motor is not in the CI job.
 - `instrument_client_method` takes an `after` hook, called with the result of each successful
   call, traced or not. It lets a method that returns a cursor tag it for later spans.
 - The raw-SQL N+1 rewrite covers joins, a key predicate anywhere in an `AND` chain, driver
@@ -167,6 +171,9 @@ version is below `1.0` the public API may change between minor versions.
 - SQL that an application ran through a direct driver connection was recorded twice when an
   engine on the same driver was also instrumented.
 - `note_pool_wait` updates its counter under the same lock the sampler reads it with.
+- A wrapped client method that returns an awaitable without being a coroutine function (a
+  future, as some asyncio drivers do) is timed until the awaitable completes. Before, its span
+  was recorded at the moment the future was returned, so it showed no wait.
 
 
 - The Celery integration recorded no jobs in a worker that starts its pre-fork children with
