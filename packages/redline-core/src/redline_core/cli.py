@@ -56,6 +56,35 @@ def _numbers(value: str, count: int, label: str) -> list[float]:
     return nums
 
 
+def _users_arg(value: str) -> int:
+    from .load.profile import MAX_USERS
+
+    try:
+        users = int(value)
+    except ValueError:
+        users = 0
+    if not 1 <= users <= MAX_USERS:
+        raise argparse.ArgumentTypeError(f"expected a number of users from 1 to {MAX_USERS}")
+    return users
+
+
+def _user_stages_arg(value: str) -> list[dict[str, Any]]:
+    from .load.profile import ScenarioError, parse_duration
+
+    stages = []
+    for part in value.split(","):
+        users, sep, duration = part.strip().partition(":")
+        try:
+            if not sep:
+                raise ValueError
+            stages.append({"users": _users_arg(users), "duration_s": parse_duration(duration)})
+        except (ValueError, ScenarioError, argparse.ArgumentTypeError):
+            raise argparse.ArgumentTypeError(
+                f"expected USERS:DURATION,... such as 50:2m,100:2m (got {part.strip()!r})"
+            ) from None
+    return stages
+
+
 def _stages_arg(value: str) -> list[dict[str, Any]]:
     from .load.profile import ScenarioError, parse_duration
 
@@ -109,6 +138,19 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
         "--stages",
         metavar="RPS:DURATION,...",
         help="ordered stages, e.g. 10:30s,200:20s,10:60s for a spike (rps 0 pauses)",
+    )
+    shape.add_argument(
+        "--users",
+        type=_users_arg,
+        metavar="N",
+        help="hold N virtual users open for --duration (closed model: each user runs its "
+        "sessions one after another, so the server's speed does not change the number open)",
+    )
+    shape.add_argument(
+        "--user-stages",
+        type=_user_stages_arg,
+        metavar="USERS:DURATION,...",
+        help="stages of virtual users, e.g. 50:2m,100:2m (closed model, see --users)",
     )
     p.add_argument("--duration", type=_duration, metavar="60s", help="total duration")
     p.add_argument("--step-duration", type=_duration, metavar="30s", help="duration of each step")
@@ -219,6 +261,11 @@ def _cli_profile(args: argparse.Namespace, scenario: Any) -> Any:
             data["step_duration_s"] = args.step_duration
     elif args.stages:
         data = {"mode": "stages", "stages": _stages_arg(args.stages)}
+    elif args.users is not None:
+        data = {"mode": "users", "users": args.users}
+        data["duration_s"] = args.duration or base.get("duration_s") or 30
+    elif args.user_stages:
+        data = {"mode": "users", "stages": args.user_stages}
     elif args.steps:
         a, b, step = _numbers(args.steps, 3, "A:B:STEP")
         data = {"mode": "steps", "start_rps": a, "end_rps": b, "step_rps": step}
@@ -266,8 +313,9 @@ class _Printer:
     def row(self, s: Any) -> str:
         d = s.to_dict()
         flag = " (partial)" if s.partial else ""
+        target = f"{d['target_users']}u" if d.get("target_users") else f"{d['target_rps']:.1f}"
         return (
-            f"{d['step']:>4} {d['target_rps']:>8.1f} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
+            f"{d['step']:>4} {target:>8} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
             f"{d['ok']:>7} {d['errors']:>6} {d['dropped']:>6} {fmt_ms(d['p50_ms']):>8} "
             f"{fmt_ms(d['p95_ms']):>8} {fmt_ms(d['p99_ms']):>8} {fmt_ms(d['max_ms']):>8} "
             f"{d['error_rate'] * 100:>5.1f}%{flag}"

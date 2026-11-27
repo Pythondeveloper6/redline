@@ -78,7 +78,7 @@ _ALLOWED_CFG_KEYS = frozenset(
         "worker", "workers", "run_id", "parent_pid", "base_url", "headers", "timeout_s",
         "connections", "max_inflight", "poisson", "seed", "requests", "flows", "steps",
         "identities", "identities_file", "identity_mode", "cookies", "data", "data_rows", "auth",
-        "base_dir", "recording", "sticky_scope", "max_sessions",
+        "base_dir", "recording", "sticky_scope", "max_sessions", "user_steps",
     }
 )  # fmt: skip
 MAX_REQUESTS_PER_CFG = 2_000
@@ -240,6 +240,17 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
         return "cookies must be per_user or none"
     if cfg.get("sticky_scope", "worker") not in ("worker", "session"):
         return "sticky_scope must be worker or session"
+    for item in cfg.get("user_steps") or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            return "a user step needs index, users, start and duration"
+        index, users, start, duration = item
+        numbers = (index, users, start, duration)
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in numbers):
+            return "user steps must be numbers"
+        if not 0 <= users <= MAX_INFLIGHT:
+            return "user count is out of range"
+        if not (0 <= start <= 86_400 and 0 < duration <= 86_400):
+            return "user step timing is out of range"
     sessions = cfg.get("max_sessions", 10_000)
     if (
         isinstance(sessions, bool)

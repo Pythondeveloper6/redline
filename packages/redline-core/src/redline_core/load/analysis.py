@@ -77,6 +77,8 @@ class StepResult:
     #: ``achieved_rps`` counts arrivals and ``request_rps`` counts requests.
     arrivals: int = 0
     arrivals_done: int = 0
+    #: A ``users`` stage holds this many virtual users open (closed model); 0 for a rate step.
+    target_users: int = 0
     error_breakdown: dict[str, int] = field(default_factory=dict)
     hist: Histogram = field(default_factory=Histogram)  # latency from the scheduled time
     service_hist: Histogram = field(default_factory=Histogram)  # from the actual send
@@ -121,6 +123,7 @@ class StepResult:
             "request_rps": _r(self.request_rps),
             "arrivals": self.arrivals,
             "arrivals_done": self.arrivals_done,
+            **({"target_users": self.target_users} if self.target_users else {}),
             "sent": self.sent,
             "ok": self.ok,
             "errors": self.errors,
@@ -304,10 +307,15 @@ def analyze(
     With the per-``seconds`` series (and each step's ``starts`` offset) it also reports
     ``recovery`` and ``drift`` when there is anything to say about them.
     """
-    knee, reason = find_knee(steps)
+    #: A users run is a closed model: the users, not a rate, are the input, so there is no
+    #: rate at which the app stops keeping up and no knee to find.
+    users_run = any(s.target_users for s in steps)
+    knee, reason = (None, None) if users_run else find_knee(steps)
     full = [s for s in steps if not s.partial and (s.completed or s.dropped)]
     max_ok: float | None
-    if not full:
+    if users_run:
+        verdict, max_ok = ("closed model" if full else "no data"), None
+    elif not full:
         verdict, max_ok = "no data", None
     elif knee is None:
         verdict, max_ok = "healthy", full[-1].achieved_rps
@@ -322,11 +330,29 @@ def analyze(
     errors = sum(s.errors for s in steps)
     if not full:
         detail = "no complete step"
+    elif users_run:
+        detail = "users held per stage (closed model): no rate to find a knee for"
     elif knee is None:
         detail = f"no knee up to {full[-1].target_rps:g} rps"
     else:
         detail = f"knee at step {knee.step} ({knee.target_rps:g} rps): {reason}"
     extra: dict[str, Any] = {}
+    if users_run:
+        extra["users"] = [
+            {
+                "step": s.step,
+                "users": s.target_users,
+                "duration_s": _r(s.duration_s),
+                "request_rps": _r(s.request_rps),
+                "achieved_rps": _r(s.achieved_rps),
+                "errors": s.errors,
+                "p50_ms": _r(s.p(50)),
+                "p95_ms": _r(s.p(95)),
+                "partial": s.partial,
+            }
+            for s in steps
+            if s.target_users
+        ]
     ttfb = Histogram()
     for s in steps:
         ttfb.merge(s.ttfb_hist)
@@ -358,10 +384,11 @@ def analyze(
             "max_open": max(s.sessions["max_open"] for s in held),
             "by_step": {s.step: dict(s.sessions) for s in held},
         }
-    if seconds:
+    if seconds and not users_run:  # recovery is about a rate that spiked and fell back
         rec = recovery(steps, seconds, starts or {})
         if rec:
             extra["recovery"] = rec
+    if seconds:
         dr = drift(steps, seconds)
         if dr:
             extra["drift"] = dr

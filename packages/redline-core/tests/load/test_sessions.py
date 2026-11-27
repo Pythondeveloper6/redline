@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import json
 import threading
 
 import pytest
@@ -121,3 +122,144 @@ def test_a_stop_cuts_the_think_time_short(ports):
         sc, profile={"mode": "constant", "rps": 5, "duration_s": 20}, workers=1, stop_event=stop
     )
     assert result.status == "stopped" and time.monotonic() - t0 < 15
+
+
+# ------------------------------------------------------------------ users mode
+@pytest.fixture
+def delayed():
+    """Answers every GET after ``state.delay`` seconds; ``state.seen`` holds the identity."""
+    import http.server
+
+    state = type("State", (), {"delay": 0.0, "seen": []})()
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            import time
+
+            time.sleep(state.delay)
+            with lock:
+                state.seen.append(self.headers.get("X-Api-Key") or "")
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    host, port = server.server_address[:2]
+    yield state, f"http://{host}:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_parse_users_profile():
+    from redline_core.load.profile import parse_profile
+
+    stages = [{"users": 50, "duration_s": "2m"}, {"users": 100, "duration_s": 120}]
+    p = parse_profile({"mode": "users", "stages": stages})
+    assert p.user_stages == ((50, 120.0), (100, 120.0))
+    assert parse_profile({"stages": stages}).mode == "users"  # inferred from the users key
+    assert [s.target_users for s in p.plan()] == [50, 100]
+    assert parse_profile({"mode": "users", "users": 7, "duration_s": 5}).user_stages == ((7, 5.0),)
+    bad = [
+        {"mode": "users"},
+        {"mode": "users", "stages": []},
+        {"mode": "users", "stages": [{"users": 0, "duration_s": 1}]},
+        {"mode": "users", "stages": [{"users": 5}]},
+        {"mode": "users", "users": 5, "duration_s": 1, "poisson": True},
+        {"mode": "users", "users": 5, "rps": 3, "duration_s": 1},
+    ]
+    for data in bad:
+        with pytest.raises(ScenarioError):
+            parse_profile(data)
+
+
+def test_users_mode_holds_n_sessions_when_the_server_is_fast_and_when_it_is_slow(delayed):
+    state, url = delayed
+    flow = {"steps": [{"path": "/a"}, {"path": "/b"}], "think_s": [0.5, 1.0]}
+    profile = {"mode": "users", "stages": [{"users": 100, "duration_s": 4}]}
+    sc = parse_scenario({"name": "s", "base_url": url, "flows": [{"name": "visit", **flow}]})
+    fast = engine.run(sc, profile=profile, workers=2)
+    state.delay = 0.2  # every request now takes 200 ms
+    slow = engine.run(sc, profile=profile, workers=2)
+    for result in (fast, slow):
+        assert result.status == "done" and result.steps[0].dropped == 0
+        assert 98 <= result.summary["sessions"]["max_open"] <= 100
+    assert fast.steps[0].sent > slow.steps[0].sent  # the users do less work when slow
+
+
+def test_thinking_sessions_do_not_use_request_slots(ports):
+    url, _ = ports
+    result = run(
+        url, {"steps": [{"path": "/a"}, {"path": "/b"}], "think_s": 3}, 20, 3, max_inflight=5
+    )
+    assert result.steps[0].dropped == 0  # 60 sessions open, far above the 5 request slots
+    assert result.summary["sessions"]["max_open"] >= 40
+
+
+def test_sticky_scope_worker_keeps_the_old_behaviour(ports):
+    url, _ = ports
+    identities = [{"name": f"u{i}"} for i in range(4)]
+    result = run(
+        url,
+        {"steps": [{"path": "/a"}]},
+        10,
+        2,
+        identities=identities,
+        identity_mode="sticky",
+        sticky_scope="worker",
+    )
+    assert len(result.summary["identities"]["by_name"]) <= 2  # one identity per worker process
+
+
+def test_sticky_scope_session_gives_each_arrival_the_next_identity(ports):
+    url, _ = ports
+    identities = [{"name": f"u{i}"} for i in range(4)]
+    result = run(
+        url,
+        {"steps": [{"path": "/a"}]},
+        10,
+        2,
+        identities=identities,
+        identity_mode="sticky",
+        sticky_scope="session",
+    )
+    assert set(result.summary["identities"]["by_name"]) == {"u0", "u1", "u2", "u3"}
+
+
+def test_users_run_reports_closed_model_and_no_knee(delayed):
+    _, url = delayed
+    sc = parse_scenario({"name": "s", "base_url": url, "requests": [{"path": "/a"}]})
+    profile = {
+        "mode": "users",
+        "stages": [{"users": 4, "duration_s": 2}, {"users": 8, "duration_s": 2}],
+    }
+    result = engine.run(sc, profile=profile, workers=2)
+    assert result.status == "done"
+    assert result.summary["verdict"] == "closed model"
+    assert result.knee_step is None
+    assert [s["users"] for s in result.summary["users"]] == [4, 8]
+    assert all("request_rps" in s and "p95_ms" in s for s in result.summary["users"])
+
+
+def test_cli_users_and_user_stages(tmp_path, capsys, delayed):
+    from redline_core import cli
+
+    _, url = delayed
+    path = tmp_path / "users.json"
+    path.write_text(json.dumps({"name": "u", "base_url": url, "requests": [{"path": "/a"}]}))
+    base = ["load", str(path), "--workers", "1", "--no-store"]
+    assert cli.main([*base, "--users", "3", "--duration", "1s"]) == 0
+    assert "closed model" in capsys.readouterr().out
+    assert cli.main([*base, "--user-stages", "2:1s,4:1s"]) == 0
+    with pytest.raises(SystemExit) as refused:  # one shape only
+        cli.main([*base, "--users", "3", "--rps", "5"])
+    assert refused.value.code == 2

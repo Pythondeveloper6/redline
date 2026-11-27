@@ -77,6 +77,11 @@ version is below `1.0` the public API may change between minor versions.
 - Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
   `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
   An empty list ends the flow with error class `empty`.
+- A users profile holds N virtual users open: `mode = "users"` with `stages = [{ users, duration_s }]`
+  (or `users` and `duration_s`), or `redline load --users N --duration D` and
+  `--user-stages 50:2m,100:2m`. This is a closed model: the number held does not depend on the
+  server's speed, each stage reports its users and request rate, and the verdict is
+  `closed model` with no knee. Users are split over the workers and agents.
 - `redline load --fail-flow-p95-ms NAME=X` (repeatable) exits 1 when flow NAME's p95 journey
   latency, think time included, exceeds X ms. An unknown flow name is a usage error. Runs
   carry `summary.latency_unit = "request"`; the step table notes the unit.

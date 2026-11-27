@@ -561,6 +561,9 @@ class _Worker:
         return self.tokens.header() if self.tokens is not None else None
 
     async def _schedule(self) -> None:
+        if self.cfg.get("user_steps"):  # a users run: the users are the input, not a rate
+            await self._schedule_users()
+            return
         cfg = self.cfg
         poisson = bool(cfg.get("poisson"))
         max_inflight = int(cfg["max_inflight"])
@@ -608,6 +611,56 @@ class _Worker:
             until = max(0.0, min(duration_s, now - step_t0)) if partial else duration_s
             self.closed[index] = (until, partial)
             self._maybe_done(index)
+
+    async def _schedule_users(self) -> None:
+        """Closed model: each stage keeps its users open. This worker holds its share of
+        them (``users // workers``, the remainder on the first workers); each user runs one
+        session after another until the stage ends, so a slow server or long think time never
+        opens more or fewer users. A stage ends when its users have finished their sessions."""
+        n = self.n
+        for index, users, start_s, duration_s in self.cfg["user_steps"]:
+            if self.stopping:
+                break
+            step_t0 = self.t0 + start_s
+            await self._sleep_until(step_t0)
+            if self.stopping:
+                break
+            share = users // n + (1 if self.k < users % n else 0)
+            if share > self.max_sessions:
+                raise RuntimeError(
+                    f"{share} users on one worker exceed max_sessions ({self.max_sessions}): "
+                    "raise max_sessions or the number of workers"
+                )
+            end = step_t0 + duration_s
+            loops = [asyncio.create_task(self._user_loop(index, end)) for _ in range(share)]
+            await self._sleep_until(end)
+            now = time.perf_counter()
+            partial = self.stopping and now < end - 1e-3
+            until = max(0.0, min(duration_s, now - step_t0)) if partial else duration_s
+            self.closed[index] = (until, partial)
+            await asyncio.gather(*loops, return_exceptions=True)  # sessions in progress finish
+            self._maybe_done(index)
+
+    async def _user_loop(self, index: int, end: float) -> None:
+        """One virtual user: a session after another until ``end`` (a stop ends it sooner)."""
+        while not self.stopping:
+            now = time.perf_counter()
+            if now >= end:
+                return
+            item = (
+                self.items[0]
+                if len(self.items) == 1
+                else self.rng.choices(self.items, self.weights)[0]
+            )
+            acc = self._acc(index)
+            if item[0] == "req":
+                self.inflight += 1
+                acc.sent += 1  # a flow counts its requests as it runs them
+            else:
+                self.sessions += 1
+            acc.arrivals += 1
+            self.inflight_by_step[index] += 1
+            await self._one(now, index, item)
 
     async def _drain(self, grace_s: float) -> None:
         if self.tasks:

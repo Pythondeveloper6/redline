@@ -574,6 +574,16 @@ class _Engine:
                 for f in sc.flows
             ],
             "steps": [(p.index, p.target_rps, p.start_s, p.duration_s) for p in self.plans],
+            # a users run: (index, users, start, duration) per stage; workers hold their share
+            **(
+                {
+                    "user_steps": [
+                        (p.index, p.target_users, p.start_s, p.duration_s) for p in self.plans
+                    ]
+                }
+                if any(p.target_users for p in self.plans)
+                else {}
+            ),
             "_crash_after_s": sc.extra.get("_crash_after_s"),
             "identities": [dict(i) for i in sc.identities],
             "identities_file": sc.identities_file,
@@ -888,6 +898,7 @@ class _Engine:
             sent=agg.sent,
             arrivals=agg.arrivals,
             arrivals_done=agg.arrivals_done,
+            target_users=plan.target_users,
             ok=agg.ok,
             errors=agg.errors,
             dropped=agg.dropped,
