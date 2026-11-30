@@ -660,9 +660,10 @@ class SQLStore(CheckStoreMixin):
         A trace the sampler would have dropped and kept only because it carried a check tag
         (``sampled_by == "check"``) is dropped altogether when the tag is not valid, so a
         made-up header cannot force anything into the store."""
-        if not any("check_run_id" in t.tags for t in traces):
+        run_ids = {t.tags["check_run_id"] for t in traces if "check_run_id" in t.tags}
+        if not run_ids:
             return traces
-        known = self.known_check_runs()
+        known = self.known_check_runs(run_ids)
         out = []
         for t in traces:
             if "check_run_id" in t.tags and t.tags["check_run_id"] not in known:

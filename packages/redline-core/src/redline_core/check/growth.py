@@ -8,7 +8,7 @@ from typing import Any
 
 from .baseline import Baseline
 from .report import compare_performance
-from .runner import ServerMetrics, run_suite
+from .runner import CheckSink, ServerMetrics, run_suite
 from .suite import CheckRequest, Suite, SuiteError, Thresholds, validate_base_url
 
 
@@ -48,6 +48,7 @@ def run_growth(
     suite: Suite,
     datasets: Sequence[tuple[int, str]],
     *,
+    sink: CheckSink | None = None,
     server_metrics: ServerMetrics | None = None,
     redactor: Any = None,
 ) -> list[dict[str, Any]]:
@@ -70,6 +71,7 @@ def run_growth(
             suite,
             base_url=url,
             kind="baseline",
+            sink=sink,
             server_metrics=server_metrics,
             redactor=redactor,
             git={},

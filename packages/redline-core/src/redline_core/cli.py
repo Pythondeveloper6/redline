@@ -2234,6 +2234,7 @@ def _cmd_check_growth(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         comparisons = run_growth(
             Suite.from_file(args.suite),
             [(int(rows), url) for rows, url in args.dataset],
+            sink=store.sink,
             server_metrics=store.metrics,
             redactor=_project_redactor(),
         )

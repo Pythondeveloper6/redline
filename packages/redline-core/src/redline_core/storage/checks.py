@@ -451,12 +451,18 @@ class CheckStoreMixin:
         return rid
 
     # tags, retention, reaping -----------------------------------------------------
-    def known_check_runs(self) -> set[str]:
-        """Ids of check runs that are running or ended less than a minute ago (re-read at
-        most once a second; the writer thread's ``X-Redline-Check`` rule)."""
+    def known_check_runs(self, required: set[str] | None = None) -> set[str]:
+        """Ids of active and recently ended checks, with a one-second cache.
+
+        Refresh on a miss so a writer sees checks registered by another connection.
+        """
         now = time.monotonic()
         cached = self._check_cache
-        if cached is not None and now - cached[0] < 1.0:
+        if (
+            cached is not None
+            and now - cached[0] < 1.0
+            and (required is None or required <= cached[1])
+        ):
             return cached[1]
         try:
             rows = self._query(
