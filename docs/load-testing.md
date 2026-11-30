@@ -823,9 +823,14 @@ limiting resource: step 8: connection pool exhausted (5/5 checked out), wait tim
 The verdict looks at the knee step (else the last one) in this order: **pool** (every
 connection checked out and requests waiting for one), **workers** (requests in progress across
 all the app's processes at or above `server_concurrency` for at least half of the step's
-seconds), **cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
+seconds), **queue** (average queue time of at least 50 ms and at least five times the first
+step), **database** (positive average database wait at least five times the first step),
+**cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
 else `unknown`. Memory that grew by 30% over the run is added as a note, never as the limit.
 `GET api/runs/{id}/metrics` returns the same.
+
+The queue and database checks use `queue_ms_avg` and `db_wait_ms` supplied by metric
+sources. Both checks require a measurement in the first step and the step being evaluated.
 
 Set `server_concurrency` to the number of requests the server serves at once (workers x
 threads, summed over processes) so the workers check can run. Without it the verdict cannot

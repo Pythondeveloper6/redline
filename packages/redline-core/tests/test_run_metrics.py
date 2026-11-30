@@ -352,3 +352,23 @@ def test_summary_reports_kept_dropped_and_recorder_cost():
     }
     assert two["recording"]["kept"] == 0 and two["recording"]["ratio"] is None
     assert "rec_seen" not in one["metrics"] and "cpu_pct" in two["metrics"]
+
+
+@pytest.mark.parametrize(
+    ("baseline", "current", "resource"),
+    [
+        ({"queue_ms_avg": 10}, {"queue_ms_avg": 50}, "queue"),
+        ({"queue_ms_avg": 11}, {"queue_ms_avg": 50}, "unknown"),
+        ({"queue_ms_avg": 1}, {"queue_ms_avg": 49}, "unknown"),
+        ({}, {"queue_ms_avg": 80}, "unknown"),
+        ({"db_wait_ms": 10}, {"db_wait_ms": 50}, "database"),
+        ({}, {"db_active_sessions": 3}, "unknown"),
+    ],
+)
+def test_external_resource_metrics_need_evidence(baseline, current, resource):
+    steps = rm.aggregate([sample(1, **baseline), sample(2, **current)])
+    verdict = rm.limiting_resource(steps, 2)
+    assert verdict["resource"] == resource
+    if resource == "unknown":
+        assert ("queue" in verdict["not_measured"]) == ("queue_ms_avg" not in baseline)
+        assert "database" in verdict["not_measured"]

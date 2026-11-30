@@ -394,8 +394,9 @@ def limiting_resource(
 
     In priority order: the connection pool (every connection checked out and requests waiting
     for one), the server's workers (requests in progress across all processes at or above the
-    declared ``server_concurrency`` for at least half of the step's seconds), application CPU
-    (a worker near one full core), garbage collection (pauses of 10% of the time or more),
+    declared ``server_concurrency`` for at least half of the step's seconds), queue time, database
+    wait, application CPU (a worker near one full core), garbage collection (pauses of 10%
+    of the time or more),
     else ``unknown``, which also lists in ``not_measured`` the limits that had no samples.
     Memory growth over the run is reported as a note, never as the limit.
     """
@@ -437,6 +438,18 @@ def limiting_resource(
                 f"server workers saturated ({peak:.0f} of {capacity_now:.0f} busy at the peak; "
                 f"at capacity for {at_capacity} of {len(busy)} seconds)",
             )  # fmt: skip
+    queue, queue_base = _avg(target, "queue_ms_avg"), _avg(first, "queue_ms_avg")
+    if queue is not None and queue_base is not None and queue >= max(50.0, 5 * queue_base):
+        return _verdict(
+            "queue", target, note,
+            f"queue time rose from {queue_base:.1f} to {queue:.1f} ms",
+        )  # fmt: skip
+    db_wait, db_base = _avg(target, "db_wait_ms"), _avg(first, "db_wait_ms")
+    if db_wait is not None and db_base is not None and db_wait > 0 and db_wait >= 5 * db_base:
+        return _verdict(
+            "database", target, note,
+            f"database wait rose from {db_base:.1f} to {db_wait:.1f} ms",
+        )  # fmt: skip
     cpu = _avg(target, "cpu_pct")
     if cpu is not None and cpu >= 85.0:
         return _verdict("cpu", target, note, f"application CPU saturated ({cpu:.0f}% of a core)")
@@ -446,18 +459,18 @@ def limiting_resource(
             "gc", target, note, f"garbage collection pauses ({gc_ms:.0f} ms per second)"
         )
     out = _verdict("unknown", target, note, "no sampled resource was exhausted")
-    out["not_measured"] = _not_measured(target)
+    out["not_measured"] = _not_measured(target, first)
     return out
 
 
-def _not_measured(step: Mapping[str, Any]) -> list[str]:
+def _not_measured(step: Mapping[str, Any], first: Mapping[str, Any]) -> list[str]:
     """The limits this step could not judge for lack of samples (workers, queue, database)."""
     missing = []
     if not (_max(step, "server_concurrency") and step.get("inflight_by_second")):
         missing.append("workers")
-    if "queue_ms_avg" not in step["metrics"]:
+    if any(_avg(s, "queue_ms_avg") is None for s in (first, step)):
         missing.append("queue")
-    if not any(name.startswith("db_") for name in step["metrics"]):
+    if any(_avg(s, "db_wait_ms") is None for s in (first, step)):
         missing.append("database")
     return missing
 
