@@ -6757,8 +6757,14 @@ They are stored beside the app's own samples and shown in `resources`. The contr
 `metric_source_errors`. A callback has 30 seconds to return.
 A timed-out callback can keep running, so set timeouts on its network calls. Sources are only read from a
 scenario file (they run your code), and a remote generator posts them to the app with
-`POST api/runs/{id}/metrics`. Database-side counters (active sessions, waits, blocking) are
-not sampled by Redline itself: a metric source is the place for them.
+`POST api/runs/{id}/metrics`. To collect database counters, call `postgres_sessions(executor)`, `mysql_sessions(executor)`,
+or `mssql_sessions(executor)` from `redline_core.contrib.db_metrics` inside a metric callback.
+The executor takes `(sql, params)` and returns rows. These helpers return the active and
+blocked session counts and the mean age in milliseconds of the current lock waits they see.
+PostgreSQL 14+ requires `pg_read_all_stats`. MySQL uses instance-wide InnoDB transactions
+and requires `PROCESS`. SQL Server requires `VIEW SERVER PERFORMANCE STATE` on 2022+
+or `VIEW SERVER STATE` on earlier versions. If the monitor is unavailable, the helper
+returns an empty mapping.
 
 ### Bottlenecks
 
