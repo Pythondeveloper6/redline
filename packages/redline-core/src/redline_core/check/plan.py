@@ -78,6 +78,8 @@ def compare_plans(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     """Return a unified diff of two plans from the same database vendor."""
     if before["vendor"] != after["vendor"]:
         raise ValueError(f"plan vendor changed from {before['vendor']} to {after['vendor']}")
+    if before["tree"] == after["tree"]:
+        return []
     return list(
         unified_diff(
             list(_lines(before["tree"])),
