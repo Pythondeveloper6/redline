@@ -857,8 +857,9 @@ def database(start_epoch: float, end_epoch: float) -> dict[str, float]:
     return {"db_cpu_pct": query_my_monitor(start_epoch, end_epoch)}
 ```
 
-They are stored beside the app's own samples and shown in `resources`. A source that raises
-is listed under `metric_source_errors`; it never fails the run. Sources are only read from a
+They are stored beside the app's own samples and shown in `resources`. If a source raises
+or exceeds 30 seconds, the controller lists it under `metric_source_errors` and continues.
+A timed-out callback can keep running, so set timeouts on its network calls. Sources are only read from a
 scenario file (they run your code), and a remote generator posts them to the app with
 `POST api/runs/{id}/metrics`. Database-side counters (active sessions, waits, blocking) are
 not sampled by Redline itself: a metric source is the place for them.

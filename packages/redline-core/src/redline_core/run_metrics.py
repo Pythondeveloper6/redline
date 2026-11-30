@@ -23,6 +23,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from typing import Any
 
 __all__ = [
@@ -484,6 +485,22 @@ def _verdict(
     return out
 
 
+def _call_source(
+    fn: Callable[[float, float], Any], start: float, end: float, timeout_s: float
+) -> Any:
+    result: Future[Any] = Future()
+
+    def invoke() -> None:
+        try:
+            result.set_result(fn(start, end))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # A timed-out callback may keep running, but cannot hold up controller shutdown.
+    threading.Thread(target=invoke, name="redline-metric-source", daemon=True).start()
+    return result.result(timeout_s)
+
+
 def run_sources(
     sources: Sequence[str],
     steps: Sequence[Any],
@@ -498,7 +515,6 @@ def run_sources(
     source never fails the run.
     """
     import importlib
-    from concurrent.futures import ThreadPoolExecutor
 
     failed: list[str] = []
     for spec in sources:
@@ -510,8 +526,7 @@ def run_sources(
             continue
         for step in steps:
             try:
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    values = pool.submit(fn, step.started_at, step.ended_at).result(timeout_s)
+                values = _call_source(fn, step.started_at, step.ended_at, timeout_s)
                 if isinstance(values, Mapping):
                     save(step.step, {str(k): v for k, v in values.items()}, step.ended_at)
             except Exception:

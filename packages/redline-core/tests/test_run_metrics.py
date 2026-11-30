@@ -372,3 +372,34 @@ def test_external_resource_metrics_need_evidence(baseline, current, resource):
     if resource == "unknown":
         assert ("queue" in verdict["not_measured"]) == ("queue_ms_avg" not in baseline)
         assert "database" in verdict["not_measured"]
+
+
+def test_metric_source_timeout_does_not_wait_for_callback(monkeypatch):
+    import sys
+    from threading import Event
+    from types import SimpleNamespace
+
+    release = Event()
+    returned = Event()
+
+    def slow(start, end):
+        release.wait(1)
+        returned.set()
+        return {"late": 1}
+
+    def following(start, end):
+        return {"ran_before_slow_returned": int(not returned.is_set())}
+
+    monkeypatch.setitem(sys.modules, "test_sources", SimpleNamespace(slow=slow, next=following))
+    saved = []
+    try:
+        failed = rm.run_sources(
+            ["test_sources:slow", "test_sources:next"],
+            [SimpleNamespace(step=1, started_at=1, ended_at=2)],
+            lambda step, values, ts: saved.append(values),
+            timeout_s=0.05,
+        )
+        assert failed == ["test_sources:slow"]
+        assert saved == [{"ran_before_slow_returned": 1}]
+    finally:
+        release.set()
