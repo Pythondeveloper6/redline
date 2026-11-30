@@ -421,3 +421,17 @@ def test_metric_source_timeout_does_not_wait_for_callback(monkeypatch):
         assert saved == [{"ran_before_slow_returned": 1}]
     finally:
         release.set()
+
+
+@pytest.mark.parametrize(
+    ("blocked", "expected"), [([0, 1, 0, 1], "database"), ([0, 1, 0], "unknown")]
+)
+def test_database_blocking_requires_half_the_sampled_seconds(blocked, expected):
+    rows = [
+        worker(1, 1000.0 + second, 1, db_blocked_sessions=count)
+        for second, count in enumerate(blocked)
+    ]
+    verdict = rm.limiting_resource(rm.aggregate(rows), 1)
+    assert verdict["resource"] == expected
+    if expected == "unknown":
+        assert "database" not in verdict["not_measured"]

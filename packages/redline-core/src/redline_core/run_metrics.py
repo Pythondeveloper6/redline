@@ -350,6 +350,9 @@ def aggregate(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "metrics": metrics,
             "inflight_by_second": [round(v, 3) for v in _busy_by_second(rows, "inflight_max")],
         }
+        blocked = _busy_by_second(rows, "db_blocked_sessions")
+        if blocked:
+            entry["db_blocked_fraction"] = sum(value > 0 for value in blocked) / len(blocked)
         if any("rec_seen" in r for r in rows):
             entry["recording"] = _recording(rows)
         out.append(entry)
@@ -446,6 +449,12 @@ def limiting_resource(
             "queue", target, note,
             f"queue time rose from {queue_base:.1f} to {queue:.1f} ms",
         )  # fmt: skip
+    blocked = target.get("db_blocked_fraction")
+    if blocked is not None and blocked >= 0.5:
+        return _verdict(
+            "database", target, note,
+            f"database sessions blocked in {blocked:.0%} of sampled seconds",
+        )  # fmt: skip
     db_wait, db_base = _avg(target, "db_wait_ms"), _avg(first, "db_wait_ms")
     if db_wait is not None and db_base is not None and db_wait > 0 and db_wait >= 5 * db_base:
         return _verdict(
@@ -472,7 +481,9 @@ def _not_measured(step: Mapping[str, Any], first: Mapping[str, Any]) -> list[str
         missing.append("workers")
     if any(_avg(s, "queue_ms_avg") is None for s in (first, step)):
         missing.append("queue")
-    if any(_avg(s, "db_wait_ms") is None for s in (first, step)):
+    if step.get("db_blocked_fraction") is None and any(
+        _avg(s, "db_wait_ms") is None for s in (first, step)
+    ):
         missing.append("database")
     return missing
 

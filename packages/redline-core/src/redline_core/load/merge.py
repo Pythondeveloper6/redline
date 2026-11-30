@@ -90,7 +90,9 @@ def merge_resource_steps(reports: Sequence[Sequence[Mapping[str, Any]]]) -> list
     for steps in reports:
         for step in steps:
             number = int(step["step"])
-            extras.setdefault(number, {k: v for k, v in step.items() if k != "metrics"})
+            extra = extras.setdefault(number, {k: v for k, v in step.items() if k != "metrics"})
+            if (blocked := step.get("db_blocked_fraction")) is not None:
+                extra["db_blocked_fraction"] = max(extra.get("db_blocked_fraction", 0), blocked)
             metrics = by_step.setdefault(number, {})
             for name, sample in (step.get("metrics") or {}).items():
                 if isinstance(sample, Mapping):
