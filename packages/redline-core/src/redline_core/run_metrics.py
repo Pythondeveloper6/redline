@@ -17,6 +17,7 @@ limit ("saturated at step 8: connection pool exhausted, wait time 40x").
 from __future__ import annotations
 
 import gc
+import importlib
 import os
 import sys
 import threading
@@ -514,8 +515,6 @@ def run_sources(
     ``save(step, values, ts)`` stores them. Returns the names of sources that failed; a failing
     source never fails the run.
     """
-    import importlib
-
     failed: list[str] = []
     for spec in sources:
         try:
@@ -533,3 +532,40 @@ def run_sources(
                 failed.append(spec)
                 break
     return failed
+
+
+def sample_live_source(spec, interval, plans, start_epoch, stop, publish):
+    """Collect windows within a single step and publish their results to the controller."""
+    module, _, attr = spec.partition(":")
+    try:
+        fn = getattr(importlib.import_module(module), attr)
+    except Exception:
+        publish(spec, None)
+        return
+
+    failures = 0
+    for plan in plans:
+        start = start_epoch + plan.start_s
+        end = start_epoch + plan.end_s
+        while start < end and not stop.is_set():
+            # Skip elapsed windows when the previous call took longer than its interval.
+            start = max(start, time.time())
+            if start >= end:
+                break
+            sampled_at = min(start + interval, end)
+            if stop.wait(max(0.0, sampled_at - time.time())):
+                return
+            try:
+                values = _call_source(fn, start, sampled_at, 30.0)
+                if not isinstance(values, Mapping):
+                    raise TypeError("metric source must return a mapping")
+            except Exception:
+                failures += 1
+                if failures == 3:
+                    publish(spec, None)
+                    return
+            else:
+                failures = 0
+                if not stop.is_set():
+                    publish(spec, (plan.index, dict(values), sampled_at))
+            start = sampled_at

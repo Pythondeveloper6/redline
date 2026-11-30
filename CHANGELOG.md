@@ -11,6 +11,9 @@ version is below `1.0` the public API may change between minor versions.
 ## Unreleased
 ### Added
 
+- Load scenarios can sample external metrics during each step with live metric sources.
+  The existing string form still reads historical metrics once per step after the run.
+
 - The load run's limiting-resource verdict can name **server workers**. Each process counts
   requests in progress and samples the peak once a second; the per-second counts are summed
   across processes. Set `server_concurrency` (workers x threads, `None` = unknown) and the

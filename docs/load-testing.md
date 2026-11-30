@@ -857,8 +857,19 @@ def database(start_epoch: float, end_epoch: float) -> dict[str, float]:
     return {"db_cpu_pct": query_my_monitor(start_epoch, end_epoch)}
 ```
 
-They are stored beside the app's own samples and shown in `resources`. If a source raises
-or exceeds 30 seconds, the controller lists it under `metric_source_errors` and continues.
+To sample while the load is running, use a live source. The same callback receives
+the start and end of each sampling window within the current step. The interval defaults
+to two seconds. The controller disables a live source after three consecutive failures.
+
+```toml
+[[metric_sources]]
+callable = "perf_monitors:database"
+mode = "live"
+interval_s = 2
+```
+
+They are stored beside the app's own samples and shown in `resources`. The controller reports step sources that raise or time out and live sources it disables under
+`metric_source_errors`. A callback has 30 seconds to return.
 A timed-out callback can keep running, so set timeouts on its network calls. Sources are only read from a
 scenario file (they run your code), and a remote generator posts them to the app with
 `POST api/runs/{id}/metrics`. Database-side counters (active sessions, waits, blocking) are

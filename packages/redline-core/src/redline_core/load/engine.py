@@ -47,7 +47,7 @@ from typing import Any
 from ..histogram import Histogram
 from .analysis import StepResult, analyze
 from .profile import Profile, StepPlan, parse_profile
-from .scenario import Scenario, ScenarioError, load_scenario, validate_base_url
+from .scenario import MetricSource, Scenario, ScenarioError, load_scenario, validate_base_url
 from .sinks import MultiSink, RunMeta, RunSink, redact_config
 
 __all__ = ["RunResult", "default_workers", "run"]
@@ -354,7 +354,7 @@ def run(
     summary = analyze(steps, engine.seconds, {p.index: p.start_s for p in plans})
     #: runs of this build measure step latency per request; older stored runs have no key
     summary["latency_unit"] = "request"
-    _attach_resources(summary, sc, steps, sinks, run_id)
+    _attach_resources(summary, sc, steps, sinks, run_id, engine.metric_source_errors)
     if engine.flow_stats:
         by_name = {f.name: f for f in sc.flows}
         summary["flows"] = {
@@ -384,20 +384,24 @@ def run(
 
 
 def _attach_resources(
-    summary: dict[str, Any], sc: Scenario, steps: list[StepResult], sinks: MultiSink, run_id: str
+    summary: dict[str, Any],
+    sc: Scenario,
+    steps: list[StepResult],
+    sinks: MultiSink,
+    run_id: str,
+    live_errors: set[str],
 ) -> None:
     """Pull in the metric sources' numbers, then add what the application sampled about
     itself (CPU, memory, GC, pool) and the likely limiting resource to the summary."""
     from ..run_metrics import run_sources
 
-    if sc.metric_sources:
-        failed = run_sources(
-            sc.metric_sources,
-            steps,
-            lambda step, values, ts: sinks.save_metrics(run_id, step, values, ts),
-        )
-        if failed:
-            summary["metric_source_errors"] = sorted(set(failed))
+    failed = run_sources(
+        [source for source in sc.metric_sources if isinstance(source, str)],
+        steps,
+        lambda step, values, ts: sinks.save_metrics(run_id, step, values, ts),
+    )
+    if failed or live_errors:
+        summary["metric_source_errors"] = sorted(set(failed) | live_errors)
     try:
         report = sinks.resource_report(run_id, summary.get("knee_step"))
     except Exception:  # metrics are an extra: never fail the run for them
@@ -544,6 +548,9 @@ class _Engine:
         self.identity_counts: Counter[str] = Counter()
         self.flow_stats = {f.name: _FlowStats(len(f.steps)) for f in sc.flows}
         self.start_epoch = 0.0
+        self.metric_source_errors: set[str] = set()
+        self._metric_stop = threading.Event()
+        self._metric_samples: queue_mod.SimpleQueue = queue_mod.SimpleQueue()
         self.exited: set[int] = set()
         self.errors: dict[int, str] = {}
 
@@ -596,6 +603,40 @@ class _Engine:
             "base_dir": sc.base_dir,
         }
 
+    def _start_live_metrics(self) -> None:
+        from ..run_metrics import sample_live_source
+
+        for source in self.sc.metric_sources:
+            if isinstance(source, MetricSource):
+                threading.Thread(
+                    target=sample_live_source,
+                    args=(
+                        source.callable,
+                        source.interval_s,
+                        self.plans,
+                        self.start_epoch,
+                        self._metric_stop,
+                        self._publish_metric,
+                    ),
+                    daemon=True,
+                    name="redline-live-metrics",
+                ).start()
+
+    def _publish_metric(self, spec, sample) -> None:
+        self._metric_samples.put((spec, sample))
+
+    def _save_live_metrics(self) -> None:
+        while True:
+            try:
+                spec, sample = self._metric_samples.get_nowait()
+            except queue_mod.Empty:
+                return
+            if sample is None:
+                self.metric_source_errors.add(spec)
+            else:
+                step, values, ts = sample
+                self.sinks.save_metrics(self.run_id, step, values, ts)
+
     # ------------------------------------------------------------------ lifecycle
     def execute(self) -> tuple[str, str | None]:
         from .worker import worker_main
@@ -629,6 +670,7 @@ class _Engine:
                     for handle, _ in self.remote:
                         handle.start(self.start_epoch)
                     self.go.set()
+                    self._start_live_metrics()
                     status, message = self._loop()
             except KeyboardInterrupt:
                 interrupted += 1
@@ -639,6 +681,8 @@ class _Engine:
             status = "stopped"
             interrupted += 1
         finally:
+            self._metric_stop.set()
+            self._save_live_metrics()
             self._shutdown(force=interrupted > 1 or status == "failed")
         self._finalize_remaining()
         return status, message
@@ -792,6 +836,7 @@ class _Engine:
         message: str | None = None
         dead_since: float | None = None
         while len(self.exited) < self.n:
+            self._save_live_metrics()
             if status == "done" and self._external_stop_set():
                 status = "stopped"
                 self._request_stop("stop requested")

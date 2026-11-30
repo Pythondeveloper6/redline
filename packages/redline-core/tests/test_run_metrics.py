@@ -194,15 +194,32 @@ def test_metric_sources_run_per_step_and_failures_do_not_stop_the_run():
     del sys.modules["fake_metric_source"]
 
 
-def test_a_run_summary_carries_the_resources_and_the_limit(store, tmp_path):
+def test_a_run_summary_carries_the_resources_and_the_limit(store, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
     from redline_core.load import engine
     from redline_core.load.scenario import parse_scenario
     from redline_core.load.sinks import StoreSink
     from tests.load.conftest import _start  # the small local HTTP server of the load tests
 
+    def live(start, end):
+        assert start < end <= time.time()
+        return {"db_active_sessions": 7}
+
+    monkeypatch.setitem(sys.modules, "test_live_metrics", SimpleNamespace(read=live))
     server, _, url = _start(threaded=True)
     try:
-        sc = parse_scenario({"name": "m", "base_url": url, "requests": [{"path": "/a"}]})
+        sc = parse_scenario(
+            {
+                "name": "m",
+                "base_url": url,
+                "requests": [{"path": "/a"}],
+                "metric_sources": [
+                    {"callable": "test_live_metrics:read", "mode": "live", "interval_s": 0.25},
+                ],
+            }
+        )
         sink = StoreSink(store)
         for step, checked, wait in ((1, 1, 0.0), (2, 5, 35.0)):
             store.save_run_metrics(
@@ -222,6 +239,7 @@ def test_a_run_summary_carries_the_resources_and_the_limit(store, tmp_path):
         server.server_close()
     assert result.summary["limiting_resource"]["resource"] == "pool"
     assert [s["step"] for s in result.summary["resources"]] == [1, 2]
+    assert all(s["metrics"]["db_active_sessions"]["avg"] == 7 for s in result.summary["resources"])
 
 
 # ---------------------------------------------------------------- busy server workers

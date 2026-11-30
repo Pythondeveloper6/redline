@@ -216,6 +216,15 @@ class FlowSpec:
 
 
 @dataclass(frozen=True)
+class MetricSource:
+    callable: str
+    interval_s: float
+
+    def to_dict(self) -> dict[str, str | float]:
+        return {"callable": self.callable, "mode": "live", "interval_s": self.interval_s}
+
+
+@dataclass(frozen=True)
 class Scenario:
     name: str
     base_url: str | None
@@ -251,7 +260,7 @@ class Scenario:
     #: Weighted journeys; each arrival starts one flow or one plain request.
     flows: tuple[FlowSpec, ...] = ()
     #: ``module:function`` callables returning ``{name: number}`` per step (local files only).
-    metric_sources: tuple[str, ...] = ()
+    metric_sources: tuple[str | MetricSource, ...] = ()
 
     def replace(self, **changes: Any) -> Scenario:
         from dataclasses import replace
@@ -294,7 +303,9 @@ class Scenario:
         if self.flows:
             out["flows"] = [f.to_dict() for f in self.flows]
         if self.metric_sources:
-            out["metric_sources"] = list(self.metric_sources)
+            out["metric_sources"] = [
+                s if isinstance(s, str) else s.to_dict() for s in self.metric_sources
+            ]
         return out
 
 
@@ -401,15 +412,24 @@ def parse_scenario(
         requests = tuple(_request(r, i, names) for i, r in enumerate(raw_requests))
     flows = _flows(raw_flows, names)
     sources_raw = data.get("metric_sources")
-    metric_sources: tuple[str, ...] = ()
+    metric_sources: list[str | MetricSource] = []
     if sources_raw is not None:
-        if not isinstance(sources_raw, (list, tuple)) or any(
-            not isinstance(s, str) or not re.fullmatch(r"[\w.]+:[\w.]+", s) for s in sources_raw
-        ):
-            raise ScenarioError(
-                "must be a list of 'package.module:function' strings", "metric_sources"
-            )
-        metric_sources = tuple(sources_raw)
+        if not isinstance(sources_raw, (list, tuple)):
+            raise ScenarioError("must be a list of metric sources", "metric_sources")
+        for index, source in enumerate(sources_raw):
+            field = f"metric_sources[{index}]"
+            spec = source.get("callable") if isinstance(source, Mapping) else source
+            if not isinstance(spec, str) or not re.fullmatch(r"[\w.]+:[\w.]+", spec):
+                raise ScenarioError("expected 'package.module:function'", field)
+            if isinstance(source, Mapping):
+                mode = source.get("mode", "step")
+                if mode == "live" and set(source) <= {"callable", "mode", "interval_s"}:
+                    interval = parse_duration(source.get("interval_s", 2), field)
+                    metric_sources.append(MetricSource(spec, interval))
+                    continue
+                if mode != "step" or set(source) - {"callable", "mode"}:
+                    raise ScenarioError("invalid metric source mode or options", field)
+            metric_sources.append(spec)
     if not any(r.weight > 0 for r in requests) and not any(f.weight > 0 for f in flows):
         raise ScenarioError("at least one request or flow needs a weight > 0", "requests")
 
@@ -461,7 +481,7 @@ def parse_scenario(
         auth=auth,
         base_dir=base_dir,
         flows=flows,
-        metric_sources=metric_sources,
+        metric_sources=tuple(metric_sources),
     )
 
 

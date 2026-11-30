@@ -237,3 +237,12 @@ def test_random_placeholders_are_not_encoded():
     rng = random.Random(3)
     got = render_path("/c/{random_choice:a/b}", rng)
     assert got in ("/c/a/b",)
+
+
+def test_live_metric_sources_round_trip_with_legacy_sources():
+    sources = [
+        "monitor:history",
+        {"callable": "monitor:live", "mode": "live", "interval_s": 0.5},
+    ]
+    scenario = parse_scenario({**BASE, "metric_sources": sources})
+    assert scenario.to_dict()["metric_sources"] == sources
