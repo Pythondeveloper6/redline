@@ -132,6 +132,26 @@ the rules are strict and layered.
 | `findings` | Things worth your attention, each with a severity (`info`, `warning`, `critical`) |
 | `suggested_indexes` | `CREATE INDEX` statements. **Redline never runs DDL** |
 
+## Track query-plan changes
+
+Save the JSON response from `POST api/explain` before a release or database change.
+You can capture it from your browser's Network panel after clicking **Explain**.
+Keep one baseline per query and use the same database vendor and representative
+parameters each time you capture it.
+
+```bash
+redline check plan before-explain.json --out checks/orders.plan.json
+redline check plan after-explain.json --baseline checks/orders.plan.json
+```
+
+The baseline stores operator order and nesting, table names and selected indexes. The
+original EXPLAIN response contains the full plan, including estimates, runtime measurements
+when available and vendor-specific details such as predicate text.
+
+The command exits `0` when the plan is unchanged, `1` when the plan changes and `2` for
+invalid input or a vendor mismatch. A change prints a diff to review alongside latency
+measurements.
+
 ## Findings and flags
 
 Each flag appears on the offending node and as a finding.

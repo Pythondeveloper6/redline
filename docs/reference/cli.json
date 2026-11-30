@@ -386,6 +386,33 @@
           ]
         },
         {
+          "command": "redline check plan",
+          "help": "save or compare a query-plan baseline",
+          "arguments": [
+            {
+              "name": [
+                "current"
+              ],
+              "required": true,
+              "help": "Redline EXPLAIN response JSON"
+            },
+            {
+              "name": [
+                "--out"
+              ],
+              "required": false,
+              "help": "write a query-plan baseline"
+            },
+            {
+              "name": [
+                "--baseline"
+              ],
+              "required": false,
+              "help": "compare against a saved baseline"
+            }
+          ]
+        },
+        {
           "command": "redline check ratchet",
           "help": "fail on new query-count/latency regressions against a committed file; --update tightens it",
           "arguments": [
@@ -1923,6 +1950,33 @@
           ],
           "required": false,
           "help": "overwrite an existing file"
+        }
+      ]
+    },
+    {
+      "command": "redline check plan",
+      "help": "save or compare a query-plan baseline",
+      "arguments": [
+        {
+          "name": [
+            "current"
+          ],
+          "required": true,
+          "help": "Redline EXPLAIN response JSON"
+        },
+        {
+          "name": [
+            "--out"
+          ],
+          "required": false,
+          "help": "write a query-plan baseline"
+        },
+        {
+          "name": [
+            "--baseline"
+          ],
+          "required": false,
+          "help": "compare against a saved baseline"
         }
       ]
     },

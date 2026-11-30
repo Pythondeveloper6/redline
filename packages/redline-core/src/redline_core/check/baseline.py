@@ -224,20 +224,25 @@ class Baseline:
 
     def write(self, path: str | os.PathLike[str], *, redactor: Any = None) -> Path:
         """Write atomically (temp file + rename), bodies redacted first."""
-        target = Path(path)
-        text = json.dumps(self.redacted(redactor).to_dict(), indent=2, ensure_ascii=False)
-        parent = target.parent if str(target.parent) else Path(".")
-        parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
-            os.replace(tmp, target)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        target = write_json_file(path, self.redacted(redactor).to_dict())
         self.file = os.fspath(target)
         return target
+
+
+def write_json_file(path: str | os.PathLike[str], data: dict) -> Path:
+    """Write a JSON baseline atomically."""
+    target = Path(path)
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
