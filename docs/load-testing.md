@@ -833,6 +833,12 @@ else `unknown`. Memory that grew by 30% over the run is added as a note, never a
 Metric sources can supply `queue_ms_avg`, `db_wait_ms`, and `db_blocked_sessions`. The queue
 and database wait comparisons require measurements in both the first and evaluated step.
 
+For a registered run, Redline also measures queue time from a reverse proxy's
+`X-Request-Start` header (`t=<epoch seconds>` or `t=<epoch milliseconds>`). Have the
+proxy overwrite client-supplied values and synchronize its clock with the application.
+This interval starts at the proxy timestamp and ends when the application starts recording
+the request, so it can include proxy-to-application transit time.
+
 Set `server_concurrency` to the number of requests the server serves at once (workers x
 threads, summed over processes) so the workers check can run. Without it the verdict cannot
 name the workers, and an `unknown` verdict lists in `not_measured` the limits it could not

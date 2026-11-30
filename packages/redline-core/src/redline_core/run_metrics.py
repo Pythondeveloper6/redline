@@ -157,6 +157,7 @@ class RunMetricsSampler:
         # run_id -> (step, last tagged request, declared server capacity or None)
         self._runs: dict[str, tuple[int, float, int | None]] = {}
         self._known: dict[str, tuple[bool, float]] = {}
+        self._queue: dict[tuple[str, int], tuple[int, float, float]] = {}
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
         self._guard = threading.Lock()
@@ -165,7 +166,9 @@ class RunMetricsSampler:
             gc.callbacks.append(_gc_callback)
 
     # called for every finished request that carried X-Redline-Run
-    def note(self, run_id: str, step: Any, *, capacity: int | None = None) -> None:
+    def note(
+        self, run_id: str, step: Any, *, capacity: int | None = None, queue_ms: float | None = None
+    ) -> None:
         if not self._valid(run_id):
             return
         try:
@@ -174,6 +177,10 @@ class RunMetricsSampler:
             return  # the recording probe (step=probe) and other non-numeric steps
         with self._guard:
             self._runs[run_id] = (step_no, time.monotonic(), capacity)
+            if queue_ms is not None:
+                key = (run_id, step_no)
+                count, total, peak = self._queue.get(key, (0, 0.0, 0.0))
+                self._queue[key] = (count + 1, total + queue_ms, max(peak, queue_ms))
             self._ensure_thread()
 
     def _valid(self, run_id: str) -> bool:
@@ -230,6 +237,7 @@ class RunMetricsSampler:
             with self._guard:
                 active = {r: v for r, v in self._runs.items() if now - v[1] < IDLE_S}
                 self._runs = active
+                queue, self._queue = self._queue, {}
                 if not active:
                     self._thread = None
                     return
@@ -261,10 +269,18 @@ class RunMetricsSampler:
                 values = dict(sample)
                 if capacity is not None:
                     values["server_concurrency"] = float(capacity)
-                try:
-                    self.store.save_run_metrics(run_id, step, values, pid=os.getpid())
-                except Exception:  # a failing store must never reach the application
-                    pass
+                if (queued := queue.pop((run_id, step), None)) is not None:
+                    count, total, peak = queued
+                    values.update(queue_ms_avg=total / count, queue_ms_max=peak)
+                self._save(run_id, step, values)
+            for (run_id, step), (count, total, peak) in queue.items():
+                self._save(run_id, step, {"queue_ms_avg": total / count, "queue_ms_max": peak})
+
+    def _save(self, run_id: str, step: int, values: dict[str, float]) -> None:
+        try:
+            self.store.save_run_metrics(run_id, step, values, pid=os.getpid())
+        except Exception:  # a failing store must never reach the application
+            pass
 
 
 _SAMPLERS: dict[int, RunMetricsSampler] = {}

@@ -216,6 +216,7 @@ class TraceBuilder:
         "req_body",
         "req_headers",
         "req_query",
+        "request_start_epoch",
         "retained_bytes",
         "rolled",
         "route",
@@ -297,6 +298,7 @@ class TraceBuilder:
         self.logs_dropped = 0
         self.overflow: dict[tuple[str, str | None], OverflowGroup] = {}
         self.started_at = time.time()
+        self.request_start_epoch: float | None = None
         self.t0 = _perf()
         self.profiler: Any = None
         #: Callbacks run at the start of :meth:`Recorder.finish_trace` (e.g. the event-loop
@@ -576,7 +578,7 @@ class Recorder:
         except Exception:
             return False
 
-    def _note_run_metrics(self, trace: Trace) -> None:
+    def _note_run_metrics(self, trace: Trace, builder: TraceBuilder) -> None:
         """Start (or keep alive) resource sampling for a registered, running load run."""
         try:
             from .run_metrics import sampler_for
@@ -587,6 +589,11 @@ class Recorder:
                     trace.tags["run_id"],
                     trace.tags.get("step"),
                     capacity=self.settings.server_concurrency,
+                    queue_ms=(
+                        min(600_000.0, max(0.0, (builder.started_at - start) * 1000))
+                        if (start := builder.request_start_epoch) is not None
+                        else None
+                    ),
                 )
         except Exception:  # sampling must never reach the request path
             pass
@@ -845,7 +852,7 @@ class Recorder:
             and self.settings.run_metrics
             and self._run_is_known(trace.tags["run_id"])
         ):
-            self._note_run_metrics(trace)
+            self._note_run_metrics(trace, builder)
         from .testing import active_capture
 
         self._persist_lifecycle()
@@ -1595,6 +1602,13 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
     for key, value in items:
         k = key.decode("latin-1") if isinstance(key, bytes) else str(key)
         k = k.lower()
+        if k == "x-request-start":
+            v = value.decode("latin-1") if isinstance(value, bytes) else str(value)
+            match = _REQUEST_START.fullmatch(v.strip())
+            if match:
+                stamp = float(match[1])
+                builder.request_start_epoch = stamp / 1000 if stamp >= 1e12 else stamp
+            continue
         if k == "x-redline-replay-of":
             v = value.decode("latin-1") if isinstance(value, bytes) else str(value)
             if _TRACE_ID.fullmatch(v.strip()):
@@ -1625,6 +1639,7 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
                 builder.tags["fstep"] = v2.strip()
 
 
+_REQUEST_START = re.compile(r"t=([0-9]{10}(?:\.[0-9]{1,6})?|[0-9]{13})")
 _IDENTITY_TAG = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CHECK_NUM = re.compile(r"-?[0-9]{1,9}")

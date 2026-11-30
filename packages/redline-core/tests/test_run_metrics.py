@@ -435,3 +435,39 @@ def test_database_blocking_requires_half_the_sampled_seconds(blocked, expected):
     assert verdict["resource"] == expected
     if expected == "unknown":
         assert "database" not in verdict["not_measured"]
+
+
+def test_proxy_queue_samples_only_registered_runs_and_tracks_average_and_peak(store):
+    store.save_run(Run(id="queue", name="x", status="running"))
+    sampler = rm.RunMetricsSampler(store, interval=0.05)
+    sampler.note("queue", "1", queue_ms=10)
+    sampler.note("queue", "1", queue_ms=30)
+    sampler.note("unknown", "1", queue_ms=500)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not store.run_metric_samples("queue"):
+        time.sleep(0.01)
+    first = store.run_metric_samples("queue")[0]
+    assert (first["queue_ms_avg"], first["queue_ms_max"]) == (20, 30)
+    assert not store.run_metric_samples("unknown")
+
+
+@pytest.mark.parametrize(("stamp", "offset"), [("t=1700000000.025", 75), ("t=1700000000025", 75)])
+def test_recorded_run_uses_proxy_request_timestamp(store, monkeypatch, stamp, offset):
+    from types import SimpleNamespace
+
+    store.save_run(Run(id="known", name="x", status="running"))
+    calls = []
+    sampler = SimpleNamespace(note=lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(rm, "sampler_for", lambda _: sampler)
+    recorder = Recorder(Settings(access="local"), store=store)
+    for run_id in ("unknown", "known"):
+        builder = recorder.start_trace(
+            method="GET",
+            path="/",
+            headers={"X-Redline-Run": f"{run_id};step=1", "X-Request-Start": stamp},
+        )
+        builder.started_at = 1700000000.1
+        recorder.finish_trace(builder, status=200)
+    assert len(calls) == 1
+    assert calls[0][0] == ("known", "1")
+    assert calls[0][1]["queue_ms"] == pytest.approx(offset, abs=0.001)
