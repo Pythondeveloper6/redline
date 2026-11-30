@@ -361,6 +361,9 @@ Latency is measured over HTTP. For median queries per captured call, point the a
 and `--store PATH` at the same Redline SQLite store. The configured `storage_path` is used
 when `--store` is omitted and the file exists. Query counts are `n/a` when traces are missing.
 Use `--no-store` to measure latency alone or `--json` to emit comparisons to stdout.
+Save the JSON to a file and choose **Open growth report** on the **Checks** page to
+review latency, sampled query counts and verdicts for each dataset pair. The viewer
+reads the file in your browser.
 
 The command exits `1` when a pair exceeds the suite's performance thresholds or a request
 fails, `2` for invalid input, and `3` when an app is unreachable. Use the same application
