@@ -134,8 +134,10 @@ the rules are strict and layered.
 
 ## Track query-plan changes
 
-Save the JSON response from `POST api/explain` before a release or database change.
-You can capture it from your browser's Network panel after clicking **Explain**.
+In the Query Plan drawer, choose **Download EXPLAIN JSON** before a release or database
+change. After capturing the new plan, choose **Compare with baseline** and select the
+earlier export or a baseline created with the CLI. The drawer compares the files in
+your browser and shows the changed operators and indexes next to the current plan.
 Keep one baseline per query and use the same database vendor and representative
 parameters each time you capture it.
 
