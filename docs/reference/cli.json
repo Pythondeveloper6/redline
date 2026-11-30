@@ -330,6 +330,47 @@
           ]
         },
         {
+          "command": "redline check growth",
+          "help": "compare request performance as dataset size increases",
+          "arguments": [
+            {
+              "name": [
+                "suite"
+              ],
+              "required": true,
+              "help": "check suite (read-only requests only)"
+            },
+            {
+              "name": [
+                "--dataset"
+              ],
+              "required": true,
+              "help": "dataset size and app base URL (repeat in increasing order)"
+            },
+            {
+              "name": [
+                "--store"
+              ],
+              "required": false,
+              "help": "shared Redline store for query counts"
+            },
+            {
+              "name": [
+                "--no-store"
+              ],
+              "required": false,
+              "help": "measure client latency only"
+            },
+            {
+              "name": [
+                "--json"
+              ],
+              "required": false,
+              "help": "print comparisons as JSON"
+            }
+          ]
+        },
+        {
           "command": "redline check init",
           "help": "write a suite from recorded read-only traffic",
           "arguments": [
@@ -1867,6 +1908,47 @@
           ],
           "required": false,
           "help": "print findings as JSON"
+        }
+      ]
+    },
+    {
+      "command": "redline check growth",
+      "help": "compare request performance as dataset size increases",
+      "arguments": [
+        {
+          "name": [
+            "suite"
+          ],
+          "required": true,
+          "help": "check suite (read-only requests only)"
+        },
+        {
+          "name": [
+            "--dataset"
+          ],
+          "required": true,
+          "help": "dataset size and app base URL (repeat in increasing order)"
+        },
+        {
+          "name": [
+            "--store"
+          ],
+          "required": false,
+          "help": "shared Redline store for query counts"
+        },
+        {
+          "name": [
+            "--no-store"
+          ],
+          "required": false,
+          "help": "measure client latency only"
+        },
+        {
+          "name": [
+            "--json"
+          ],
+          "required": false,
+          "help": "print comparisons as JSON"
         }
       ]
     },

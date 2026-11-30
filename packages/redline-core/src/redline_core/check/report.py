@@ -111,12 +111,13 @@ def _queries(server: Mapping[str, Any] | None) -> float | None:
     return float(q) if isinstance(q, (int, float)) and not isinstance(q, bool) else None
 
 
-def _perf(
+def compare_performance(
     req: CheckRequest,
     before: Mapping[str, Any] | None,
     after: Mapping[str, Any],
     th: Thresholds,
 ) -> dict[str, Any]:
+    """Compare latency samples and median query counts for one request."""
     out: dict[str, Any] = {
         "verdict": "n/a",
         "before": _perf_side(before),
@@ -314,7 +315,7 @@ def compare_request(
         "volatile": after.get("volatile") or [],
         "volatile_headers": after.get("volatile_headers") or [],
     }
-    perf = _perf(req, before, after, thresholds)
+    perf = compare_performance(req, before, after, thresholds)
     server = _server(before, after)
     response = _response(req, before, after, run_volatile)
     if before is not None and response["verdict"] == "broken":
