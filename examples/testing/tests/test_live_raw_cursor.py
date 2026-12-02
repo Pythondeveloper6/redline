@@ -20,7 +20,7 @@ def test_engine_and_direct_driver_record_each_query_once(vendor):
     with isolated_engine(vendor) as (engine, _):
         driver = engine.dialect.dbapi
         args, kwargs = engine.dialect.create_connect_args(engine.url)
-        recorder = Recorder(Settings(access="local"))
+        recorder = Recorder(Settings(access="local", large_result_rows=2))
         assert instrument_dbapi(driver)
         instrument_engine(engine)
         try:
@@ -32,18 +32,22 @@ def test_engine_and_direct_driver_record_each_query_once(vendor):
                 try:
                     cursor = raw.cursor()
                     if vendor == "mssql":
-                        cursor.execute("SELECT CAST(? AS int), CAST(? AS int)", None, 7)
-                        assert tuple(cursor.fetchone()) == (None, 7)
+                        cursor.execute(
+                            "SELECT CAST(? AS int), CAST(? AS int) UNION ALL SELECT NULL, 8",
+                            None,
+                            7,
+                        )
                     else:
-                        cursor.execute("SELECT %s, %s", (None, 7))
-                        assert tuple(cursor.fetchone()) == (None, 7)
+                        cursor.execute("SELECT %s, %s UNION ALL SELECT NULL, 8", (None, 7))
+                    assert [tuple(row) for row in cursor.fetchall()] == [(None, 7), (None, 8)]
                     cursor.close()
                 finally:
                     raw.close()
             spans = recorder.last_trace.sql_spans()
             assert len(spans) == 2
             (direct,) = [span for span in spans if span.data.get("source") == "raw_cursor"]
-            assert direct.data["rows"] == 1
+            assert "large_result" in recorder.last_trace.issue_kinds
+            assert direct.data["rows"] == 2
             assert direct.data["fetch_s"] >= 0
         finally:
             uninstrument_dbapi(driver)
