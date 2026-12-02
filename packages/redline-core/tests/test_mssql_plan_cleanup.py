@@ -175,7 +175,7 @@ def test_actual_plan_invalidates_when_statistics_cannot_be_switched_off():
 
 def test_a_null_permission_answer_is_unknown_not_missing():
     # a least-privilege login can get NULL from HAS_PERMS_BY_NAME: that is not a denial
-    rows = [("alice", None, None, None, None, 3)]
+    rows = [("alice", None, None, None, None, 3, 16)]
     report = probe_mssql(lambda sql, params: rows)
     assert report["capabilities"]["estimated_plan"]["status"] == "unknown"
     assert report["capabilities"]["object_definitions"]["status"] == "unknown"

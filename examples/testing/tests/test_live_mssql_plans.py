@@ -74,6 +74,9 @@ def test_least_privilege_plan_errors_and_separate_plan_login(tmp_path):
         assert report["principal"] == name
         assert report["capabilities"]["estimated_plan"]["status"] == "missing"
         assert partial_visibility(report)
+        assert report["capabilities"]["index_usage"]["grant"] == (
+            f"GRANT VIEW SERVER PERFORMANCE STATE TO [{name}];"
+        )
 
         sql = f"SELECT id FROM dbo.[{table.name}]"
         with pytest.raises(ExplainError) as denied:
