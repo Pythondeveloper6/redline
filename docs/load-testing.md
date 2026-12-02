@@ -148,7 +148,8 @@ verdict: saturated (knee at step 8 (80 rps): error rate 3.1% > 1%)
 
 ### Correlating with the app
 
-Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. A Redline-instrumented
+Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. Calibrated generators
+also send `sent=<epoch milliseconds>` for queue timing. A Redline-instrumented
 app turns it into the trace tags `run_id` and `step`, as long as that run is in the app's
 store and running (or ended less than a minute ago): a made-up header tags nothing, and a
 run with `--no-store`, or written to another store, does not tag the app's traces. The

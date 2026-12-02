@@ -186,11 +186,14 @@ def test_init_writes_optional_keys_that_parse_once_uncommented(tmp_path, capsys)
     out = tmp_path / "scenario.toml"
     assert cli.main(["load", "init", "--from-openapi", str(spec), "-o", str(out)]) == 0
     text = out.read_text()
-    assert "# [auth]" in text and "# [[flows]]" in text
+    assert "# [auth]" in text and "# [[flows]]" in text and "# [[metric_sources]]" in text
     uncommented = re.sub(r"(?m)^# (?=[\[a-z])", "", text)
     out.write_text(uncommented)
     sc = load_scenario(out)
     assert sc.auth is not None and sc.auth.refresh_before_s == 30
+    assert sc.sticky_scope == "worker" and sc.max_sessions == 1000
+    (monitor,) = sc.to_dict()["metric_sources"]
+    assert monitor == {"callable": "perf_monitors:database", "mode": "live", "interval_s": 2}
     (flow,) = sc.flows
     assert [s.path for s in flow.steps] == ["/items", "/items/{var:id}"]
     assert flow.steps[1].max_ms == 500

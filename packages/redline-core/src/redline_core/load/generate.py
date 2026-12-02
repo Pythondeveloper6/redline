@@ -501,6 +501,11 @@ def _toml_value(value: Any) -> str:
 OPTIONAL_KEYS = """
 # --- Optional: uncomment and edit. See docs/load-testing.md for every key. ---
 #
+# [[metric_sources]]                    # sample a custom monitor during the run
+# callable = "perf_monitors:database"
+# mode = "live"
+# interval_s = 2
+#
 # [auth]                                 # a token fetched before the run, refreshed during it
 # provider = "command"                   # "command", "request" or "python"
 # command = ["get-token", "--env", "perf"]
@@ -537,6 +542,10 @@ def to_toml(scenario: Mapping[str, Any]) -> str:
         lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     if "cookies" not in scenario:  # a commented example, one uncomment away
         lines.append('# cookies = "per_user"   # or "none": one cookie jar per virtual user')
+    if "sticky_scope" not in scenario:
+        lines.append('# sticky_scope = "worker"   # or "session": choose an identity per session')
+    if "max_sessions" not in scenario:
+        lines.append('# max_sessions = 1000   # limit concurrent flows independently of requests')
     for req in tables.get("requests", []):
         lines += ["", "[[requests]]"]
         for key, value in req.items():
