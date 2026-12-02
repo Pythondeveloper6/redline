@@ -690,6 +690,13 @@ class _Worker:
             ctx.jar = _jar_from_header(ctx.headers.pop("Cookie", None))
         return ctx
 
+    def _stamp_send(self, headers: dict[str, str]) -> None:
+        # Normalize remote workers' wall clocks to the controller's registration clock.
+        if "parent_pid" not in self.cfg and "agent_clock_offset" not in self.cfg:
+            return
+        sent = int((time.time() - self.cfg.get("agent_clock_offset", 0.0)) * 1000)
+        headers["X-Redline-Run"] += f";sent={sent}"
+
     async def _send(
         self, req: dict[str, Any], ctx: _Ctx, flow_tag: str = ""
     ) -> tuple[str | None, float | None]:
@@ -728,6 +735,7 @@ class _Worker:
             if kind == "stream":
                 return await self._stream(req, ctx, path, kwargs)
             async with self.sem:
+                self._stamp_send(headers)
                 sent_at = time.perf_counter()
                 async with (ctx.client or self.client).stream(
                     req["method"], path, **kwargs
@@ -788,6 +796,7 @@ class _Worker:
         failure: str | None = None
         first = end = sent_at
         try:
+            self._stamp_send(kwargs["headers"])
             async with self.client.stream(req["method"], path, **kwargs) as response:
                 first = time.perf_counter()
                 if self.cookies == "per_user":
@@ -860,6 +869,7 @@ class _Worker:
                     header_arg = "extra_headers"
             except (TypeError, ValueError):
                 pass
+            self._stamp_send(headers)
             kwargs[header_arg] = headers
             async with websockets.connect(base + path, **kwargs) as ws:
                 connected = time.perf_counter()

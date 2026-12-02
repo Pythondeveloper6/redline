@@ -220,6 +220,7 @@ class TraceBuilder:
         "retained_bytes",
         "rolled",
         "route",
+        "sent_ms",
         "spans",
         "sql_errors",
         "started_at",
@@ -299,6 +300,7 @@ class TraceBuilder:
         self.overflow: dict[tuple[str, str | None], OverflowGroup] = {}
         self.started_at = time.time()
         self.request_start_epoch: float | None = None
+        self.sent_ms: int | None = None
         self.t0 = _perf()
         self.profiler: Any = None
         #: Callbacks run at the start of :meth:`Recorder.finish_trace` (e.g. the event-loop
@@ -585,13 +587,19 @@ class Recorder:
 
             sampler = sampler_for(self.store)
             if sampler is not None:
+                run_id = trace.tags["run_id"]
+                start = builder.request_start_epoch
+                if start is None and builder.sent_ms is not None:
+                    offset = sampler.clock_offset(run_id)
+                    if offset is not None:
+                        start = (builder.sent_ms + offset) / 1000
                 sampler.note(
                     trace.tags["run_id"],
                     trace.tags.get("step"),
                     capacity=self.settings.server_concurrency,
                     queue_ms=(
                         min(600_000.0, max(0.0, (builder.started_at - start) * 1000))
-                        if (start := builder.request_start_epoch) is not None
+                        if start is not None
                         else None
                     ),
                 )
@@ -1627,6 +1635,8 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
             k2, _, v2 = part.partition("=")
             if k2.strip() == "step" and v2.strip():
                 builder.tags["step"] = v2.strip()[:16]
+            elif k2.strip() == "sent" and _SENT_MS.fullmatch(v2.strip()):
+                builder.sent_ms = int(v2.strip())
             elif k2.strip() == "rec" and v2.strip() in _REC_MODES:
                 builder.tags["rec"] = v2.strip()
             elif k2.strip() == "identity" and _IDENTITY_TAG.fullmatch(v2.strip()):
@@ -1639,6 +1649,7 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
                 builder.tags["fstep"] = v2.strip()
 
 
+_SENT_MS = re.compile(r"[0-9]{1,14}")
 _REQUEST_START = re.compile(r"t=([0-9]{10}(?:\.[0-9]{1,6})?|[0-9]{13})")
 _IDENTITY_TAG = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")

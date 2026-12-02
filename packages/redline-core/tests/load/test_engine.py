@@ -49,7 +49,7 @@ def test_steps_headers_and_aggregation(http_server):
     total = sum(s.sent for s in result.steps)
     assert len(state.headers) == total
     # every request carried X-Redline-Run with the step it was scheduled in
-    pattern = re.compile(rf"^{result.run_id};step=(\d)$")
+    pattern = re.compile(rf"^{result.run_id};step=(\d);sent=\d{{13}}$")
     per_step = Counter(pattern.match(h).group(1) for h in state.headers)
     assert per_step == {"1": 15, "2": 30}
     errors = sum(s.errors for s in result.steps)

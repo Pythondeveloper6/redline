@@ -24,6 +24,7 @@ import base64
 import hmac
 import ipaddress
 import json
+import math
 import multiprocessing as mp
 import os
 import queue as queue_mod
@@ -78,7 +79,7 @@ _ALLOWED_CFG_KEYS = frozenset(
         "worker", "workers", "run_id", "parent_pid", "base_url", "headers", "timeout_s",
         "connections", "max_inflight", "poisson", "seed", "requests", "flows", "steps",
         "identities", "identities_file", "identity_mode", "cookies", "data", "data_rows", "auth",
-        "base_dir", "recording", "sticky_scope", "max_sessions", "user_steps",
+        "base_dir", "recording", "sticky_scope", "max_sessions", "user_steps", "agent_clock_offset",
     }
 )  # fmt: skip
 MAX_REQUESTS_PER_CFG = 2_000
@@ -233,6 +234,9 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
 
     if not isinstance(cfg, dict):
         return "a worker config must be an object"
+    offset = cfg.get("agent_clock_offset", 0)
+    if type(offset) not in (int, float) or not -86400 <= offset <= 86400:
+        return "invalid agent clock offset"
     extra = sorted(set(cfg) - _ALLOWED_CFG_KEYS)
     if extra:
         return f"unknown key {extra[0]}"
@@ -548,6 +552,7 @@ class _Handler(BaseHTTPRequestHandler):
                     {
                         "version": "1",
                         "v": PROTOCOL,
+                        "queue_clock": True,
                         "cpus": self.agent.max_workers,
                         "time": time.time(),
                         "busy": bool(self.agent.run and not self.agent.run.finished),
@@ -621,6 +626,7 @@ class RemoteAgent:
         self._client = httpx.Client(timeout=15.0, verify=verify)
         self._token = token
         self.cpus = 1
+        self.queue_clock = False
         self.clock_offset = 0.0  # agent clock minus controller clock, seconds
 
     def _call(self, method: str, path: str, body: Any = None, *, timeout: float = 15.0) -> Any:
@@ -657,9 +663,13 @@ class RemoteAgent:
         t1 = time.time()
         self.cpus = int(data.get("cpus") or 1)
         self.clock_offset = float(data["time"]) - (t0 + t1) / 2.0
+        self.queue_clock = data.get("queue_clock") is True and 0 <= t1 - t0 <= 0.1
+        self.queue_clock &= math.isfinite(self.clock_offset) and abs(self.clock_offset) <= 86400
         return data  # type: ignore[no-any-return]
 
     def prepare(self, run_id: str, cfgs: list[dict[str, Any]]) -> None:
+        if self.queue_clock:
+            cfgs = [dict(cfg, agent_clock_offset=self.clock_offset) for cfg in cfgs]
         self._call(
             "POST", "/v1/prepare", {"run_id": run_id, "workers": cfgs}, timeout=READY_TIMEOUT_S + 15
         )

@@ -6715,7 +6715,10 @@ For a registered run, Redline also measures queue time from a reverse proxy's
 `X-Request-Start` header (`t=<epoch seconds>` or `t=<epoch milliseconds>`). Have the
 proxy overwrite client-supplied values and synchronize its clock with the application.
 This interval starts at the proxy timestamp and ends when the application starts recording
-the request, so it can include proxy-to-application transit time.
+the request, so it can include proxy-to-application transit time. In the absence of the
+proxy header, HTTP registration can estimate queue time from the worker's send timestamp
+and a clock offset measured during registration preflight. The estimate includes transit
+time and is available only when clock calibration succeeds.
 
 Set `server_concurrency` to the number of requests the server serves at once (workers x
 threads, summed over processes) so the workers check can run. Without it the verdict cannot

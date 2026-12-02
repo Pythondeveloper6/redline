@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import math
 import os
 import sys
 import threading
@@ -157,6 +158,7 @@ class RunMetricsSampler:
         # run_id -> (step, last tagged request, declared server capacity or None)
         self._runs: dict[str, tuple[int, float, int | None]] = {}
         self._known: dict[str, tuple[bool, float]] = {}
+        self._clock_offsets: dict[str, tuple[float, float | None]] = {}
         self._queue: dict[tuple[str, int], tuple[int, float, float]] = {}
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
@@ -182,6 +184,20 @@ class RunMetricsSampler:
                 count, total, peak = self._queue.get(key, (0, 0.0, 0.0))
                 self._queue[key] = (count + 1, total + queue_ms, max(peak, queue_ms))
             self._ensure_thread()
+
+    def clock_offset(self, run_id: str) -> float | None:
+        now = time.monotonic()
+        hit = self._clock_offsets.get(run_id)
+        if hit is not None and now - hit[0] < 30.0:
+            return hit[1]
+        run = self.store.get_run(run_id)
+        offset = _number(run.config.get("clock_offset_ms")) if run is not None else None
+        if offset is not None and not math.isfinite(offset):
+            offset = None
+        if len(self._clock_offsets) >= 256:
+            self._clock_offsets.clear()
+        self._clock_offsets[run_id] = (now, offset)
+        return offset
 
     def _valid(self, run_id: str) -> bool:
         now = time.monotonic()

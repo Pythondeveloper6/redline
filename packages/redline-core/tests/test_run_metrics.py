@@ -471,3 +471,26 @@ def test_recorded_run_uses_proxy_request_timestamp(store, monkeypatch, stamp, of
     assert len(calls) == 1
     assert calls[0][0] == ("known", "1")
     assert calls[0][1]["queue_ms"] == pytest.approx(offset, abs=0.001)
+
+
+def test_generator_timestamp_requires_calibration_and_proxy_takes_precedence(store, monkeypatch):
+    store.save_run(Run(id="plain", name="x", status="running"))
+    store.save_run(Run(id="calibrated", name="x", status="running", config={"clock_offset_ms": 25}))
+    sampler = rm.RunMetricsSampler(store)
+    samples = []
+    monkeypatch.setattr(sampler, "note", lambda *args, **kwargs: samples.append(kwargs["queue_ms"]))
+    monkeypatch.setattr(rm, "sampler_for", lambda _: sampler)
+    recorder = Recorder(Settings(access="local"), store=store)
+    for run_id, proxy in (
+        ("plain", None),
+        ("calibrated", None),
+        ("calibrated", "t=1700000000.090"),
+    ):
+        headers = {"X-Redline-Run": f"{run_id};step=1;sent=1700000000025"}
+        if proxy:
+            headers["X-Request-Start"] = proxy
+        builder = recorder.start_trace(method="GET", path="/", headers=headers)
+        builder.started_at = 1700000000.1
+        recorder.finish_trace(builder, status=200)
+    assert samples[0] is None
+    assert samples[1:] == pytest.approx([50, 10], abs=0.001)

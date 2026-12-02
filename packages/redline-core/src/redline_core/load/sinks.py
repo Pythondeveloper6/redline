@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -507,6 +509,7 @@ class HttpSink:
 
             client = httpx.Client(timeout=timeout)
         self._client = client
+        self.clock_offset_ms: float | None = None
 
     @property
     def label(self) -> str:
@@ -550,7 +553,9 @@ class HttpSink:
 
     def preflight(self) -> None:
         """Fail early: the application is reachable and accepts this token."""
+        started = time.time()
         response = self._call("GET", "api/meta")
+        ended = time.time()
         try:
             meta = response.json()
         except Exception:
@@ -559,6 +564,12 @@ class HttpSink:
             raise RegisterError(
                 f"{self._shown} does not look like a Redline mount (api/meta has no version)"
             )
+
+        stamp = meta.get("server_epoch")
+        if type(stamp) in (float, int) and math.isfinite(stamp) and 0 <= ended - started <= 0.1:
+            self.clock_offset_ms = (stamp - (started + ended) / 2) * 1000
+        else:
+            self.clock_offset_ms = None
 
     def has_run_trace(self, run_id: str) -> bool:
         """Whether the application holds a trace tagged with this run (the recording probe)."""
@@ -587,6 +598,9 @@ class HttpSink:
 
     def start(self, meta: RunMeta) -> None:
         row = meta.to_dict()
+        config = dict(meta.config)
+        if self.clock_offset_ms is not None:
+            config["clock_offset_ms"] = self.clock_offset_ms
         self._call(
             "POST",
             "api/runs/register",
@@ -594,7 +608,7 @@ class HttpSink:
                 "id": row["id"],
                 "name": row.get("name") or "",
                 "created_at": row["created_at"],
-                "config": row.get("config") or {},
+                "config": config,
             },
         )
 
