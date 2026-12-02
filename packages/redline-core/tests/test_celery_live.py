@@ -7,7 +7,7 @@ the store: linked job traces, one job per retry attempt, spans from inside a chi
 store that every child can write to, a warm restart that neither loses nor duplicates jobs, and
 a scheduled task with no request as its root job.
 
-The broker comes from ``REDLINE_LIVE_BROKER`` (CI runs a Redis service and sets it). Without it
+The broker comes from ``REDLINE_TEST_LIVE_BROKER`` (CI runs a Redis service and sets it). Without it
 a ``redis-server`` on the PATH is started on a free port. With neither, the tests are skipped.
 """
 
@@ -40,13 +40,13 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="module")
 def broker():
-    url = os.environ.get("REDLINE_LIVE_BROKER")
+    url = os.environ.get("REDLINE_TEST_LIVE_BROKER")
     if url:
         yield url
         return
     server = shutil.which("redis-server")
     if server is None:
-        pytest.skip("no REDLINE_LIVE_BROKER and no redis-server on PATH")
+        pytest.skip("no REDLINE_TEST_LIVE_BROKER and no redis-server on PATH")
     port = _free_port()
     proc = subprocess.Popen(
         [server, "--port", str(port), "--save", "", "--appendonly", "no"],
@@ -107,8 +107,8 @@ class _Live:
 @pytest.fixture
 def live(broker, tmp_path, monkeypatch):
     store_path = str(tmp_path / "live.db")
-    monkeypatch.setenv("REDLINE_LIVE_BROKER", broker)
-    monkeypatch.setenv("REDLINE_LIVE_STORE", store_path)
+    monkeypatch.setenv("REDLINE_TEST_LIVE_BROKER", broker)
+    monkeypatch.setenv("REDLINE_TEST_LIVE_STORE", store_path)
     monkeypatch.syspath_prepend(str(TESTS_DIR))
     import celery_live_app as app_module
 

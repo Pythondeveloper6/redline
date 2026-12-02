@@ -392,7 +392,7 @@ jobs:
         ports: ["6379:6379"]
         options: --health-cmd "redis-cli ping" --health-interval 3s --health-retries 20
     env:
-      REDLINE_LIVE_BROKER: redis://127.0.0.1:6379/0
+      REDLINE_TEST_LIVE_BROKER: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

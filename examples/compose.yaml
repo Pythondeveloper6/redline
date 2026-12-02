@@ -85,6 +85,7 @@ services:
       # asyncmy reuses the DSN above with the driver swapped (tests/live_database_helpers.py)
       REDLINE_TEST_MSSQL_DSN: mssql+pyodbc://sa:Redline_local_Test9!@mssql:1433/redline_test_integration?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
       REDLINE_TEST_MSSQL_ASYNC_DSN: mssql+aioodbc://sa:Redline_local_Test9!@mssql:1433/redline_test_integration?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+      REDLINE_TEST_LIVE_BROKER: redis://redis:6379/0
       REDLINE_TEST_REDIS_URL: redis://redis:6379/1
       REDLINE_TEST_WORKER_STORE: /tmp/redline-worker/traces.db
       REDLINE_TEST_RESULTS: /results

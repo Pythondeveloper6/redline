@@ -18,7 +18,7 @@ from redline_core.jobs import tag
 from redline_core.recorder import Recorder
 from redline_core.storage import SQLiteStore
 
-_BROKER = os.environ.get("REDLINE_LIVE_BROKER", "memory://")
+_BROKER = os.environ.get("REDLINE_TEST_LIVE_BROKER", "memory://")
 app = Celery("redline-live", broker=_BROKER, backend=_BROKER)
 app.conf.update(
     worker_prefetch_multiplier=1,
@@ -27,7 +27,7 @@ app.conf.update(
     broker_connection_retry_on_startup=True,
 )
 
-store = SQLiteStore(os.environ.get("REDLINE_LIVE_STORE", ":memory:"), background=True)
+store = SQLiteStore(os.environ.get("REDLINE_TEST_LIVE_STORE", ":memory:"), background=True)
 recorder = Recorder(Settings(capture_logs=False, capture_locals=False, sample_rate=1.0), store)
 instrument_celery(app, recorder)
 
