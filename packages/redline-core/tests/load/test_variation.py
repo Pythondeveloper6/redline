@@ -214,7 +214,12 @@ def test_fifty_identities_get_equal_shares_and_no_secret_is_stored(http_server):
         duration=5,
     )
     assert result.status == "done"
-    used = Counter(h.split("identity=")[1] for h in state.headers if "identity=" in h)
+    used = Counter(
+        part.removeprefix("identity=")
+        for header in state.headers
+        for part in header.split(";")
+        if part.startswith("identity=")
+    )
     assert len(used) == 50
     assert max(used.values()) - min(used.values()) <= 4  # round robin: near-equal shares
     assert set(state.api_keys) >= {f"sk-secret-{i}" for i in range(50)}
