@@ -9,7 +9,7 @@ from live_database_helpers import isolated_engine
 
 from redline_core.contrib.sqlalchemy import build_executor
 from redline_core.database_capabilities import partial_visibility, probe_mssql
-from redline_core.explain import ExplainError, run_explain
+from redline_core.explain import run_explain
 from redline_core.index_advisor import unused_indexes
 
 pytestmark = pytest.mark.skipif(
@@ -64,6 +64,7 @@ def test_estimated_and_actual_plans_restore_pooled_connection():
 def test_least_privilege_plan_errors_and_separate_plan_login(tmp_path):
     from redline_core.api import RedlineAPI
     from redline_core.conf import Settings
+    from redline_core.model import Span, Trace
     from redline_core.storage import SQLiteStore
 
     with isolated_engine("mssql") as (engine, table), plan_logins(engine, table) as (limited, name):
@@ -79,18 +80,31 @@ def test_least_privilege_plan_errors_and_separate_plan_login(tmp_path):
         )
 
         sql = f"SELECT id FROM dbo.[{table.name}]"
-        with pytest.raises(ExplainError) as denied:
-            run_explain(sql, None, "mssql", app)
-        assert (denied.value.status, denied.value.code) == (403, "explain_permission")
-        assert "SHOWPLAN" in str(denied.value)
-
         store = SQLiteStore(tmp_path / "plans.db", background=False)
         try:
+            span = Span(
+                "span",
+                None,
+                "sql",
+                "SELECT",
+                0,
+                1,
+                data={"sql": sql, "vendor": "mssql", "explainable": True},
+            )
+            store.save(Trace("trace", "fastapi", "GET", "/", spans=[span]))
+            body = {"trace_id": "trace", "span_id": "span"}
+            executor = lambda alias, vendor: app  # noqa: E731
+            api = RedlineAPI(store, Settings(), explain_executor=executor)
+            status, payload = api.dispatch("POST", "api/explain", body=body)
+            assert (status, payload["error"]["code"]) == (403, "explain_permission")
+            assert "SHOWPLAN" in payload["error"]["message"]
+
             settings = Settings(explain_url=engine.url.render_as_string(hide_password=False))
-            api = RedlineAPI(store, settings, explain_executor=lambda alias, vendor: app)
+            api = RedlineAPI(store, settings, explain_executor=executor)
             actual_executor = api.explain_executor("default", "mssql")
             assert probe_mssql(actual_executor)["principal"] == probe_mssql(admin)["principal"]
-            assert run_explain(sql, None, "mssql", actual_executor).tree
+            status, payload = api.dispatch("POST", "api/explain", body=body)
+            assert status == 200 and payload["tree"]
         finally:
             store.close()
 
