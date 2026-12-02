@@ -513,6 +513,43 @@ def _positional(params: Any) -> Any:
     return params if params is not None else ()
 
 
+def _showplan_statement(sql: str, params: Any) -> tuple[str, Any]:
+    """Use typed local variables for qmark binds, since prepared ODBC calls return no plan."""
+    from redline_core.explain import ExplainError
+    from redline_core.sql import _TOKEN
+
+    params = _positional(params)
+    markers = [m for m in _TOKEN.finditer(sql) if m.lastgroup == "qmark"]
+    if not markers:
+        return sql, params
+    if not isinstance(params, tuple) or len(markers) != len(params):
+        raise ExplainError("explain_failed", "Estimated plan requires all positional bind values.")
+    types = {
+        bool: "bit",
+        int: "bigint",
+        float: "float",
+        str: "nvarchar(max)",
+        bytes: "varbinary(max)",
+        type(None): "nvarchar(1)",
+    }
+    prefix = "@redline_showplan_"
+    while prefix in sql.lower():
+        prefix += "_"
+    declarations, fragments, previous = [], [], 0
+    for index, (marker, value) in enumerate(zip(markers, params, strict=True)):
+        kind = types.get(type(value))
+        if kind is None:
+            raise ExplainError("explain_failed", "Unsupported bind type for SQL Server SHOWPLAN.")
+        if type(value) is int and -(2**31) <= value < 2**31:
+            kind = "int"
+        name = f"{prefix}{index}"
+        declarations.append(f"DECLARE {name} {kind};")
+        fragments.extend((sql[previous : marker.start()], name))
+        previous = marker.end()
+    fragments.append(sql[previous:])
+    return "\n".join(declarations) + "\n" + "".join(fragments), ()
+
+
 def build_executor(
     engine: EngineLike, vendor: str, get_loop: Callable[[], asyncio.AbstractEventLoop | None]
 ) -> Callable[[str, Any], list[tuple[Any, ...]]]:
@@ -541,6 +578,7 @@ def build_executor(
             return asyncio.run_coroutine_threadsafe(run_async(sql, params), loop).result(30)
 
         async def estimated_async(sql, params):
+            sql, params = _showplan_statement(sql, params)
             async with engine.connect() as conn:
                 try:
                     await conn.exec_driver_sql("SET SHOWPLAN_XML ON")
@@ -575,6 +613,7 @@ def build_executor(
                 conn.rollback()
 
     def estimated(sql, params):
+        sql, params = _showplan_statement(sql, params)
         with engine.connect() as conn:
             try:
                 conn.exec_driver_sql("SET SHOWPLAN_XML ON")

@@ -138,6 +138,12 @@ seen in a plan, whether the existing indexes could be read), and their confidenc
 level when the probe shows catalog visibility is partial, because a login that cannot see
 every object may be missing an index that already exists.
 
+The disposable SQL Server 2022 Compose suite covers ODBC estimated and actual plans,
+plan permission errors, a separate plan login, and unused indexes. For estimated ODBC
+plans with positional parameters, Redline substitutes typed local variables. SQL Server
+compiles a generic plan without the original bind values, so parameter-sensitive plans
+can differ. Actual plans use the original bound values.
+
 ### Managed SQL Server (Azure SQL and similar)
 
 Known differences from a self-managed instance, from the vendor documentation. A live managed

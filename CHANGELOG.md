@@ -11,6 +11,10 @@ version is below `1.0` the public API may change between minor versions.
 ## Unreleased
 ### Added
 
+- The SQL Server Compose suite now checks estimated and actual ODBC plans, SHOWPLAN
+  permissions, a separate plan login, and unused indexes. Estimated parameterized ODBC
+  plans compile with typed local variables without embedding bind values.
+
 - Load scenarios can sample external metrics during each step with live metric sources.
   The existing string form still reads historical metrics once per step after the run.
 

@@ -22,7 +22,10 @@ pytestmark = pytest.mark.skipif(
         ("mssql", db_metrics.mssql_sessions),
     ],
 )
-def test_session_metrics_query_runs_on_live_server(vendor, source):
+def test_session_metrics_query_runs_on_live_server(vendor, source, monkeypatch):
+    if vendor == "mysql":
+        # INNODB_TRX needs PROCESS, which the ordinary application login lacks.
+        monkeypatch.setenv("REDLINE_TEST_MYSQL_DSN", os.environ["REDLINE_TEST_MYSQL_METRICS_DSN"])
     with isolated_engine(vendor) as (engine, _):
         values = source(build_executor(engine, engine.dialect.name, lambda: None))
     assert values.keys() == {"db_active_sessions", "db_blocked_sessions", "db_wait_ms"}
