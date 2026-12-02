@@ -498,6 +498,7 @@ def test_generator_timestamp_requires_calibration_and_proxy_takes_precedence(sto
 
 def test_worker_saturation_is_detected_through_a_real_load_run(store):
     from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -505,6 +506,11 @@ def test_worker_saturation_is_detected_through_a_real_load_run(store):
     from redline_core.load.sinks import StoreSink
 
     recorder = Recorder(Settings(access="local", server_concurrency=2), store=store)
+
+    class CalibratedStoreSink(StoreSink):
+        def start(self, meta):
+            # The generator and application use the same machine clock in this test.
+            super().start(replace(meta, config={**meta.config, "clock_offset_ms": 0}))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -537,7 +543,7 @@ def test_worker_saturation_is_detected_through_a_real_load_run(store):
                         "stages": [{"rps": 5, "duration_s": 2}, {"rps": 15, "duration_s": 4}]
                     },
                 },
-                sink=StoreSink(store),
+                sink=CalibratedStoreSink(store),
                 workers=1,
             )
         finally:
@@ -547,6 +553,9 @@ def test_worker_saturation_is_detected_through_a_real_load_run(store):
     assert result.status == "done"
     verdict = rm.limiting_resource(result.summary["resources"], 2)
     assert verdict["resource"] == "workers"
+    first, saturated = result.summary["resources"]
+    assert saturated["metrics"]["queue_ms_avg"]["avg"] >= 50
+    assert saturated["metrics"]["queue_ms_avg"]["avg"] > first["metrics"]["queue_ms_avg"]["avg"]
 
 
 def test_run_recording_summary_combines_multiple_applications():
