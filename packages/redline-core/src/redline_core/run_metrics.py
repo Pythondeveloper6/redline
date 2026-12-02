@@ -33,7 +33,6 @@ __all__ = [
     "aggregate",
     "limiting_resource",
     "note_pool_wait",
-    "note_recording",
     "request_finished",
     "request_started",
     "sampler_for",
@@ -50,10 +49,6 @@ _gc_started = 0.0
 # requests in progress in this process, and the highest count since the last sample
 _inflight = 0
 _inflight_peak = 0
-# the recorder's share of a run: tagged requests seen, kept, and the milliseconds it cost
-_rec_seen = 0
-_rec_kept = 0
-_rec_ms = 0.0
 _lock = threading.Lock()
 
 
@@ -87,16 +82,6 @@ def _take_inflight() -> tuple[int, int]:
         current, peak = _inflight, _inflight_peak
         _inflight_peak = current
         return current, peak
-
-
-def note_recording(*, kept: bool, ms: float) -> None:
-    """Called by the recorder for each tagged request of a known run that went through the
-    run budget: whether it was kept and what the recorder spent on it."""
-    global _rec_seen, _rec_kept, _rec_ms
-    with _lock:
-        _rec_seen += 1
-        _rec_kept += 1 if kept else 0
-        _rec_ms += ms
 
 
 def _gc_callback(phase: str, info: dict[str, Any]) -> None:
@@ -159,6 +144,7 @@ class RunMetricsSampler:
         self._runs: dict[str, tuple[int, float, int | None]] = {}
         self._known: dict[str, tuple[bool, float]] = {}
         self._clock_offsets: dict[str, tuple[float, float | None]] = {}
+        self._recording: dict[tuple[str, int], dict[str, float]] = {}
         self._queue: dict[tuple[str, int], tuple[int, float, float]] = {}
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
@@ -215,20 +201,19 @@ class RunMetricsSampler:
         self._known[run_id] = (ok, now)
         return ok
 
-    def _recording_numbers(self, seen: int, kept: int, rec_ms: float) -> dict[str, float]:
-        """The recorder's counters for the last second (``rec_*``), only when there is any."""
-        dropped = self._store_dropped()
-        delta = max(0, dropped - self._last_dropped) if dropped is not None else 0
-        if dropped is not None:
-            self._last_dropped = dropped
-        if not seen and not delta:
-            return {}
-        return {
-            "rec_seen": float(seen),
-            "rec_kept": float(kept),
-            "rec_ms": round(rec_ms, 3),
-            "rec_dropped": float(delta),
-        }
+    def note_recording(self, run_id: str, step: Any, *, kept: bool, ms: float) -> None:
+        """Count requests that went through this run step's recording budget."""
+        try:
+            step_no = int(step)
+        except (TypeError, ValueError):
+            return
+        with self._guard:
+            values = self._recording.setdefault(
+                (run_id, step_no), {"rec_seen": 0, "rec_kept": 0, "rec_ms": 0}
+            )
+            values["rec_seen"] += 1
+            values["rec_kept"] += int(kept)
+            values["rec_ms"] += ms
 
     def _store_dropped(self) -> int | None:
         value = getattr(self.store, "dropped", None)
@@ -254,17 +239,16 @@ class RunMetricsSampler:
                 active = {r: v for r, v in self._runs.items() if now - v[1] < IDLE_S}
                 self._runs = active
                 queue, self._queue = self._queue, {}
+                recording, self._recording = self._recording, {}
                 if not active:
                     self._thread = None
                     return
             wall = time.perf_counter()
             cpu = time.process_time()
-            global _pool_wait_ms, _gc_pause_ms, _rec_seen, _rec_kept, _rec_ms
+            global _pool_wait_ms, _gc_pause_ms
             with _lock:
                 wait, pause = _pool_wait_ms, _gc_pause_ms
                 _pool_wait_ms = _gc_pause_ms = 0.0
-                seen, kept, rec_ms = _rec_seen, _rec_kept, _rec_ms
-                _rec_seen, _rec_kept, _rec_ms = 0, 0, 0.0
             inflight, inflight_peak = _take_inflight()
             elapsed = max(wall - last_wall, 1e-6)
             sample: dict[str, float] = {
@@ -279,7 +263,13 @@ class RunMetricsSampler:
             if rss is not None:
                 sample["rss_mb"] = round(rss, 2)
             sample.update(_pool_numbers())
-            sample.update(self._recording_numbers(seen, kept, rec_ms))
+            drop_delta = 0
+            if (dropped := self._store_dropped()) is not None:
+                drop_delta = max(0, dropped - self._last_dropped)
+                self._last_dropped = dropped
+            # The store exposes only a process-wide drop count.
+            if drop_delta and len(active) == 1 and len(recording) == 1:
+                next(iter(recording.values()))["rec_dropped"] = float(drop_delta)
             last_wall, last_cpu = wall, cpu
             for run_id, (step, _, capacity) in active.items():
                 values = dict(sample)
@@ -288,9 +278,14 @@ class RunMetricsSampler:
                 if (queued := queue.pop((run_id, step), None)) is not None:
                     count, total, peak = queued
                     values.update(queue_ms_avg=total / count, queue_ms_max=peak)
+                values.update(recording.pop((run_id, step), {}))
                 self._save(run_id, step, values)
             for (run_id, step), (count, total, peak) in queue.items():
-                self._save(run_id, step, {"queue_ms_avg": total / count, "queue_ms_max": peak})
+                recording.setdefault((run_id, step), {}).update(
+                    queue_ms_avg=total / count, queue_ms_max=peak
+                )
+            for (run_id, step), values in recording.items():
+                self._save(run_id, step, values)
 
     def _save(self, run_id: str, step: int, values: dict[str, float]) -> None:
         try:
@@ -412,6 +407,23 @@ def _recording(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "ms_per_request": round(ms / seen, 4) if seen else None,
         "ratio": round(seen / kept, 6) if kept else None,
     }
+
+
+def merge_recording(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Combine measured recording counters without averaging averages or sampling ratios."""
+    if not records:
+        return dict.fromkeys(("seen", "kept", "dropped", "ms_per_request", "ratio"))
+    return _recording(
+        [
+            {
+                "rec_seen": row["seen"],
+                "rec_kept": row["kept"],
+                "rec_dropped": row["dropped"],
+                "rec_ms": row["seen"] * (row["ms_per_request"] or 0),
+            }
+            for row in records
+        ]
+    )
 
 
 def _avg(step: Mapping[str, Any], name: str) -> float | None:

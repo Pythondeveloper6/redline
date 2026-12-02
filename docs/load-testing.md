@@ -170,6 +170,22 @@ without Redline). The bottleneck table scales each step's counts by the sampling
 (requests seen over requests kept), so counts stay comparable to the generator's; the
 means are not scaled, and a step with nothing kept shows no sample.
 
+The run summary includes a `recording` block with the mode, the number of steps with
+recorder data, and totals from those measured samples. Counts are null when recorder
+data is unavailable. Store queue drops are process-wide and can be attributed only in
+sampling intervals with a single active run and one measured step.
+
+To estimate the latency cost of recording, compare the same step with both modes:
+
+```sh
+redline load scenario.toml --rps 100 --duration 30s --recording sampled
+redline load scenario.toml --rps 100 --duration 30s --recording off --no-probe
+```
+
+Subtract the recording-off p50 from the sampled p50 to estimate the median latency
+difference under the same offered load. The per-step recorder time reports measured
+recorder work per request and can help explain that difference.
+
 The run itself (its steps and latency histograms) is written to the same store the app
 uses. The default is `.redline/redline.db` in the working directory, and `--store` points
 elsewhere, so run the command from the app's directory or pass the path. The UI then lists

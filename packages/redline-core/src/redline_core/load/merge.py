@@ -85,12 +85,19 @@ def merge_resource_steps(reports: Sequence[Sequence[Mapping[str, Any]]]) -> list
     Each metric's ``avg`` is the mean of the applications' averages and its ``max`` the highest
     of their maxima. Steps and metrics present in only one application are kept as they are.
     """
+    from ..run_metrics import merge_recording
+
     by_step: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    recording: dict[int, list[Mapping[str, Any]]] = {}
     extras: dict[int, dict[str, Any]] = {}
     for steps in reports:
         for step in steps:
             number = int(step["step"])
-            extra = extras.setdefault(number, {k: v for k, v in step.items() if k != "metrics"})
+            extra = extras.setdefault(
+                number, {k: v for k, v in step.items() if k not in ("metrics", "recording")}
+            )
+            if (measured := step.get("recording")) is not None:
+                recording.setdefault(number, []).append(measured)
             if (blocked := step.get("db_blocked_fraction")) is not None:
                 extra["db_blocked_fraction"] = max(extra.get("db_blocked_fraction", 0), blocked)
             metrics = by_step.setdefault(number, {})
@@ -107,5 +114,7 @@ def merge_resource_steps(reports: Sequence[Sequence[Mapping[str, Any]]]) -> list
                 "avg": round(sum(avgs) / len(avgs), 3) if avgs else None,
                 "max": max(maxes) if maxes else None,
             }
+        if number in recording:
+            merged["recording"] = merge_recording(recording[number])
         out.append(merged)
     return out

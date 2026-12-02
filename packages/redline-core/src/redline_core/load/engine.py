@@ -322,6 +322,7 @@ def run(
         except Exception as exc:  # a failed probe ends the run before any load is sent
             message = str(exc)
             summary = analyze([])
+            _attach_recording(summary, recording)
             summary["message"] = message
             sinks.finish(run_id, "failed", summary)
             return RunResult(
@@ -355,6 +356,7 @@ def run(
     #: runs of this build measure step latency per request; older stored runs have no key
     summary["latency_unit"] = "request"
     _attach_resources(summary, sc, steps, sinks, run_id, engine.metric_source_errors)
+    _attach_recording(summary, recording)
     if engine.flow_stats:
         by_name = {f.name: f for f in sc.flows}
         summary["flows"] = {
@@ -381,6 +383,17 @@ def run(
         summary=summary,
         message=message,
     )
+
+
+def _attach_recording(summary: dict[str, Any], mode: str) -> None:
+    from ..run_metrics import merge_recording
+
+    records = [step["recording"] for step in summary.get("resources", []) if "recording" in step]
+    summary["recording"] = {
+        "mode": mode,
+        "measured_steps": len(records),
+        **merge_recording(records),
+    }
 
 
 def _attach_resources(

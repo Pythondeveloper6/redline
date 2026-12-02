@@ -547,3 +547,51 @@ def test_worker_saturation_is_detected_through_a_real_load_run(store):
     assert result.status == "done"
     verdict = rm.limiting_resource(result.summary["resources"], 2)
     assert verdict["resource"] == "workers"
+
+
+def test_run_recording_summary_combines_multiple_applications():
+    from redline_core.load.engine import _attach_recording
+    from redline_core.load.merge import merge_resource_steps
+
+    first = sample(1, rec_seen=2, rec_kept=1, rec_dropped=0, rec_ms=1)
+    second = sample(1, rec_seen=8, rec_kept=4, rec_dropped=1, rec_ms=19)
+    summary = {"resources": merge_resource_steps([rm.aggregate([first]), rm.aggregate([second])])}
+    _attach_recording(summary, "sampled")
+    assert summary["recording"] == {
+        "mode": "sampled",
+        "measured_steps": 1,
+        "seen": 10,
+        "kept": 5,
+        "dropped": 1,
+        "ms_per_request": 2,
+        "ratio": 2,
+    }
+    no_store = {}
+    _attach_recording(no_store, "off")
+    assert no_store["recording"]["measured_steps"] == 0
+    assert no_store["recording"]["seen"] is None
+
+
+def test_recorder_metrics_stay_with_the_run_and_step(store):
+    for run_id in ("first", "second"):
+        store.save_run(Run(id=run_id, name="x", status="running"))
+    sampler = rm.RunMetricsSampler(store, interval=0.05)
+    sampler.note("first", "1")
+    sampler.note_recording("first", "1", kept=True, ms=1)
+    sampler.note("first", "2")
+    sampler.note_recording("first", "2", kept=False, ms=2)
+    sampler.note("second", "1")
+    sampler.note_recording("second", "1", kept=True, ms=3)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        first = rm.aggregate(store.run_metric_samples("first"))
+        second = rm.aggregate(store.run_metric_samples("second"))
+        if sum("recording" in step for step in first + second) == 3:
+            break
+        time.sleep(0.01)
+    assert [(s["recording"]["kept"], s["recording"]["ms_per_request"]) for s in first] == [
+        (1, 1),
+        (0, 2),
+    ]
+    assert second[0]["recording"]["seen"] == 1
+    assert second[0]["recording"]["ms_per_request"] == 3

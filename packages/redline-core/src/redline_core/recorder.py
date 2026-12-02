@@ -693,9 +693,16 @@ class Recorder:
         reason = trace.tags.get("sampled_by")
         if reason not in (None, "run"):
             return
-        from .run_metrics import note_recording
+        try:
+            from .run_metrics import sampler_for
 
-        note_recording(kept=reason == "run", ms=ms)
+            sampler = sampler_for(self.store)
+            if sampler is not None:
+                sampler.note_recording(
+                    trace.tags["run_id"], trace.tags.get("step"), kept=reason == "run", ms=ms
+                )
+        except Exception:  # metrics cannot fail the recorded request
+            pass
 
     def _finish_trace(
         self,
