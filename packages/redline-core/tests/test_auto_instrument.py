@@ -129,3 +129,27 @@ def test_fastapi_install_applies_the_setting(monkeypatch, tmp_path):
         settings={"storage_path": str(tmp_path / "r.db"), "auto_instrument": "off"},
     )
     assert seen == ["off"]
+
+
+def test_on_wraps_loaded_dbapi_driver(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from redline_core import auto_instrument as mod
+    from redline_core.contrib.dbapi import uninstrument_dbapi
+    from redline_core.integration_status import _dbapi_status
+
+    driver = ModuleType("pyodbc")
+    driver.connect = lambda: object()
+    monkeypatch.setitem(sys.modules, "pyodbc", driver)
+    monkeypatch.setattr(
+        mod,
+        "integration_status",
+        lambda: [row for row in _dbapi_status() if row["name"] == "dbapi:pyodbc"],
+    )
+    try:
+        assert auto_instrument(Settings(auto_instrument="on")) == ["dbapi:pyodbc"]
+        assert mod.integration_status()[0]["instrumented"]
+        assert auto_instrument(Settings(auto_instrument="on")) == []
+    finally:
+        uninstrument_dbapi(driver)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 from typing import Any
 
 from .integration_status import integration_status
@@ -33,6 +34,11 @@ _warned: set[tuple[str, ...]] = set()
 
 
 def _instrument(name: str) -> bool:
+    if name.startswith("dbapi:"):
+        from .contrib.dbapi import instrument_dbapi
+
+        driver = sys.modules.get(name.removeprefix("dbapi:"))
+        return driver is not None and instrument_dbapi(driver)
     module = importlib.import_module(f"redline_core.contrib.{name}")
     return bool(getattr(module, f"instrument_{name}")())
 
@@ -45,7 +51,9 @@ def auto_instrument(settings: Any) -> list[str]:
     pending = [
         str(item["name"])
         for item in integration_status()
-        if item["name"] in AUTO_INTEGRATIONS and item["installed"] and not item["instrumented"]
+        if (item["name"] in AUTO_INTEGRATIONS or str(item["name"]).startswith("dbapi:"))
+        and item["installed"]
+        and not item["instrumented"]
     ]
     if not pending:
         return []
@@ -64,7 +72,7 @@ def auto_instrument(settings: Any) -> list[str]:
         logger.warning(
             "Redline: installed but not instrumented integrations: %s. Their calls are not "
             'captured. Set auto_instrument="on" (REDLINE_AUTO_INSTRUMENT=on) to instrument '
-            "them, call redline_core.contrib.<name>.instrument_<name>() yourself, or set "
+            "them, call the integration helper yourself, or set "
             'auto_instrument="off" to silence this warning.',
             ", ".join(pending),
         )

@@ -71,8 +71,7 @@ def integration_status() -> list[dict[str, bool | str]]:
     return statuses
 
 
-#: DB-API drivers whose own ``connect()`` bypasses SQLAlchemy. Not auto-instrumented: SQLAlchemy
-#: also calls ``connect()``, so wrapping a driver an engine uses would record its SQL twice.
+#: DB-API drivers eligible for auto-instrumentation once their modules are loaded.
 _DBAPI_DRIVERS = ("psycopg2", "pymysql", "MySQLdb", "pyodbc", "pymssql", "oracledb", "cx_Oracle")
 
 
@@ -99,10 +98,7 @@ def integration_warnings(statuses: list[dict[str, bool | str]]) -> list[str]:
     inactive = [
         str(item["name"])
         for item in statuses
-        if item["installed"]
-        and not item["instrumented"]
-        and item["name"] not in _OPT_IN_ONLY
-        and not str(item["name"]).startswith("dbapi:")
+        if item["installed"] and not item["instrumented"] and item["name"] not in _OPT_IN_ONLY
     ]
     if not inactive:
         return []

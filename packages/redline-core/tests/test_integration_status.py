@@ -139,7 +139,7 @@ def test_loaded_raw_driver_is_listed_until_instrument_dbapi_and_is_never_a_warni
         return next(i for i in status_module.integration_status() if i["name"] == "dbapi:pymysql")
 
     assert entry()["installed"] and not entry()["instrumented"]
-    assert status_module.integration_warnings([entry()]) == []
+    assert "dbapi:pymysql" in status_module.integration_warnings([entry()])[0]
     instrument_dbapi(driver)
     try:
         assert entry()["instrumented"]

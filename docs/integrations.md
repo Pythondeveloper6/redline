@@ -199,9 +199,10 @@ Use `"record"` for that mix.
 
 `redline instrumentation` lists every loaded raw driver (psycopg2, pymysql, MySQLdb, pyodbc,
 pymssql, oracledb, cx_Oracle) as `dbapi:<driver>: active` or `inactive`. Inactive means SQL
-sent through that driver's own `connect()` is not recorded. `auto_instrument` never wraps a
-driver, because SQLAlchemy calls the same `connect()`. The proxy and the engine events do not
-record the same statement twice, see above.
+sent through that driver's own `connect()` is not recorded. Set `auto_instrument="on"`
+to wrap drivers already loaded when Redline installs. Or call `instrument_dbapi(module)`
+after importing a driver. Engine event instrumentation and raw cursor recording suppress
+duplicate spans when both observe a statement.
 
 ## Marshmallow
 
@@ -234,13 +235,13 @@ URLs and credentials are never captured, and an error is recorded as its class n
 
 | Integration | What a span covers | Target | Size | Tested with |
 |---|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and `Database.command`, named by the command's first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.20 |
-| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.3 |
-| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.5 |
-| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 3.17 |
-| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.31 |
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and `Database.command`, named by the command's first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
+| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.0.2 to <3 |
+| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.3.0 to <2 |
+| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 2.10.0 to <4 |
+| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.19.0 to <13 |
 
-The "Tested with" column is the library version the contract tests ran against in CI. A
+The contract matrix tests the minimum version and the latest version within each range. A
 library that renames a patched method makes `instrument_*()` report `partial` in
 `integration_status()` and `redline doctor`, listing the names it lacks.
 
