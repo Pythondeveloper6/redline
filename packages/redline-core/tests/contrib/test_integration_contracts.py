@@ -3,13 +3,15 @@
 The fake-client tests next to them prove the wrapping logic. These prove the names the
 integrations patch still exist in the library, and that one call through the real client
 yields one span. Each library is optional: a test is skipped where it is not installed. The
-integration CI job installs all five. No server is needed: a client pointed at a port nothing
-listens on fails at once, and the span is still recorded, with its error.
+integration CI job installs all five. Tests use a mocked transport or a refused local
+connection.
 """
 
 from __future__ import annotations
 
 import importlib
+from io import BytesIO
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -37,6 +39,14 @@ def _patched_names(integration: str) -> list[tuple[str, str, list[str]]]:
     if integration == "pymongo":
         mod = importlib.import_module("redline_core.contrib.pymongo")
         return [("pymongo.collection", "Collection", list(mod._COLLECTION_OPS))]
+    if integration == "google_cloud_storage":
+        from redline_core.contrib.google_cloud_storage import _DOWNLOADS, _UPLOADS
+
+        return [("google.cloud.storage", "Blob", [*_UPLOADS, *_DOWNLOADS])]
+    if integration == "azure_blob":
+        from redline_core.contrib.azure_blob import _OPS
+
+        return [("azure.storage.blob", "BlobClient", list(_OPS))]
     return [(owner, cls, list(names)) for owner, cls, names in CONTRACTS[integration][1]]
 
 
@@ -91,3 +101,92 @@ def test_one_call_yields_one_span_kafka(tracer):
     (span,) = [s for s in spans if s.data.get("client") == "kafka"]
     assert span.data["target"] == "orders"
     assert integration._missing == []
+
+
+def test_one_call_yields_one_span_pika(tracer):
+    pika = pytest.importorskip("pika.adapters.blocking_connection")
+    from redline_core.contrib import pika as integration
+
+    channel = object.__new__(pika.BlockingChannel)
+    channel._impl = Mock()
+    channel._delivery_confirmation = False
+    channel._flush_output = Mock()
+    integration.instrument_pika()
+    try:
+        builder = tracer.start()
+        channel.basic_publish("orders", "created", b"body")
+        spans = tracer.finish(builder)
+    finally:
+        integration.uninstrument_pika()
+    channel._impl.basic_publish.assert_called_once()
+    (span,) = [s for s in spans if s.data.get("client") == "amqp"]
+    assert (span.data["op"], span.data["target"]) == ("publish", "orders/created")
+    assert integration._missing == []
+
+
+def test_one_call_yields_one_span_google_cloud_storage(tracer, monkeypatch):
+    storage = pytest.importorskip("google.cloud.storage")
+    from redline_core.contrib import google_cloud_storage as integration
+
+    client = storage.Client.create_anonymous_client()
+    blob = client.bucket("orders").blob("receipt")
+    upload = Mock(side_effect=RuntimeError("offline transport"))
+    monkeypatch.setattr(client._http, "request", upload)
+    integration.instrument_google_cloud_storage()
+    try:
+        builder = tracer.start()
+        with pytest.raises(RuntimeError, match="offline transport"):
+            blob.upload_from_file(BytesIO(b"body"))
+        spans = tracer.finish(builder)
+    finally:
+        integration.uninstrument_google_cloud_storage()
+    upload.assert_called()
+    (span,) = [s for s in spans if s.data.get("client") == "gcs"]
+    assert (span.data["op"], span.data["target"]) == ("upload", "orders")
+    assert integration._missing == []
+
+
+def test_one_call_yields_one_span_azure_blob(tracer):
+    storage = pytest.importorskip("azure.storage.blob")
+    from azure.core.exceptions import ServiceRequestError
+
+    from redline_core.contrib import azure_blob as integration
+
+    transport = MagicMock()
+    transport.send.side_effect = ServiceRequestError("offline transport")
+    client = storage.BlobClient(
+        "https://test.blob.core.windows.net",
+        "orders",
+        "receipt",
+        transport=transport,
+        retry_total=0,
+    )
+    integration.instrument_azure_blob()
+    try:
+        builder = tracer.start()
+        with pytest.raises(ServiceRequestError):
+            client.upload_blob(b"body")
+        spans = tracer.finish(builder)
+    finally:
+        integration.uninstrument_azure_blob()
+        client.close()
+    transport.send.assert_called_once()
+    (span,) = [s for s in spans if s.data.get("client") == "azure_blob"]
+    assert (span.data["op"], span.data["target"]) == ("upload", "orders")
+    assert integration._missing == []
+
+
+def test_removed_real_client_method_is_reported_as_partial(monkeypatch):
+    pika = pytest.importorskip("pika.adapters.blocking_connection")
+    from redline_core.contrib import pika as integration
+    from redline_core.integration_status import integration_status
+
+    with monkeypatch.context() as patch:
+        patch.delattr(pika.BlockingChannel, "basic_publish")
+        try:
+            assert integration.instrument_pika()
+            row = next(row for row in integration_status() if row["name"] == "pika")
+            assert row["partial"] and row["missing"] == ["BlockingChannel.basic_publish"]
+        finally:
+            integration.uninstrument_pika()
+            integration._missing.clear()
