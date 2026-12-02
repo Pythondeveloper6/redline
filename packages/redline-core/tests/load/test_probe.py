@@ -140,11 +140,12 @@ def test_probe_uses_auth_identity_and_data_row(guarded_server, tmp_path):
     assert seen == [("/a/7", True, "run6;step=probe")]
 
 
-def test_probe_reports_a_rejected_credential_separately(guarded_server):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_probe_reports_a_rejected_credential_separately(guarded_server, recorded):
     _, url = guarded_server
     sc = guarded(url, token="wrong-value", requests=[{"method": "GET", "path": "/a"}])
     with pytest.raises(ProbeFailed) as info:
-        run_probe(sc, "run7", lambda rid: False, timeout_s=0.3)
+        run_probe(sc, "run7", lambda rid: recorded, timeout_s=0.3)
     text = str(info.value)
     assert "rejected the probe request (HTTP 401)" in text
     assert "wrong-value" not in text and TOKEN not in text

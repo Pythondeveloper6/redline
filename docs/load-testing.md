@@ -200,8 +200,8 @@ and look for the trace it should have produced. The probe is built the way a wor
 request: it sends the scenario and request headers, the first identity, a token from `[auth]`
 and one data row, so a scenario that needs a login reaches the application as a logged-in
 user. If none appears it says why it usually happens: the app uses a different store than
-the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer with
-no trace is reported as a rejected credential. A request that cannot be built (a missing
+the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer is reported as a rejected credential even when the app recorded
+the failed request. A request that cannot be built (a missing
 data column, a token that cannot be fetched) is a probe failure, with the reason but never a
 token. When the scenario has nothing safe to send, the probe is skipped with a note.
 

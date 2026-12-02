@@ -102,7 +102,7 @@ def run_probe(
 
     Raises :class:`ProbeFailed` when the application cannot be reached, the request cannot
     be built (for example a token or a data row is missing), the application rejects the
-    request and records no trace, or no trace tagged with the run appears within
+    credentials, or no trace tagged with the run appears within
     ``timeout_s``. Messages never contain a token or a header value.
     """
     import httpx
@@ -122,10 +122,15 @@ def run_probe(
     try:
         with httpx.Client(base_url=scenario.base_url, timeout=scenario.timeout_s) as client:
             status = client.request("GET", path, headers=headers).status_code
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
         raise ProbeFailed(
             f"cannot reach {scenario.base_url} for the probe request: {type(exc).__name__}"
         ) from None
+    if status in REJECTED:
+        raise ProbeFailed(
+            f"the application rejected the probe request (HTTP {status}): check the "
+            "scenario's credentials and identities"
+        )
     deadline = time.monotonic() + timeout_s
     while True:
         try:
@@ -136,11 +141,6 @@ def run_probe(
         if time.monotonic() >= deadline:
             break
         time.sleep(POLL_S)
-    if status in REJECTED:
-        raise ProbeFailed(
-            f"the application rejected the probe request (HTTP {status}): check the "
-            "scenario's credentials and identities"
-        )
     raise ProbeFailed(
         "the application is not recording this run. Likely causes: the application uses a "
         "different store than the one this run was written to, sampling dropped the "
