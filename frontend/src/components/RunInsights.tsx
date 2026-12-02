@@ -10,6 +10,10 @@ const PAD_L = 48, PAD_R = 52 // the same plot margins as RunChart, so steps line
 const LABELS: Record<string, string> = {
   cpu_pct: 'App CPU %', rss_mb: 'Memory MB', gc_pause_ms: 'GC pause ms/s', pool_checked_out: 'Pool checked out',
   pool_wait_ms: 'Pool wait ms/s', threads: 'Threads',
+  inflight: 'In flight', inflight_max: 'Peak in flight', server_concurrency: 'Server capacity',
+  queue_ms_avg: 'Queue avg ms', queue_ms_max: 'Queue peak ms',
+  db_active_sessions: 'Active DB sessions', db_blocked_sessions: 'Blocked DB sessions',
+  db_wait_ms: 'DB wait ms',
 }
 const ORDER = ['cpu_pct', 'rss_mb', 'pool_checked_out', 'pool_wait_ms', 'gc_pause_ms', 'threads']
 
