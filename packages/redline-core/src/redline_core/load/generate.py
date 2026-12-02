@@ -545,7 +545,7 @@ def to_toml(scenario: Mapping[str, Any]) -> str:
     if "sticky_scope" not in scenario:
         lines.append('# sticky_scope = "worker"   # or "session": choose an identity per session')
     if "max_sessions" not in scenario:
-        lines.append('# max_sessions = 1000   # limit concurrent flows independently of requests')
+        lines.append("# max_sessions = 1000   # limit concurrent flows independently of requests")
     for req in tables.get("requests", []):
         lines += ["", "[[requests]]"]
         for key, value in req.items():
