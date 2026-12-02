@@ -494,3 +494,56 @@ def test_generator_timestamp_requires_calibration_and_proxy_takes_precedence(sto
         recorder.finish_trace(builder, status=200)
     assert samples[0] is None
     assert samples[1:] == pytest.approx([50, 10], abs=0.001)
+
+
+def test_worker_saturation_is_detected_through_a_real_load_run(store):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from redline_core.load import run
+    from redline_core.load.sinks import StoreSink
+
+    recorder = Recorder(Settings(access="local", server_concurrency=2), store=store)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            builder = recorder.start_trace(method="GET", path=self.path, headers=dict(self.headers))
+            time.sleep(0.2)
+            recorder.finish_trace(builder, status=200)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    class TwoWorkerServer(ThreadingHTTPServer):
+        def process_request(self, request, client_address):
+            pool.submit(self.process_request_thread, request, client_address)
+
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        TwoWorkerServer(("127.0.0.1", 0), Handler) as server,
+    ):
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = run(
+                {
+                    "name": "two workers",
+                    "base_url": f"http://127.0.0.1:{server.server_port}",
+                    "requests": [{"path": "/"}],
+                    "profile": {
+                        "stages": [{"rps": 5, "duration_s": 2}, {"rps": 15, "duration_s": 4}]
+                    },
+                },
+                sink=StoreSink(store),
+                workers=1,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert result.status == "done"
+    verdict = rm.limiting_resource(result.summary["resources"], 2)
+    assert verdict["resource"] == "workers"
