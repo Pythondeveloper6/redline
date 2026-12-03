@@ -2415,6 +2415,90 @@ def _cmd_check_findings(args: argparse.Namespace, out: TextIO, err: TextIO) -> i
     return EXIT_FAIL if findings else EXIT_OK
 
 
+def _configure_check_growth(p: argparse.ArgumentParser) -> None:
+    p.add_argument("suite", help="check suite (read-only requests only)")
+    p.add_argument(
+        "--dataset",
+        action="append",
+        nargs=2,
+        required=True,
+        metavar=("ROWS", "URL"),
+        help="dataset size and app base URL (repeat in increasing order)",
+    )
+    store = p.add_mutually_exclusive_group()
+    store.add_argument("--store", metavar="PATH", help="shared Redline store for query counts")
+    store.add_argument("--no-store", action="store_true", help="measure client latency only")
+    p.add_argument(
+        "--allow-linear-latency",
+        action="store_true",
+        help="allow latency to rise in proportion to the row count",
+    )
+    p.add_argument("--json", action="store_true", help="print comparisons as JSON")
+
+
+def _cmd_check_growth(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    import json
+
+    from .check.growth import run_growth
+    from .check.runner import CheckUnreachable
+    from .check.suite import Suite, SuiteError
+
+    store = _CheckStore(args, err)
+    previous_term = _graceful_sigterm()
+    try:
+        if args.store and store.metrics is None:
+            return EXIT_USAGE
+        datasets = []
+        for rows, url in args.dataset:
+            try:
+                datasets.append((int(rows), url))
+            except ValueError:
+                raise SuiteError("expected an integer row count", "--dataset") from None
+        comparisons = run_growth(
+            Suite.from_file(args.suite),
+            datasets,
+            sink=store.sink,
+            server_metrics=store.metrics,
+            redactor=_project_redactor(),
+            allow_linear_latency=args.allow_linear_latency,
+        )
+    except ValueError as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_USAGE
+    except CheckUnreachable as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_UNREACHABLE
+    except RuntimeError as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_FAIL
+    except KeyboardInterrupt:
+        err.write("redline check growth: stopped\n")
+        return EXIT_INTERRUPTED
+    finally:
+        store.close()
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
+
+    if args.json:
+        out.write(json.dumps({"comparisons": comparisons}, indent=2) + "\n")
+    else:
+        for row in comparisons:
+            before, after = row["before"], row["after"]
+            detail = row["note"] or row["reason"]
+            reason = f" ({detail})" if detail else ""
+            before_ms, after_ms = (side["latency_ms"] for side in (before, after))
+            before_queries, after_queries = (side["queries"] for side in (before, after))
+            out.write(
+                f"{row['request']} | {row['from_rows']:,} → {row['to_rows']:,} rows | "
+                f"{row['verdict']}{reason} | latency "
+                f"{fmt_ms(before_ms) if before_ms is not None else 'n/a'} → "
+                f"{fmt_ms(after_ms) if after_ms is not None else 'n/a'} | sampled queries "
+                f"{format(before_queries, ',g') if before_queries is not None else 'n/a'} → "
+                f"{format(after_queries, ',g') if after_queries is not None else 'n/a'}\n"
+            )
+    return EXIT_FAIL if any(r["verdict"] in {"slower", "broken"} for r in comparisons) else EXIT_OK
+
+
 def _cmd_check_show(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     import json
 
@@ -2489,6 +2573,11 @@ CHECK_COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], 
         "alternate requests between two running versions (exit 1 when responses differ)",
         _configure_check_compare_live,
         _cmd_check_compare_live,
+    ),
+    "growth": (
+        "compare request performance as dataset size increases",
+        _configure_check_growth,
+        _cmd_check_growth,
     ),
     "findings": (
         "list findings in a compare report with an agent brief each (exit 1 when any are new)",

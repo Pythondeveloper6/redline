@@ -138,8 +138,8 @@ In the Query Plan drawer, choose **Download EXPLAIN JSON** before a release or d
 change. After capturing the new plan, choose **Compare with baseline** and select the
 earlier export or a baseline created with the CLI. The drawer compares the files in
 your browser and shows the changed operators and indexes next to the current plan.
-Keep one baseline per query and use the same database vendor and representative
-parameters each time you capture it.
+Keep one baseline per query. Use the same vendor, representative parameters and
+plan mode (estimated or ANALYZE) for repeat captures.
 
 ```bash
 redline check plan before-explain.json --out checks/orders.plan.json

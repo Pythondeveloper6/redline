@@ -182,7 +182,7 @@ apply code changes or database indexes automatically.
 | EXPLAIN | Eligible captured read queries, plan findings and index suggestions; executable/actual plans require a separate opt-in |
 | Database/workload view | Cross-recording SQL search, workload index advice with its evidence, catalog evidence and unused-index observations where the database supports them; a SQL Server permission probe that names the exact `GRANT`, an optional separate plan login (`explain_url`) and pasted-plan analysis; raw-SQL N+1 loops rewritten into one batched query |
 | Load testing | CLI scenarios and an opt-in UI builder; open-model offered load as constant, ramp, steps or custom **stages** (spike, soak) with recovery and drift analysis; many **identities**, skewed **data feeds** and **token refresh**; chained **flows** with value extraction, response checks, **think time** and sessions; first-byte timing, held streams and WebSockets; several generator hosts (`redline load agent`); resource metrics and a likely limiting resource; saturation/knee detection and query/endpoint bottlenecks per step; runs registered in a shared PostgreSQL store or over HTTP |
-| Refactor checks | Record a read-only baseline, replay against a changed app, compare response structure, latency/query/N+1 behavior, emit a verdict and CI reports |
+| Refactor checks | Compare read-only requests across releases or dataset sizes. Track latency, queries, response changes and query-plan regressions in CI |
 | Test and CI gates | Pytest query/issue/outbound budgets, SQL-error/session-leak/round-trip assertions; refactor-check JUnit and Markdown results |
 | Static N+1 scan | Template/DRF serializer checks that complement runtime evidence |
 | History and releases | Hourly retained-trace rollups, per-route percentiles and release comparisons with new/resolved issue groups |
@@ -378,6 +378,9 @@ redline check record checks/orders.toml --label before
 # Refactor and restart the application, then:
 redline check compare checks/orders.toml --markdown report.md --junit report.xml
 ```
+
+Use [`redline check growth`](docs/refactor-check.md#data-growth-checks) to run a suite at increasing dataset sizes.
+Use [`redline check plan`](docs/explain.md#track-query-plan-changes) to compare EXPLAIN plans across releases.
 
 Set the correct `--store` and target base URL for the application you are testing. When the
 generator runs on another host, write to the shared PostgreSQL store with `--store-url`, or

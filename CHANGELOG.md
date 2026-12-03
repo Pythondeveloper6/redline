@@ -11,6 +11,13 @@ version is below `1.0` the public API may change between minor versions.
 ## Unreleased
 ### Added
 
+- `redline check growth` measures a read-only suite across datasets of increasing size and
+  compares adjacent sizes. A shared SQLite store adds sampled query counts. The Checks page
+  opens the JSON report. Use `--allow-linear-latency` for endpoints expected to scale with row count.
+- `redline check plan` saves and compares query-plan baselines across releases and database
+  changes. Download EXPLAIN JSON or compare a saved plan directly from the Explain drawer.
+  Thanks to Davidamgad2 for both check features.
+
 - The SQL Server Compose suite now checks estimated and actual ODBC plans, SHOWPLAN
   permissions, a separate plan login, and unused indexes. Estimated parameterized ODBC
   plans compile with typed local variables without embedding bind values.

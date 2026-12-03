@@ -129,7 +129,12 @@ redline check comment REPORT            post a report as the sticky PR comment (
 redline check verify  REPORT --kind K   is a finding gone, still_present or inconclusive? (exit 0 only when gone)
 redline check findings REPORT [--new-only]  list findings, with an agent brief each (exit 1 when any are new)
 redline check compare-live SUITE --old URL --new URL  alternate requests between two running versions
+redline check growth SUITE --dataset ROWS URL --dataset ROWS URL  compare across data sizes
+redline check plan EXPLAIN.json --out FILE  save a query-plan baseline
+redline check plan EXPLAIN.json --baseline FILE  compare against a query-plan baseline
 ```
+
+See [data-growth checks](refactor-check.md#data-growth-checks) and [query-plan baselines](explain.md#track-query-plan-changes) for examples.
 
 `SUITE` is a `.toml` or `.json` [suite file](refactor-check.md#the-suite-file).
 

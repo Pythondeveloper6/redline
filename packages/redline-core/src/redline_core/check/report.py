@@ -111,12 +111,15 @@ def _queries(server: Mapping[str, Any] | None) -> float | None:
     return float(q) if isinstance(q, (int, float)) and not isinstance(q, bool) else None
 
 
-def _perf(
+def compare_performance(
     req: CheckRequest,
     before: Mapping[str, Any] | None,
     after: Mapping[str, Any],
     th: Thresholds,
+    *,
+    latency_scale: float = 1.0,
 ) -> dict[str, Any]:
+    """Compare latency samples and median query counts for one request."""
     out: dict[str, Any] = {
         "verdict": "n/a",
         "before": _perf_side(before),
@@ -140,10 +143,10 @@ def _perf(
     if not b or not a or not b["samples_ms"] or not a["samples_ms"]:
         out["note"] = "no timed samples"
         return out
-    bm, am = float(b["median"]), float(a["median"])
+    bm, am = float(b["median"]), float(a["median"]) / latency_scale
     change_ms = am - bm
     change_pct = change_ms / bm * 100.0 if bm > 0 else None
-    _, p = mann_whitney_u(b["samples_ms"], a["samples_ms"])
+    _, p = mann_whitney_u(b["samples_ms"], [sample / latency_scale for sample in a["samples_ms"]])
     out["change_ms"] = round(change_ms, 3)
     out["change_pct"] = None if change_pct is None else round(change_pct, 2)
     out["p_value"] = p
@@ -314,7 +317,7 @@ def compare_request(
         "volatile": after.get("volatile") or [],
         "volatile_headers": after.get("volatile_headers") or [],
     }
-    perf = _perf(req, before, after, thresholds)
+    perf = compare_performance(req, before, after, thresholds)
     server = _server(before, after)
     response = _response(req, before, after, run_volatile)
     if before is not None and response["verdict"] == "broken":
