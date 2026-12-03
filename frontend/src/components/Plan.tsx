@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../api'
 import { ms } from '../lib/format'
 import { isReadOnly } from '../lib/meta'
 import type { ExplainResult, Meta, PlanNode, Span } from '../types'
+import PlanFiles from './PlanFiles'
 import { CopyButton, Drawer, Pill, Sev, Spinner, Sql, ErrorBox, sevTone, Icon, I } from './ui'
-import { useEffect } from 'react'
 
 const FLAG_LABEL: Record<string, string> = { seq_scan: 'seq scan', large_table: 'large table', sort: 'sort', disk_sort: 'spills to disk', missing_index: 'missing index' }
 
@@ -40,6 +40,7 @@ export function ExplainDrawer({ traceId, span, onClose }: { traceId: string; spa
   const [loading, setLoading] = useState(false)
   const [showRaw, setShowRaw] = useState(false)
   const [meta, setMeta] = useState<Meta | null>(null)
+  const request = useRef(0)
   const readOnly = isReadOnly(meta)
   useEffect(() => { api.meta().then(setMeta, () => {}) }, [])
   // Unknown (meta not loaded) counts as enabled; the API still enforces it with a 403.
@@ -50,10 +51,26 @@ export function ExplainDrawer({ traceId, span, onClose }: { traceId: string; spa
 
   const run = async (analyze: boolean) => {
     if (!span) return
+    const id = ++request.current
     setLoading(true); setErr(null)
-    try { setRes(await api.explain(traceId, span.id, analyze)) } catch (e) { setErr(e as Error); if (!analyze) setRes(null) } finally { setLoading(false) }
+    try {
+      const result = await api.explain(traceId, span.id, analyze)
+      if (request.current === id) setRes(result)
+    } catch (e) {
+      if (request.current === id) {
+        setErr(e as Error)
+        if (!analyze) setRes(null)
+      }
+    } finally {
+      if (request.current === id) setLoading(false)
+    }
   }
-  useEffect(() => { setRes(null); setErr(null); setShowRaw(false); if (span) void run(false) }, [span?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setRes(null); setErr(null); setShowRaw(false)
+    if (span) void run(false)
+    else setLoading(false)
+    return () => { request.current++ }
+  }, [traceId, span?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const disabled = err instanceof ApiError && err.code === 'analyze_disabled'
   return (
@@ -67,12 +84,11 @@ export function ExplainDrawer({ traceId, span, onClose }: { traceId: string; spa
           <div className="text-muted">ANALYZE actually runs the query, so Redline only allows it when you set <code>explain_analyze</code> to true. The estimated plan below is still available.</div>
         </div>
       )}
-      {res && (
+      {res && span && (
         <>
-          <div className="flex items-center gap-2">
-            <div className="text-[12px] font-semibold flex-1">Plan</div>
+          <PlanFiles key={`${traceId}:${span.id}:${res.analyzed}`} result={res} spanId={span.id}>
             {!res.analyzed && !readOnly && <button className="btn" onClick={() => run(true)} disabled={loading || analyzeOff} title={analyzeOff ? analyzeHint : 'Runs the query for real to get actual timings'}>Run with ANALYZE</button>}
-          </div>
+          </PlanFiles>
           <div className="card p-3"><Node n={res.tree} depth={0} maxCost={maxOf(res.tree)} /></div>
           {res.statistics?.logical_reads && <div className="card p-3"><h3 className="font-semibold">Logical reads</h3><pre className="overflow-x-auto">{JSON.stringify(res.statistics.logical_reads, null, 2)}</pre><p className="text-muted">{res.statistics.note}</p></div>}
           {res.findings.length > 0 && (

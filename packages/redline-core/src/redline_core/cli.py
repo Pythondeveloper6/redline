@@ -2437,8 +2437,37 @@ def _cmd_check_show(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return report.exit_code() if args.fail_on is not None else EXIT_OK
 
 
+def _configure_check_plan(p: argparse.ArgumentParser) -> None:
+    p.add_argument("current", metavar="EXPLAIN.json", help="Redline EXPLAIN response JSON")
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", metavar="FILE", help="write a query-plan baseline")
+    action.add_argument("--baseline", metavar="FILE", help="compare against a saved baseline")
+
+
+def _cmd_check_plan(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from .check.baseline import write_json_file
+    from .check.plan import compare_plans, read_plan
+
+    try:
+        current = read_plan(args.current)
+        if args.out:
+            write_json_file(args.out, current)
+            out.write(f"wrote query-plan baseline {args.out}\n")
+            return EXIT_OK
+        changes = compare_plans(read_plan(args.baseline, baseline=True), current)
+    except (OSError, ValueError) as exc:
+        err.write(f"redline check plan: {exc}\n")
+        return EXIT_USAGE
+    if changes:
+        out.write("query plan changed\n" + "\n".join(changes) + "\n")
+        return EXIT_FAIL
+    out.write("query plan unchanged\n")
+    return EXIT_OK
+
+
 CHECK_COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], Any]] = {
     "record": ("run a suite and write a baseline", _configure_check_record, _cmd_check_record),
+    "plan": ("save or compare a query-plan baseline", _configure_check_plan, _cmd_check_plan),
     "compare": (
         "run a suite again and compare it with a baseline (exit 1 on --fail-on verdicts, "
         "2 usage/suite error, 3 app unreachable)",
