@@ -62,7 +62,9 @@ def _cursor_target(self: Any, args: Any, kwargs: Any) -> str | None:
 
 
 def _command_cursor_target(self: Any, args: Any, kwargs: Any) -> str | None:
-    return _collection_name(getattr(self, "_collection", None), args, kwargs)
+    return getattr(self, "_redline_target", None) or _collection_name(
+        getattr(self, "_collection", None), args, kwargs
+    )
 
 
 def _command_cursor_op(self: Any, args: Any, kwargs: Any) -> str:
@@ -76,6 +78,7 @@ def _tag_cursor(op: str, command_cursor: type) -> Any:
     def tag(self: Any, args: Any, kwargs: Any, result: Any) -> None:
         if isinstance(result, command_cursor):
             result._redline_op = op
+            result._redline_target = _collection_name(self, args, kwargs)
 
     return tag
 
@@ -129,15 +132,20 @@ def instrument_pymongo() -> bool:
         )
     else:
         _missing.append("Cursor._refresh")
-    if hasattr(CommandCursor, "_send_message"):
+    send_method = "_send_message"
+    if not hasattr(CommandCursor, send_method):
+        send_method = "_CommandCursor__send_message"  # PyMongo 4.6
+    if hasattr(CommandCursor, send_method):
         # one getMore round trip per span; _refresh can return without one, so wrap the send
-        _originals["command_cursor._send_message"] = instrument_client_method(
+        _originals[f"command_cursor.{send_method}"] = instrument_client_method(
             CommandCursor,
-            "_send_message",
+            send_method,
             client="mongodb",
             operation=_command_cursor_op,
             target=_command_cursor_target,
         )
+    else:
+        _missing.append("CommandCursor._send_message")
     if hasattr(Database, "command"):
         _originals["database.command"] = instrument_client_method(
             Database,

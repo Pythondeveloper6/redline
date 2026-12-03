@@ -190,3 +190,37 @@ def test_removed_real_client_method_is_reported_as_partial(monkeypatch):
         finally:
             integration.uninstrument_pika()
             integration._missing.clear()
+
+
+def test_aggregation_records_initial_and_subsequent_batches(tracer):
+    pymongo = pytest.importorskip("pymongo")
+    mockupdb = pytest.importorskip("mockupdb")
+    from redline_core.contrib import pymongo as integration
+
+    server = mockupdb.MockupDB(auto_ismaster=True, max_wire_version=17)
+    server.run()
+    server.autoresponds(
+        mockupdb.OpMsg("aggregate", "orders"),
+        cursor={"id": 42, "ns": "shop.orders", "firstBatch": [{"id": 1}]},
+    )
+    server.autoresponds(
+        mockupdb.OpMsg("getMore", 42),
+        cursor={"id": 0, "ns": "shop.orders", "nextBatch": [{"id": 2}]},
+    )
+    integration.instrument_pymongo()
+    try:
+        with pymongo.MongoClient(
+            server.uri, serverSelectionTimeoutMS=2000, socketTimeoutMS=2000
+        ) as client:
+            builder = tracer.start()
+            assert list(client.shop.orders.aggregate([])) == [{"id": 1}, {"id": 2}]
+            spans = tracer.finish(builder)
+    finally:
+        integration.uninstrument_pymongo()
+        server.stop()
+
+    assert [
+        (span.data["op"], span.data["target"])
+        for span in spans
+        if span.data.get("client") == "mongodb"
+    ] == [("aggregate", "shop.orders"), ("aggregate", "shop.orders")]

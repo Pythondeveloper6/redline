@@ -420,14 +420,14 @@ jobs:
           python-version: "3.11"
       - if: matrix.versions == 'minimum'
         run: >-
-          uv run --no-project --with pytest
+          uv run --no-project --with pytest --with mockupdb
           --with 'pymongo==4.6.0' --with 'kafka-python==2.0.2' --with 'pika==1.3.0'
           --with 'google-cloud-storage==2.10.0' --with 'azure-storage-blob==12.19.0'
           env PYTHONPATH=packages/redline-core/src
           pytest packages/redline-core/tests/contrib/test_integration_contracts.py
       - if: matrix.versions == 'latest'
         run: >-
-          uv run --no-project --with pytest
+          uv run --no-project --with pytest --with mockupdb
           --with 'pymongo>=4.6,<5' --with 'kafka-python>=2.0.2,<3' --with 'pika>=1.3,<2'
           --with 'google-cloud-storage>=2.10,<4' --with 'azure-storage-blob>=12.19,<13'
           env PYTHONPATH=packages/redline-core/src
