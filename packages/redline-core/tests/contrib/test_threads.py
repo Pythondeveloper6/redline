@@ -135,7 +135,7 @@ def test_threads_named_redline_are_left_alone(tracer):
     assert seen == [None]
 
 
-def test_work_that_outlives_the_request_is_dropped_not_misattributed(tracer):
+def test_work_that_outlives_the_request_is_not_added_to_it(tracer):
     assert instrument_threads()
     gate, done = threading.Event(), threading.Event()
 
@@ -180,3 +180,204 @@ def test_concurrent_span_recording_is_thread_safe(tracer):
     spans = tracer.finish(builder)
     assert len(spans) == per_thread * workers
     assert len({s.id for s in spans}) == len(spans)
+
+
+# ---------------------------------------------------------------- work that outlives the request
+@pytest.fixture
+def late_store(tmp_path):
+    from redline_core.storage import SQLiteStore
+
+    s = SQLiteStore(str(tmp_path / "late.db"), background=False)
+    yield s
+    s.close()
+
+
+def _late_recorder(store, **overrides):
+    from redline_core.conf import Settings
+    from redline_core.recorder import Recorder
+
+    return Recorder(Settings(sample_rate=1.0, **overrides), store)
+
+
+def _request_that_starts_late_work(rec, name="late-1", daemon=False):
+    """A request starts a thread; the response goes out first, then the thread records a span."""
+    gate, done = threading.Event(), threading.Event()
+
+    def late():
+        gate.wait(5)
+        record_span("custom", "after-response", 0.0, 0.001, capture_callsite=False)
+        done.set()
+
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        t = threading.Thread(target=late, name=name, daemon=daemon)
+        t.start()
+    parent = rec.last_trace
+    gate.set()
+    assert done.wait(5)
+    t.join()
+    return parent
+
+
+def _jobs(store, route):
+    return [item for item in store.list(limit=50).items if item["route"] == route]
+
+
+def test_late_work_becomes_a_linked_job(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec)
+    (job,) = _jobs(late_store, "thread:late-1")
+    assert job["method"] == "TASK"
+    assert job["tags"]["parent_trace_id"] == parent.id
+    stored = late_store.get(job["id"])
+    assert [s.name for s in stored.spans] == ["after-response"]
+
+
+def test_request_is_tagged_when_work_continues(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec)
+    stored = late_store.get(parent.id)
+    assert stored is not None and stored.tags["late_thread_work"] == "1"
+
+
+def test_late_job_is_capped(late_store):
+    # a cap of zero: late work is dropped (the request is still tagged)
+    rec = _late_recorder(late_store, late_thread_job_max_s=0.0)
+    parent = _request_that_starts_late_work(rec)
+    assert _jobs(late_store, "thread:late-1") == []
+    assert late_store.get(parent.id).tags["late_thread_work"] == "1"
+    # with the default cap the same work becomes a job
+    rec = _late_recorder(late_store)
+    _request_that_starts_late_work(rec, name="late-2")
+    assert len(_jobs(late_store, "thread:late-2")) == 1
+
+
+def test_running_job_is_stored_at_the_cap(late_store, monkeypatch):
+    from redline_core import run_metrics
+
+    rec = _late_recorder(late_store, late_thread_job_max_s=0.3)
+    gate, first, stored, release = (threading.Event() for _ in range(4))
+    original = late_store.save
+
+    def save(trace, *args, **kwargs):
+        result = original(trace, *args, **kwargs)
+        if trace.method == "TASK":
+            stored.set()
+        return result
+
+    monkeypatch.setattr(late_store, "save", save)
+    initial = run_metrics._take_inflight()[0]
+
+    def late():
+        gate.wait(5)
+        _work("before-cap")
+        first.set()
+        release.wait(5)
+        _work("after-cap")
+
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        thread = threading.Thread(target=late, name="capped")
+        thread.start()
+    try:
+        gate.set()
+        assert first.wait(5)
+        assert stored.wait(2)
+        assert thread.is_alive()
+        assert run_metrics._take_inflight()[0] == initial
+    finally:
+        release.set()
+        thread.join(5)
+
+    (job,) = _jobs(late_store, "thread:capped")
+    assert job["tags"]["late_thread_truncated"] == "1"
+    assert [s.name for s in late_store.get(job["id"]).spans] == ["before-cap"]
+
+
+def test_cancelled_future_is_not_counted_as_late_work(late_store):
+    rec = _late_recorder(late_store)
+    release = threading.Event()
+    assert instrument_threads()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(release.wait, 5)
+        try:
+            with rec.recording(method="GET", path="/orders"):
+                queued = pool.submit(_work, "cancelled")
+                assert queued.cancel()
+            assert "late_thread_work" not in rec.last_trace.tags
+        finally:
+            release.set()
+
+
+def test_anyio_worker_lifetime_is_not_counted_as_thread_work(late_store):
+    anyio = pytest.importorskip("anyio")
+    rec = _late_recorder(late_store)
+    assert instrument_threads()
+
+    async def main():
+        with rec.recording(method="GET", path="/orders"):
+            await anyio.to_thread.run_sync(_work, "from-anyio")
+        assert "late_thread_work" not in rec.last_trace.tags
+        (work,) = rec.last_trace.spans
+        assert work.name == "from-anyio"
+        assert work.data["thread"]
+
+    asyncio.run(main())
+
+
+def test_real_sql_after_response_starts_a_late_job(late_store):
+    import sqlite3
+    from contextlib import closing
+
+    from redline_core.contrib.dbapi import instrument_dbapi, uninstrument_dbapi
+
+    rec = _late_recorder(late_store)
+    gate = threading.Event()
+
+    def query():
+        gate.wait(5)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("SELECT 1").fetchone()
+
+    assert instrument_dbapi(sqlite3)
+    assert instrument_threads()
+    try:
+        with rec.recording(method="GET", path="/orders"):
+            thread = threading.Thread(target=query, name="sql-after-response")
+            thread.start()
+        gate.set()
+        thread.join(5)
+    finally:
+        uninstrument_dbapi(sqlite3)
+
+    (job,) = _jobs(late_store, "thread:sql-after-response")
+    assert [s.kind for s in late_store.get(job["id"]).spans] == ["sql"]
+
+
+def test_late_jobs_can_be_switched_off(late_store):
+    rec = _late_recorder(late_store, late_thread_jobs=False)
+    _request_that_starts_late_work(rec)
+    assert _jobs(late_store, "thread:late-1") == []
+
+
+def test_lazily_created_thread_pool_does_not_tag_the_request(late_store):
+    from multiprocessing.pool import ThreadPool
+
+    rec = _late_recorder(late_store)
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        pool = ThreadPool(2)
+        assert pool.apply(_work, ("in-pool",))
+    try:
+        assert "late_thread_work" not in rec.last_trace.tags
+        assert [s.name for s in rec.last_trace.spans] == ["in-pool"]
+    finally:
+        pool.close()
+        pool.join()
+
+
+def test_daemon_fire_and_forget_still_becomes_a_linked_job(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec, name="late-daemon", daemon=True)
+    (job,) = _jobs(late_store, "thread:late-daemon")
+    assert job["tags"]["parent_trace_id"] == parent.id

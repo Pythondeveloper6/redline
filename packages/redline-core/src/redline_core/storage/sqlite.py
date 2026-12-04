@@ -261,6 +261,7 @@ _RUN_TAG_GRACE_S = 60.0
 DEAD_RUN_MESSAGE = "the load process exited unexpectedly"
 #: Tags set from ``X-Redline-Check`` (validated by the writer).
 _CHECK_TAGS = ("check_run_id", "check_req", "check_n")
+_RUN_HEADER_TAGS = ("run_id", "step", "rec", "identity", "flow", "page", "fstep")
 
 
 #: Tables holding one or more rows per trace, deleted with it.
@@ -474,35 +475,37 @@ class SQLStore(CheckStoreMixin):
             "writer_alive": alive,
         }
 
-    def _enqueue(self, item: Any) -> None:
+    def _enqueue(self, item: Any) -> bool:
         with self._admission_lock:
             if self._closed:
                 self._drop("closed")
-                return
+                return False
             try:
                 self._ensure_writer().put_nowait(item)
             except queue.Full:
                 self._drop("queue_full")
+                return False
             except Exception:
                 self._drop("enqueue_failure")
                 raise
+            return True
 
     # writing ---------------------------------------------------------------
-    def save(self, trace: Trace) -> None:
-        """Enqueue ``trace`` (never blocks); dropped and counted when the queue is full."""
+    def save(self, trace: Trace) -> bool:
+        """Save the trace or enqueue it without waiting. Return false if admission failed."""
         self._check_pid()
         if self.background:
-            self._enqueue(trace)
-        else:
-            with self._admission_lock:
-                if self._closed:
-                    self._drop("closed")
-                    return
-                try:
-                    self._write([trace])
-                except Exception as exc:
-                    self._drop("write_failure", error=exc)
-                    raise
+            return self._enqueue(trace)
+        with self._admission_lock:
+            if self._closed:
+                self._drop("closed")
+                return False
+            try:
+                self._write([trace])
+            except Exception as exc:
+                self._drop("write_failure", error=exc)
+                raise
+            return True
 
     @property
     def dropped_by_reason(self) -> dict[str, int]:
@@ -637,9 +640,10 @@ class SQLStore(CheckStoreMixin):
         return run_id in self._known_runs()
 
     def _check_run_tags(self, traces: list[Trace]) -> list[Trace]:
-        """Drop ``run_id``/``step`` tags (from ``X-Redline-Run``, which any client can send)
-        unless the run exists in this store and is running (or just ended): a made-up
-        header cannot attach traffic to a load run, or invent one."""
+        """Drop the ``X-Redline-Run`` tags (``run_id``, ``step``, ``rec``, ``identity``,
+        ``flow``, ``page``, ``fstep``; any client can send the header) unless the run exists
+        in this store and is running (or just ended): a made-up header cannot attach traffic
+        to a load run, or invent one."""
         if not any("run_id" in t.tags for t in traces):
             return traces
         known = self._known_runs()
@@ -648,7 +652,7 @@ class SQLStore(CheckStoreMixin):
             if "run_id" in t.tags and t.tags["run_id"] not in known:
                 if t.tags.get("sampled_by") == "run":
                     continue  # kept only because of the tag; a made-up run forces nothing
-                tags = {k: v for k, v in t.tags.items() if k not in ("run_id", "step")}
+                tags = {k: v for k, v in t.tags.items() if k not in _RUN_HEADER_TAGS}
                 t = dataclasses.replace(t, tags=tags)
             out.append(t)
         return out
@@ -660,9 +664,10 @@ class SQLStore(CheckStoreMixin):
         A trace the sampler would have dropped and kept only because it carried a check tag
         (``sampled_by == "check"``) is dropped altogether when the tag is not valid, so a
         made-up header cannot force anything into the store."""
-        if not any("check_run_id" in t.tags for t in traces):
+        run_ids = {t.tags["check_run_id"] for t in traces if "check_run_id" in t.tags}
+        if not run_ids:
             return traces
-        known = self.known_check_runs()
+        known = self.known_check_runs(run_ids)
         out = []
         for t in traces:
             if "check_run_id" in t.tags and t.tags["check_run_id"] not in known:
@@ -1807,6 +1812,14 @@ class SQLStore(CheckStoreMixin):
             )
         )
         tag_params: tuple[Any, ...] = (run_id, identity) if identity else (run_id,)
+        # the recorder's sampling of the run: each budget-kept trace stands for `ratio` requests
+        ratios = self._sampling_ratios(run_id)
+        budgeted = self._budgeted_traces(run_id) if any(ratios.values()) else set()
+
+        def weight(step: int, trace_id: str) -> float:
+            ratio = ratios.get(step)
+            return ratio if ratio and trace_id in budgeted else 1.0
+
         # key -> step -> [count, total_ms, per-request means, sample trace]
         acc: dict[tuple[str, str], dict[int, builtins.list[Any]]] = defaultdict(dict)
         labels: dict[tuple[str, str], str] = {}
@@ -1820,7 +1833,8 @@ class SQLStore(CheckStoreMixin):
                 continue
             key = ("sql", r[1])
             labels[key] = r[2]
-            _add_sample(acc[key], step, int(r[3]), float(r[4]), r[5])
+            w = weight(step, r[5])
+            _add_sample(acc[key], step, int(r[3]) * w, float(r[4]) * w, r[5])
         for r in self._query(
             "SELECT s.value, t.method, coalesce(t.route, t.path), t.duration_ms, t.id "
             + tagged.format(join="JOIN traces t ON t.id = r.trace_id"),
@@ -1831,7 +1845,8 @@ class SQLStore(CheckStoreMixin):
                 continue
             key = ("route", f"{r[1]} {r[2]}")
             labels[key] = key[1]
-            _add_sample(acc[key], step, 1, float(r[3]), r[4])
+            w = weight(step, r[4])
+            _add_sample(acc[key], step, w, float(r[3]) * w, r[4])
         other = ("other", "uncovered")
         for r in self._query(
             "SELECT s.value, t.duration_ms, t.body, t.id "
@@ -1842,7 +1857,8 @@ class SQLStore(CheckStoreMixin):
             step = _int_or_none(r[0])
             gap = _uncovered_from_body(r[2], float(r[1]))
             if step is not None and gap is not None:
-                _add_sample(acc[other], step, 1, gap, r[3])
+                w = weight(step, r[3])
+                _add_sample(acc[other], step, w, gap * w, r[3])
         if other in acc and not any(g[1] > 0 for g in acc[other].values()):
             del acc[other]  # every request was fully covered: no row
         labels[other] = "Other (time not covered by any span)"
@@ -1863,7 +1879,9 @@ class SQLStore(CheckStoreMixin):
                         "step": step,
                         "mean_ms": round(total / count, 3) if count else 0.0,
                         "p95_ms": round(percentile(sorted(means), 95), 3),
-                        "count": count,
+                        "count": round(count),
+                        # None: the recorder kept nothing this step (or reported nothing)
+                        "sampling_ratio": ratios.get(step),
                     }
                 )
             first, last = per_step[0]["mean_ms"], per_step[-1]["mean_ms"]
@@ -1887,6 +1905,27 @@ class SQLStore(CheckStoreMixin):
                 cs = self._callsite_for(sample, fp)
                 item["callsite"] = cs.to_dict() if cs else None
         return Bottlenecks(steps=steps, items=items)
+
+    def _sampling_ratios(self, run_id: str) -> dict[int, float | None]:
+        """Per step, ``seen / kept`` of the recorder's run budget (``None``: nothing kept)."""
+        totals: dict[int, list[int]] = defaultdict(lambda: [0, 0])
+        for sample in self.run_metric_samples(run_id):
+            if "rec_seen" in sample:
+                totals[int(sample["step"])][0] += int(sample["rec_seen"])
+                totals[int(sample["step"])][1] += int(sample.get("rec_kept", 0))
+        return {
+            step: round(seen / kept, 6) if kept else None for step, (seen, kept) in totals.items()
+        }
+
+    def _budgeted_traces(self, run_id: str) -> set[str]:
+        """The tagged traces the run budget kept (``sampled_by = run``)."""
+        rows = self._query(
+            "SELECT r.trace_id FROM trace_tags r JOIN trace_tags s "
+            "ON s.trace_id = r.trace_id AND s.key = 'sampled_by' "
+            "WHERE r.key = 'run_id' AND r.value = ? AND s.value = 'run'",
+            (run_id,),
+        )
+        return {str(r[0]) for r in rows}
 
     def _callsite_for(self, trace_id: str, fp_key: str) -> Callsite | None:
         trace = self.get(trace_id, include_profile=False)

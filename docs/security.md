@@ -226,7 +226,8 @@ could make you profile and store their requests at will. The login cookie is sco
 the mount, so the browser never sends it to application URLs. With `access = "framework"` (a
 hook that only runs inside Redline's own routes) only debug mode honours them. The
 `production` preset turns profiling off. `X-Redline-Run` (the load tester's header) and `X-Redline-Check` (the refactor check's) tag a
-trace only when that run exists in the store and is running (a check also for a minute after it ends).
+trace only when that run exists in the store and is running (a check also for a minute after it ends);
+for any other run id every tag the header carries (`step`, `rec`, `identity`, `flow`, `page`, `fstep`) is dropped.
 
 ### DNS rebinding
 
@@ -319,7 +320,8 @@ only the identity name reaches the app (as the `identity` trace tag) and the run
 `redline load agent` is a service that generates load for whoever holds its token, so treat
 the token like a deploy key. It refuses to start without one, listens on `127.0.0.1` by
 default, supports TLS (`--cert`/`--key`) and target allow-lists (`--allow-target`), blocks
-link-local and cloud-metadata targets, never runs a token command or Python callable, and
+link-local and cloud-metadata targets, accepts only paths that start with a single `/` (for
+requests, flow steps and the token request), never runs a token command or Python callable, and
 reads no files (identities and data rows are sent inline). The scenario it receives includes
 credentials, so use TLS or a private network between controller and agents.
 

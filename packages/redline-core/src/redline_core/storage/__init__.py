@@ -39,7 +39,12 @@ def store_from_settings(settings: Any, **kwargs: Any) -> Any:
     url = getattr(settings, "storage_url", None)
     if not url:
         return SQLiteStore.from_settings(settings, **kwargs)
-    primary = PostgresStore.from_settings(settings, **kwargs)
+    if isinstance(url, str) and url.strip().lower().startswith(("postgresql://", "postgres://")):
+        primary = PostgresStore.from_settings(settings, **kwargs)
+    else:  # a third-party backend registered under the URL's scheme
+        from .registry import open_store
+
+        primary = open_store(url, settings)
     if settings.extra_stores:
         from .multiple import MultipleStores
 

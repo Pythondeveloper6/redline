@@ -72,6 +72,7 @@ CHECK_RUN_STATUSES = ("running", "done", "failed", "stopped")
 CHECK_RETENTION_PER_SUITE = 50
 #: ``X-Redline-Check`` tags are kept for check runs that ended at most this long ago.
 CHECK_TAG_GRACE_S = 60.0
+CHECK_CACHE_MISS_INTERVAL_S = 0.1
 DEAD_CHECK_MESSAGE = "the check process exited unexpectedly"
 #: Keys of a run row (``check_runs`` columns as the API shows them).
 _INFO_KEYS = ("base_url", "release", "baseline", "source")
@@ -451,12 +452,23 @@ class CheckStoreMixin:
         return rid
 
     # tags, retention, reaping -----------------------------------------------------
-    def known_check_runs(self) -> set[str]:
-        """Ids of check runs that are running or ended less than a minute ago (re-read at
-        most once a second; the writer thread's ``X-Redline-Check`` rule)."""
+    def known_check_runs(self, required: set[str] | None = None) -> set[str]:
+        """Ids of active and recently ended checks, with a one-second cache.
+
+        Allow an early refresh for checks registered by another connection. Bound the
+        refresh rate because request tags are untrusted.
+        """
         now = time.monotonic()
         cached = self._check_cache
-        if cached is not None and now - cached[0] < 1.0:
+        if (
+            cached is not None
+            and now - cached[0] < 1.0
+            and (
+                now - cached[0] < CHECK_CACHE_MISS_INTERVAL_S
+                or not required
+                or required <= cached[1]
+            )
+        ):
             return cached[1]
         try:
             rows = self._query(

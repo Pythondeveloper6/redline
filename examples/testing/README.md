@@ -66,9 +66,9 @@ docker compose -f examples/compose.yaml logs --tail=100 mssql mysql postgres red
 docker compose -f examples/compose.yaml down --volumes --remove-orphans
 ```
 
-The full job also runs in the existing CI workflow, **only on pushes to main**. It does
-not add a PR/manual trigger or publish packages. Running this command before merging
-provides local evidence; a successful main CI run is still required before publication.
+The CI workflow runs the full job on native Linux amd64. For a release branch, use the
+CI workflow’s manual dispatch or run the Compose suite locally. Publication requires
+a successful CI run triggered by a push to `main`.
 
 ## Browse the test projects
 

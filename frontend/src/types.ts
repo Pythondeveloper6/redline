@@ -5,7 +5,7 @@ export interface Callsite { file: string; line: number; function: string; code: 
 export interface Span {
   id: string; parent_id: string | null; kind: SpanKind; name: string
   start_ms: number; duration_ms: number; callsite: Callsite | null
-  data: Record<string, any>
+  data: Record<string, any> & { thread?: string }
 }
 export interface Suggestion {
   summary: string; code: string | null; diff: string | null
@@ -156,6 +156,8 @@ export interface RunSummary {
   knee_step: number | null; max_ok_rps: number | null; verdict: string | null; verdict_detail?: string | null; knee_reason?: string | null
   sent?: number; ok?: number; errors?: number; dropped?: number; error_rate?: number; p50_ms?: number; p95_ms?: number; p99_ms?: number; max_ms?: number
   ttfb_p50_ms?: number; ttfb_p95_ms?: number
+  /** 'request' from per-request latency on; absent on runs recorded before it */
+  latency_unit?: string
   limiting_resource?: LimitingResource; resources?: StepMetrics[]
   recovery?: RecoveryInfo[]; drift?: DriftInfo[]; drift_verdict?: string
   flows?: Record<string, FlowStats>; identities?: { count: number; requests: number; by_name?: Record<string, number>; min?: number; max?: number }
@@ -163,7 +165,11 @@ export interface RunSummary {
   generator?: { max_cpu_pct: number; limited_steps: number[] }; metric_source_errors?: string[]
 }
 export interface MetricStat { avg: number; max: number }
-export interface StepMetrics { step: number; samples: number; workers: number; metrics: Record<string, MetricStat> }
+export interface StepMetrics {
+  step: number; samples: number; workers: number; metrics: Record<string, MetricStat>
+  /** What the recorder did in the step (only when the app reported it; see `lib/recording.ts`). */
+  recording?: { seen: number; kept: number; dropped: number; ms_per_request: number | null; ratio: number | null }
+}
 export interface LimitingResource { resource: string; step: number; detail: string; note?: string }
 export interface RunMetrics { id: string; steps: StepMetrics[]; limiting_resource: LimitingResource | null }
 export interface RecoveryInfo { step: number; target_rps: number; baseline_step: number; baseline_p95_ms: number; peak_p95_ms: number; recovered_after_s: number | null; seconds_observed: number }

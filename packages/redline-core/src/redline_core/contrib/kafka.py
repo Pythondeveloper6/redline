@@ -12,10 +12,13 @@ from __future__ import annotations
 from typing import Any
 
 from redline_core.extending import instrument_client_method, payload_size
+from redline_core.integration_status import warn_missing_targets
 
 __all__ = ["instrument_kafka", "uninstrument_kafka"]
 
 _originals: dict[str, Any] = {}
+#: Names this integration lists that the installed library does not have (reported as partial).
+_missing: list[str] = []
 
 
 def _topic(self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -34,14 +37,19 @@ def instrument_kafka() -> bool:
         from kafka import KafkaProducer
     except ImportError:
         return False
-    _originals["send"] = instrument_client_method(
-        KafkaProducer,
-        "send",
-        client="kafka",
-        operation="publish",
-        target=_topic,
-        payload_bytes=_value_bytes,
-    )
+    _missing.clear()
+    try:
+        _originals["send"] = instrument_client_method(
+            KafkaProducer,
+            "send",
+            client="kafka",
+            operation="publish",
+            target=_topic,
+            payload_bytes=_value_bytes,
+        )
+    except AttributeError:
+        _missing.append("KafkaProducer.send")
+    warn_missing_targets("kafka", _missing)
     return True
 
 
@@ -50,3 +58,4 @@ def uninstrument_kafka() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()

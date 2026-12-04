@@ -190,3 +190,31 @@ def test_uninstrument_restores_original(monkeypatch):
     assert sync_cls.create is not original
     mod.uninstrument_anthropic()
     assert sync_cls.create is original
+
+
+@pytest.mark.parametrize(
+    ("name", "module", "missing_cls"),
+    [
+        ("anthropic", "anthropic.resources.messages", "AsyncMessages"),
+        ("openai", "openai.resources.chat.completions", "AsyncCompletions"),
+    ],
+)
+def test_missing_sdk_class_is_reported_as_partial(monkeypatch, caplog, name, module, missing_cls):
+    import importlib
+
+    from redline_core.integration_status import integration_status
+
+    make_fake(monkeypatch, name)
+    monkeypatch.delattr(sys.modules[module], missing_cls)
+    mod = importlib.import_module(f"redline_core.contrib.{name}")
+    uninst = getattr(mod, f"uninstrument_{name}")
+    uninst()
+    try:
+        with caplog.at_level("WARNING", logger="redline"):
+            assert getattr(mod, f"instrument_{name}")() is True
+        row = next(r for r in integration_status() if r["name"] == name)
+        assert row["partial"] is True and row["missing"] == [missing_cls]
+        assert missing_cls in caplog.text
+    finally:
+        uninst()
+    assert mod._missing == []

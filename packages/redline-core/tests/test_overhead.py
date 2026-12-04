@@ -72,3 +72,14 @@ def test_active_record_query_is_cheap():
     # Query-specific redaction/fingerprinting should remain a small multiple of the
     # common capture path. Full stack formatting or repeated parsing must not dominate.
     assert cost / reference < 8, f"active query: {cost / reference:.1f}x span capture"
+
+
+def test_tagged_run_sampling_decision_is_a_small_multiple_of_a_plain_one():
+    # A request tagged with a running load run takes the run budget (a clock read and a token
+    # check) on top of the ordinary sampling decision. That must stay a small extra cost.
+    from redline_core.sampling import Sampler
+
+    sampler = Sampler(Settings(run_sample_max_per_s=50))
+    plain = _per_call_us(lambda: sampler.keep(rolled=False, status=200, duration_ms=1.0))
+    tagged = _per_call_us(lambda: sampler.keep(rolled=False, status=200, duration_ms=1.0, run=True))
+    assert tagged / plain < 8, f"tagged run decision: {tagged / plain:.1f}x a plain decision"

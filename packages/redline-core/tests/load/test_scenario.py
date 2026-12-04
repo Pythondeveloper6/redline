@@ -203,3 +203,46 @@ def test_profile_mode_is_inferred():
     with pytest.raises(ScenarioError) as info:
         parse_profile({"mode": "ramp", "start_rps": 0, "end_rps": 0})
     assert info.value.path == "profile.end_rps"
+
+
+def test_values_are_encoded_in_path_and_query():
+    rng = random.Random(0)
+    data = {"terms": {"word": "a&b"}}
+
+    def lookup(source, column):
+        return data[source][column]
+
+    got = render_path("/items/{var:id}?q={data:terms.word}", rng, lookup, {"id": "a b/c"})
+    assert got == "/items/a%20b%2Fc?q=a%26b"
+    assert render_path("/u/{var:id}", rng, None, {"id": "é"}) == "/u/%C3%A9"
+
+
+def test_raw_placeholder_is_not_encoded():
+    rng = random.Random(0)
+    assert render_path("/files/{raw:var:path}", rng, None, {"path": "x/y"}) == "/files/x/y"
+    assert render_path("/f/{raw:data:paths.p}", rng, lambda s, c: "d/e f") == "/f/d/e f"
+
+
+def test_whole_path_data_placeholder_stays_raw():
+    rng = random.Random(0)
+    got = render_path("{data:paths.path}", rng, lambda s, c: "/api/v1/items/3")
+    assert got == "/api/v1/items/3"
+    # inside a longer path the value is encoded
+    assert render_path("/x/{data:paths.p}", rng, lambda s, c: "a/b") == "/x/a%2Fb"
+    # a leading slash and one placeholder: how 0.5.0b2 generated paths from traces
+    assert render_path("/{data:paths.p}", rng, lambda s, c: "items/3") == "/items/3"
+
+
+def test_random_placeholders_are_not_encoded():
+    rng = random.Random(3)
+    got = render_path("/c/{random_choice:a/b}", rng)
+    assert got in ("/c/a/b",)
+
+
+def test_live_metric_sources_round_trip_with_legacy_sources():
+    sources = [
+        "monitor:history",
+        {"callable": "monitor:live", "mode": "live", "interval_s": 0.5},
+    ]
+    scenario = parse_scenario({**BASE, "metric_sources": sources})
+    assert scenario.to_dict()["metric_sources"] == sources

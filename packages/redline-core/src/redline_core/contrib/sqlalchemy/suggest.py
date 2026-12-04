@@ -117,6 +117,11 @@ class SQLAlchemyFixSuggester:
         if issue.kind != "n_plus_one" or not spans:
             return None
         sql = str(spans[0].data.get("sql", ""))
+        from .rawfix import procedure_reason
+
+        reason = procedure_reason(sql)
+        if reason:
+            return Suggestion(summary=reason, code="", confidence="low", docs_url=DOCS_RAW)
         filters, _tables = _param_filters(sql)
         if not filters:
             return None
@@ -133,7 +138,7 @@ class SQLAlchemyFixSuggester:
             fix = self._raw_fix(issue, spans, callsite, filters[0][0], filters[0][1])
             if fix is None:
                 # dynamic or unusual statement written with text(): the batched form as a block
-                if self._calls_text(callsite):
+                if self._calls_text(callsite) or spans[0].data.get("source") == "raw_cursor":
                     return self._raw_sql(issue, spans, filters, _tables, callsite)
                 return None
             return Suggestion(
@@ -196,12 +201,13 @@ class SQLAlchemyFixSuggester:
                 docs_url=DOCS_RAW,
             )
         many = bool(spans[0].data.get("many"))
-        batch = (
-            "executemany() already batches these writes"
-            if many
-            else ("replace the per-row SELECT with one IN query, or join it into the parent query")
+        from .rawfix import (
+            PARAM_LIMITS,
+            REASON_DYNAMIC,
+            REASON_NO_PREDICATE,
+            param_limit,
+            why_not_batched,
         )
-        from .rawfix import PARAM_LIMITS, param_limit
 
         vendor = str(spans[0].data.get("vendor") or "other")
         limit = param_limit(vendor)
@@ -210,13 +216,32 @@ class SQLAlchemyFixSuggester:
             if vendor in PARAM_LIMITS
             else "databases cap at about 1,000 to 65,000"
         )
-        batch += f"; {where} bound parameters per statement, so send the ids in chunks above that"
+        reason = None if many else why_not_batched(str(spans[0].data.get("sql", "")), column)
+        if not many and self._is_dynamic(callsite):
+            reason = REASON_DYNAMIC
+        elif not many and reason in (None, REASON_NO_PREDICATE.format(col=column)):
+            # the column guess may be a constant predicate; an unhandled read is certain
+            reason = self._shape_reason(callsite) or reason
+        if many:
+            batch = "executemany() already batches these writes"
+        elif reason:
+            # the statement cannot be rewritten as one query: say why, not a generic hint
+            batch = f"not as one IN query because {reason}"
+        else:
+            batch = "replace the per-row SELECT with one IN query, or join it into the parent query"
+            batch += (
+                f"; {where} bound parameters per statement, so send the ids in chunks above that"
+            )
         code = (
-            "from sqlalchemy import bindparam, text\n"
-            "\n"
-            f'stmt = text("SELECT ... FROM {table} WHERE {column} IN :ids")\n'
-            'stmt = stmt.bindparams(bindparam("ids", expanding=True))\n'
-            'session.execute(stmt, {"ids": ids})'
+            ""
+            if many or (reason and reason != REASON_DYNAMIC)
+            else (
+                "from sqlalchemy import bindparam, text\n"
+                "\n"
+                f'stmt = text("SELECT ... FROM {table} WHERE {column} IN :ids")\n'
+                'stmt = stmt.bindparams(bindparam("ids", expanding=True))\n'
+                'session.execute(stmt, {"ids": ids})'
+            )
         )
         return Suggestion(
             summary=(
@@ -228,6 +253,28 @@ class SQLAlchemyFixSuggester:
             confidence="medium" if callsite and callsite.code else "low",
             docs_url=DOCS_RAW,
         )
+
+    def _shape_reason(self, callsite: Any) -> str | None:
+        """Why the way the callsite reads its result has no rewrite."""
+        from .rawfix import unsupported_shape_reason
+
+        if callsite is None:
+            return None
+        loaded = self._read(callsite.file)
+        if loaded is None:
+            return None
+        return unsupported_shape_reason(loaded[1], callsite.line)
+
+    def _is_dynamic(self, callsite: Any) -> bool:
+        """Whether the callsite's ``execute()`` takes a statement built at run time."""
+        from .rawfix import is_dynamic_statement
+
+        if callsite is None:
+            return False
+        loaded = self._read(callsite.file)
+        if loaded is None:
+            return False
+        return is_dynamic_statement(loaded[1], callsite.line)
 
     def _calls_text(self, callsite: Any) -> bool:
         """Whether the statement at the callsite (up to 8 lines of it) calls ``text(``."""
@@ -243,15 +290,16 @@ class SQLAlchemyFixSuggester:
     def _raw_fix(
         self, issue: Issue, spans: list[Span], callsite: Any, table: str, column: str
     ) -> Any:
-        from .rawfix import build_raw_fix
+        from .rawfix import build_helper_fix, build_raw_fix
 
         if callsite is None or bool(spans[0].data.get("many")):
             return None
         frames = list(getattr(callsite, "stack", ()) or ()) or [callsite]
         vendor = str(spans[0].data.get("vendor") or "other")
         parent = issue.extra.get("parent_table") if isinstance(issue.extra, dict) else None
-        for frame in reversed(frames):  # innermost project frame first
-            loaded = self._read(frame.file)
+        ordered = list(reversed(frames))  # innermost project frame first
+        loaded_frames = [self._read(frame.file) for frame in ordered]
+        for frame, loaded in zip(ordered, loaded_frames, strict=True):
             if loaded is None:
                 continue
             _path, tree, source = loaded
@@ -267,6 +315,28 @@ class SQLAlchemyFixSuggester:
             )
             if fix is not None:
                 return fix
+        # the query sits in a helper called once per row: batch it in a helper with a keys list
+        for i, inner in enumerate(ordered):
+            if loaded_frames[i] is None:
+                continue
+            for j in range(i + 1, len(ordered)):
+                if loaded_frames[j] is None:
+                    continue
+                _ipath, itree, isource = loaded_frames[i]
+                _opath, otree, osource = loaded_frames[j]
+                fix = build_helper_fix(
+                    helper_source=isource,
+                    helper_tree=itree,
+                    helper_line=inner.line,
+                    caller_source=osource,
+                    caller_tree=otree,
+                    caller_line=ordered[j].line,
+                    vendor=vendor,
+                    table=table,
+                    column=column,
+                )
+                if fix is not None:
+                    return fix
         return None
 
     # ranking -----------------------------------------------------------------

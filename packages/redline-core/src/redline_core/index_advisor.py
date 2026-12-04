@@ -926,7 +926,19 @@ def advise(
                 if main_vendor is not None:
                     from .database_capabilities import permission_hint
 
-                    hint = permission_hint(exc) if target == "mssql" else None
+                    report = capabilities or {}
+                    hint = (
+                        permission_hint(exc, report.get("principal")) if target == "mssql" else None
+                    )
+                    usage = report.get("capabilities", {}).get("index_usage", {})
+                    if (
+                        hint
+                        and hint["permission"].endswith("STATE")
+                        and (grant := usage.get("grant"))
+                    ):
+                        hint["message"] = (
+                            f"{usage['detail']} Ask the database administrator to run: {grant}"
+                        )
                     unused_error = (
                         {"code": "explain_permission", "message": hint["message"]}
                         if hint

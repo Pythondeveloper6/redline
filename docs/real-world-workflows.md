@@ -105,9 +105,9 @@ Actual XML plans are opt-in through `explain_analyze = true`, require a synchron
 with `nextset()`, execute the read query and roll back the transaction. Result consumption
 is bounded to 100,000 rows and 5 MB of XML. STATISTICS IO summaries recognize English
 messages only. Rollback cannot undo external side effects of database functions. Async
-SQL Server actual-plan collection is not implemented. Estimated/actual driver behavior
-still requires validation against a live SQL Server before claiming production support;
-XML fixtures and fake executors are not that validation.
+SQL Server actual-plan collection is not implemented. Estimated and actual plans are tested
+against a live SQL Server in the [Compose suite](https://github.com/Pythondeveloper6/redline/tree/main/examples/testing);
+managed services such as Azure SQL, and your own driver and deployment, remain unqualified.
 
 ## SQL checks without importing an application
 
@@ -382,8 +382,10 @@ shared detector or SQLite demo.
 
 The in-process demos exercise the common logic on disposable SQLite databases. Showplan
 XML fixtures and fake cursor cleanup tests exercise parser/protocol behavior. Neither is
-live SQL Server validation. Similarly, eager Celery execution does not prove broker or
-prefork behavior. Keep those distinctions in the release validation report.
+live SQL Server validation; that comes from the Compose suite. Similarly, eager Celery
+execution does not prove broker or prefork behavior, which has its own live Redis and
+pre-fork worker tests. None of these qualifies your deployment or a managed service.
+Keep those distinctions in the release validation report.
 
 For production, record and inspect stored traffic with active tooling disabled. Do not
 copy a demo's debug access, full sampling or active-job routes into a production codebase.

@@ -340,6 +340,43 @@ slower,changed,broken` the run fails on `customer export` (slower) and `order de
 (0.635, 1.075 and 1.020), about **−11%**: ratios multiply, so a 2× speed-up and a 2× slow-down
 cancel out, which an arithmetic mean of percentages would get wrong.
 
+## Data-growth checks
+
+Run the same read-only suite against app instances you have seeded with increasing
+dataset sizes. Give each size and its base URL in increasing order.
+
+```bash
+redline check growth checks/orders.toml \
+  --dataset 100 http://localhost:8001 \
+  --dataset 1000 http://localhost:8002 \
+  --dataset 10000 http://localhost:8003
+```
+
+Redline runs the suite once per dataset and compares each consecutive pair using the
+suite's [performance thresholds](#the-suite-file). Each `--dataset` URL overrides the
+suite's `base_url` for that run. Requests with `perf = false` are skipped. Response bodies
+can differ as data grows. Timed calls must return a 2xx status.
+
+By default, thresholds apply to the observed latency increase. For an endpoint whose
+work is expected to grow with the row count, add `--allow-linear-latency`. Redline
+divides the larger dataset's latency samples by the row-count ratio before applying
+the suite's latency thresholds. The report still shows raw medians. A comparison
+starting at zero rows uses raw latency. The query-count threshold always applies to
+the raw counts, so it can flag an N+1 pattern even when latency grows linearly.
+
+Latency is measured over HTTP. For median queries per captured call, point the app instances
+and `--store PATH` at the same Redline SQLite store. The configured `storage_path` is used
+when `--store` is omitted and the file exists. Query counts are `n/a` when traces are missing.
+The SQLite store retains labeled dataset runs in a separate retention group from regular check baselines.
+Use `--no-store` to measure latency alone or `--json` to emit comparisons to stdout.
+Save the JSON to a file and choose **Open growth report** on the **Checks** page to
+review latency, sampled query counts and verdicts for each dataset pair. The viewer
+reads the file in your browser.
+
+The command exits `1` when a pair exceeds the suite's performance thresholds or a request
+fails, `2` for invalid input, and `3` when an app is unreachable. Use the same application
+configuration and comparable hardware for every dataset.
+
 ## Server-side metrics
 
 The client side alone knows how long the response took. To also report queries, query time and

@@ -192,16 +192,49 @@ grouped back by the key (`IN :_ids` with an expanding bind parameter, then
 `rows = _rows_by_key.get(order.id, [])` in the loop), as a diff at the callsite with
 **high** confidence. The summary states the limit for your database (about 32,766 bound
 parameters for SQLite, 32,767 for PostgreSQL, 65,535 for MySQL, 2,100 for SQL Server) and the
-chunk size used. If the key column was not in the `SELECT` list it is appended, so each row
-gains that column; the summary says so. When the parent query is in the same trace, the
-summary also names the join alternative.
+chunk size used. When batching needs a key that the original query did not select,
+Redline shows the proposed code and explains the result-shape change. An automatic diff
+requires the original result shape to be preserved. When the parent query is in the same
+trace, the summary also names the join alternative.
 
-The rewrite needs a plain `for` loop that directly assigns
-`x = <connection>.execute(text("<one string literal>"), {...}).all()` (or `.fetchall()`),
-iterating a name or attribute (not a call result), with one varying key and no per-parent
-`LIMIT`/`TOP`/`OFFSET`. Anything else (a statement built with an f-string, a result method
-other than `.all()`, several varying parameters) gets the same batched statement as a code
-block, with no diff and lower confidence. `redline check verify` then confirms the finding is
+The rewrite handles a plain loop with a single varying key and a chained `.all()` or
+`.fetchall()` call, or separate cursor execution and fetch. It collects the parent
+rows once so an iterable that can only be consumed once still works. The statement is one of:
+
+- `text("<one string literal>")` with a named bind, `{"oid": order.id}`;
+- a driver string literal with `?` or `%s` placeholders, `cursor.execute("... = ?", (order.id,))`.
+  The batched marks are built when the code runs. When the query already selects the
+  grouping key, the diff keeps the original driver row objects.
+
+The key may sit anywhere in a `WHERE` built from `AND` terms, and the statement may join other
+tables. SQLAlchemy statements may include additional named binds that are stable across
+iterations. A top-level `OR`, a reused varying bind, multiple varying binds, or multiple
+positional placeholders prevent an automatic diff. An aggregate without `GROUP BY` also needs a manual rewrite,
+since one batch would merge the parents; with a `GROUP BY` the key is added to it. A result read
+with `.first()` or `.fetchone()` gets a code block that keeps `rows_by_key.get(k, [None])[0]`.
+
+The batched query also runs before the loop, so a connection or cursor that is created or
+reassigned inside the loop (or comes from the loop item) gets the reason and no rewrite.
+
+The keys are read before the loop starts, so there is no rewrite when the loop body may assign or
+change a bound value or the iterable: an assignment, `+=`, `del`, `setattr` or a method call on
+it or on an object that holds it. This check is conservative (any subscript write on a dict counts
+for all its keys), but it does not follow other names for the same object or changes made inside
+a function the object is passed to, so review those before you apply a diff.
+
+Other ways of reading the result, such as `.one()`, `.one_or_none()`, `.scalar_one()`,
+`.mappings().all()`, `list(cursor)` or a fetch in a later step (apart from the adjacent
+`rows = cursor.fetchall()`), get the reason and no code.
+
+When the query sits in a helper function that one call per row invokes from a loop, Redline
+proposes a `<helper>_many(keys)` code block (medium confidence): one query over all the keys,
+called once before the loop, with the loop's lookup in place of the call.
+
+Where no rewrite exists, the hint names the reason instead of the generic advice. A stored
+procedure call (`EXEC`, `CALL`) cannot be batched from outside, so the hint points to a set-based
+procedure that takes a table-valued parameter. A per-parent `TOP`/`LIMIT` names a window function,
+`ROW_NUMBER() OVER (PARTITION BY key ORDER BY ...)`. Anything else gets the batched statement as a
+code block, with no diff and lower confidence. `redline check verify` then confirms the finding is
 gone after you apply it.
 
 ## Confidence

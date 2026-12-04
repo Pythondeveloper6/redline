@@ -56,6 +56,35 @@ def _numbers(value: str, count: int, label: str) -> list[float]:
     return nums
 
 
+def _users_arg(value: str) -> int:
+    from .load.profile import MAX_USERS
+
+    try:
+        users = int(value)
+    except ValueError:
+        users = 0
+    if not 1 <= users <= MAX_USERS:
+        raise argparse.ArgumentTypeError(f"expected a number of users from 1 to {MAX_USERS}")
+    return users
+
+
+def _user_stages_arg(value: str) -> list[dict[str, Any]]:
+    from .load.profile import ScenarioError, parse_duration
+
+    stages = []
+    for part in value.split(","):
+        users, sep, duration = part.strip().partition(":")
+        try:
+            if not sep:
+                raise ValueError
+            stages.append({"users": _users_arg(users), "duration_s": parse_duration(duration)})
+        except (ValueError, ScenarioError, argparse.ArgumentTypeError):
+            raise argparse.ArgumentTypeError(
+                f"expected USERS:DURATION,... such as 50:2m,100:2m (got {part.strip()!r})"
+            ) from None
+    return stages
+
+
 def _stages_arg(value: str) -> list[dict[str, Any]]:
     from .load.profile import ScenarioError, parse_duration
 
@@ -110,6 +139,19 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
         metavar="RPS:DURATION,...",
         help="ordered stages, e.g. 10:30s,200:20s,10:60s for a spike (rps 0 pauses)",
     )
+    shape.add_argument(
+        "--users",
+        type=_users_arg,
+        metavar="N",
+        help="hold N virtual users open for --duration (closed model: each user runs its "
+        "sessions one after another, so the server's speed does not change the number open)",
+    )
+    shape.add_argument(
+        "--user-stages",
+        type=_user_stages_arg,
+        metavar="USERS:DURATION,...",
+        help="stages of virtual users, e.g. 50:2m,100:2m (closed model, see --users)",
+    )
     p.add_argument("--duration", type=_duration, metavar="60s", help="total duration")
     p.add_argument("--step-duration", type=_duration, metavar="30s", help="duration of each step")
     p.add_argument("--poisson", action="store_true", help="Poisson arrivals (default fixed)")
@@ -137,6 +179,14 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--name", help="run name (default: the scenario's)")
     p.add_argument(
+        "--recording",
+        choices=("full", "sampled", "off"),
+        default="sampled",
+        help="how the application records this run's requests: sampled (its run_sample_rate "
+        "and run_sample_max_per_s), full (every request, no cap: the recorder at full load) "
+        "or off (no capture: the application without the recorder)",
+    )
+    p.add_argument(
         "--store",
         default=DEFAULT_STORE,
         metavar="PATH",
@@ -150,10 +200,13 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--register-url",
+        action="append",
         metavar="URL",
         help="register the run with the application over HTTP (its Redline mount, e.g. "
         "https://app.example/_redline) when no store is shared; the application needs "
-        "accept_remote_runs. The access token is read from REDLINE_TOKEN or --token-file",
+        "accept_remote_runs. Repeat the flag for several application instances, each with "
+        "its own store: the run's bottleneck tables are then merged. The access token is "
+        "read from REDLINE_TOKEN or --token-file",
     )
     p.add_argument(
         "--token-file", metavar="PATH", help="file holding the Redline access token (one line)"
@@ -164,6 +217,12 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="send one tagged GET before the run and warn when the application does not "
         "record it (on by default with --store-url or --register-url)",
+    )
+    p.add_argument(
+        "--probe-url",
+        action="append",
+        metavar="URL",
+        help="probe this application base URL directly (one per --register-url, in order)",
     )
     p.add_argument("--no-probe", action="store_true", help="skip the recording probe")
     p.add_argument(
@@ -179,6 +238,13 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fail-p95-ms", type=float, metavar="X", help="exit 1 if p95 > X ms")
     p.add_argument(
         "--fail-error-rate", type=_fraction, metavar="Y", help="exit 1 if error rate > Y"
+    )
+    p.add_argument(
+        "--fail-flow-p95-ms",
+        action="append",
+        metavar="NAME=X",
+        help="exit 1 if the flow NAME's p95 journey latency (its whole flow, think time "
+        "included) is > X ms; repeat for several flows",
     )
     p.add_argument("--quiet", "-q", action="store_true", help="only print the final table")
     p.add_argument("--run-id", help=argparse.SUPPRESS)
@@ -201,6 +267,11 @@ def _cli_profile(args: argparse.Namespace, scenario: Any) -> Any:
             data["step_duration_s"] = args.step_duration
     elif args.stages:
         data = {"mode": "stages", "stages": _stages_arg(args.stages)}
+    elif args.users is not None:
+        data = {"mode": "users", "users": args.users}
+        data["duration_s"] = args.duration or base.get("duration_s") or 30
+    elif args.user_stages:
+        data = {"mode": "users", "stages": args.user_stages}
     elif args.steps:
         a, b, step = _numbers(args.steps, 3, "A:B:STEP")
         data = {"mode": "steps", "start_rps": a, "end_rps": b, "step_rps": step}
@@ -248,8 +319,9 @@ class _Printer:
     def row(self, s: Any) -> str:
         d = s.to_dict()
         flag = " (partial)" if s.partial else ""
+        target = f"{d['target_users']}u" if d.get("target_users") else f"{d['target_rps']:.1f}"
         return (
-            f"{d['step']:>4} {d['target_rps']:>8.1f} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
+            f"{d['step']:>4} {target:>8} {d['achieved_rps']:>9.1f} {d['sent']:>7} "
             f"{d['ok']:>7} {d['errors']:>6} {d['dropped']:>6} {fmt_ms(d['p50_ms']):>8} "
             f"{fmt_ms(d['p95_ms']):>8} {fmt_ms(d['p99_ms']):>8} {fmt_ms(d['max_ms']):>8} "
             f"{d['error_rate'] * 100:>5.1f}%{flag}"
@@ -280,15 +352,9 @@ class _Printer:
 def _open_run_store(target: str) -> Any:
     """The store a run is written to: a shared PostgreSQL store for a ``postgresql://`` URL,
     else the SQLite file at ``target``. Raises on failure; callers never print the URL."""
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import open_store
 
-    if is_postgres_url(target):
-        from .storage import PostgresStore
-
-        return PostgresStore(target, background=False)
-    from .storage import SQLiteStore
-
-    return SQLiteStore(target, background=False)
+    return open_store(target, None, background=False)
 
 
 def _scrub(message: str, target: str) -> str:
@@ -343,14 +409,8 @@ def _warn_cleartext(url: str, flag: str, err: TextIO) -> None:
         )
 
 
-def _open_http_sink(args: argparse.Namespace, err: TextIO) -> Any:
-    """``HttpSink`` for ``--register-url``, checked reachable and authorised; else ``None``."""
-    from .load.sinks import HttpSink, RegisterError
-
-    url = str(args.register_url).strip()
-    if not url.lower().startswith(("http://", "https://")):
-        err.write("redline load: --register-url must be an http:// or https:// URL\n")
-        return None
+def _register_token(args: argparse.Namespace, err: TextIO) -> tuple[bool, str | None]:
+    """``(ok, token)`` for ``--register-url``: the token from ``--token-file`` or REDLINE_TOKEN."""
     token = os.environ.get("REDLINE_TOKEN")
     if args.token_file:
         try:
@@ -358,15 +418,52 @@ def _open_http_sink(args: argparse.Namespace, err: TextIO) -> Any:
                 token = fh.read().strip()
         except OSError as exc:
             err.write(f"redline load: cannot read --token-file: {exc.strerror or exc}\n")
-            return None
+            return False, None
+    return True, token or None
+
+
+def _open_http_sink(url: str, token: str | None, err: TextIO) -> Any:
+    """``HttpSink`` for one ``--register-url``, checked reachable and authorised; else ``None``."""
+    from .load.sinks import HttpSink, RegisterError
+
+    url = url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        err.write("redline load: --register-url must be an http:// or https:// URL\n")
+        return None
     _warn_cleartext(url, "--register-url", err)
-    sink = HttpSink(url, token or None)
+    sink = HttpSink(url, token)
     try:
         sink.preflight()
     except RegisterError as exc:
         err.write(f"redline load: {exc}\n")
         return None
     return sink
+
+
+def _merged_bottlenecks(urls: list[str], token: str | None, run_id: str) -> dict[str, Any] | None:
+    """The bottleneck table of a run registered with several applications, merged over them."""
+    from .load.sinks import HttpSink, MultiSink
+
+    readers = [HttpSink(url, token) for url in urls]
+    try:
+        return MultiSink(readers).bottlenecks(run_id)
+    finally:
+        for reader in readers:
+            reader.close()
+
+
+def _print_merged_bottlenecks(printer: Any, urls: list[str], table: dict[str, Any] | None) -> None:
+    """The top rows of a merged bottleneck table (nothing when it has no rows)."""
+    if not table or not table["items"]:
+        return
+    printer.line(f"bottlenecks merged over {len(urls)} applications (top by growth):")
+    for item in table["items"][:5]:
+        last = item["per_step"][-1]
+        printer.line(
+            f"  {item['label'][:70]}: {last['mean_ms']:.1f} ms mean at the last step, "
+            f"{last['count']} calls, growth {item['growth']}x"
+        )
+    printer.line("  p95 is the largest value of the applications (an upper bound)")
 
 
 def _make_probe(
@@ -377,18 +474,52 @@ def _make_probe(
         return None
     if not (args.probe or args.require_recording or args.store_url or args.register_url):
         return None  # a file store keeps its old behaviour: no extra request unless asked
-    finder = next((s.has_run_trace for s in sinks if hasattr(s, "has_run_trace")), None)
-    if finder is None:
+    from .load.sinks import MultiSink
+
+    finders = [s for s in sinks if hasattr(s, "has_run_trace")]
+    if not finders:
         return None
-    from .load.probe import ProbeFailed, run_probe
+    from .load.probe import ProbeFailed, run_probe_result
+
+    urls = getattr(args, "probe_url", None)
+    targets = (
+        [
+            (scenario.replace(base_url=url), MultiSink([finder]))
+            for url, finder in zip(urls, finders, strict=True)
+        ]
+        if urls
+        else [(scenario, MultiSink(finders))]
+    )
 
     def probe() -> None:
-        try:
-            run_probe(scenario, run_id, finder, timeout_s=args.probe_timeout or 5.0)
-        except ProbeFailed as exc:
+        failures = []
+        for target, group in targets:
+            try:
+                result = run_probe_result(
+                    target, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0
+                )
+            except ProbeFailed as exc:
+                missing = group.missing_applications(run_id) if urls or len(finders) > 1 else []
+                detail = f" Not recording this run: {', '.join(missing)}." if missing else ""
+                failures.append(f"{exc}{detail}")
+                continue
+            if not result.recorded:
+                message = f"the recording probe was skipped: {result.skipped_reason}"
+                if args.require_recording:
+                    raise ProbeFailed(message)
+                err.write(f"note: {message}\n")
+                return
+            if not getattr(args, "quiet", False):
+                offset = result.clock_offset_ms
+                detail = f", clock offset approx. {offset:+.0f} ms" if offset is not None else ""
+                err.write(f"recording probe: HTTP {result.status}, trace recorded{detail}\n")
+        if failures:
+            message = "\n".join(failures)
             if args.require_recording:
-                raise
-            err.write(f"warning: {exc}\nthe run continues; its bottleneck table may be empty\n")
+                raise ProbeFailed(message)
+            err.write(
+                f"warning: {message}\nthe run continues; its bottleneck table may be incomplete\n"
+            )
 
     return probe
 
@@ -396,13 +527,15 @@ def _make_probe(
 def _run_store_target(args: argparse.Namespace, err: TextIO) -> str | None:
     """Where the run is stored: ``--store-url``, else ``--store`` when given, else the
     project's ``storage_url`` setting, else the default file. ``None`` with ``--no-store``."""
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import is_store_url
 
     if args.no_store:
         return None
     if args.store_url:
-        if not is_postgres_url(args.store_url):
-            raise argparse.ArgumentTypeError("--store-url must be a postgresql:// URL")
+        if not is_store_url(args.store_url):
+            raise argparse.ArgumentTypeError(
+                "--store-url must be a postgresql:// URL or the URL of an installed store backend"
+            )
         return str(args.store_url).strip()
     if args.store == DEFAULT_STORE:
         try:
@@ -468,6 +601,78 @@ def _ui_hint(base_url: str, run_id: str, ui_url: str | None = None) -> str:
     return f"{ui.rstrip('/')}/#/load/{run_id}"
 
 
+def _add_to_json(path: str, extra: dict[str, Any]) -> None:
+    """Adds the keys of ``extra`` to the top level of the JSON document at ``path``."""
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    doc.update(extra)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, default=str)
+
+
+def _configure_load_report(p: argparse.ArgumentParser) -> None:
+    p.add_argument("run_id", help="the run id the load run printed")
+    p.add_argument(
+        "--register-url",
+        action="append",
+        metavar="URL",
+        help="an application that recorded the run (its Redline mount, e.g. "
+        "https://app.example/_redline); repeat for each application instance",
+    )
+    p.add_argument(
+        "--token-file", metavar="PATH", help="file holding the Redline access token (one line)"
+    )
+    p.add_argument(
+        "--json", metavar="OUT", help="also write the merged table as JSON (key bottlenecks)"
+    )
+
+
+def _cmd_load_report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """Rebuilds the merged bottleneck table of a run from the applications that recorded it."""
+    urls = [u.strip() for u in args.register_url or []]
+    if not urls:
+        err.write("redline load report: needs --register-url (one per application)\n")
+        return EXIT_USAGE
+    if not all(url.startswith(("http://", "https://")) for url in urls):
+        err.write("redline load report: --register-url must be an http:// or https:// URL\n")
+        return EXIT_USAGE
+    ok, token = _register_token(args, err)
+    if not ok:
+        return EXIT_USAGE
+    try:
+        table = _merged_bottlenecks(urls, token, args.run_id)
+    except Exception as exc:
+        err.write(f"redline load report: cannot read the applications: {exc}\n")
+        return EXIT_FAIL
+    if not table or not table["items"]:
+        err.write(f"redline load report: no traces tagged with run {args.run_id}\n")
+        return EXIT_FAIL
+    _print_merged_bottlenecks(_Printer(out, quiet=False), urls, table)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump({"run_id": args.run_id, "bottlenecks": table}, fh, indent=2, default=str)
+    return EXIT_OK
+
+
+def _flow_limits(values: list[str] | None, flows: set[str]) -> dict[str, float] | str:
+    """``--fail-flow-p95-ms NAME=X`` values as ``{name: X}``, or the reason one is wrong."""
+    limits: dict[str, float] = {}
+    for item in values or ():
+        name, sep, number = item.partition("=")
+        if not sep or not name:
+            return f"needs NAME=X (got {item!r})"
+        if name not in flows:
+            return f"names a flow the scenario does not have: {name!r}"
+        try:
+            limit = float(number)
+        except ValueError:
+            limit = 0.0
+        if not math.isfinite(limit) or limit <= 0:
+            return f"needs a positive number of milliseconds (got {item!r})"
+        limits[name] = limit
+    return limits
+
+
 def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.scenario == "init":  # pragma: no cover - routed before parsing
         return EXIT_USAGE
@@ -486,6 +691,12 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             raise ScenarioError("is required (in the scenario or via --base-url)", "base_url")
         if args.ui_url:
             scenario = scenario.replace(ui_url=validate_ui_url(args.ui_url, "--ui-url"))
+        if args.probe_url:
+            if args.no_probe or len(args.probe_url) != len(args.register_url or []):
+                raise ScenarioError(
+                    "needs one URL per --register-url and an enabled probe", "--probe-url"
+                )
+            args.probe_url = [validate_base_url(url, "--probe-url") for url in args.probe_url]
         profile = _cli_profile(args, scenario)
         store_target = _run_store_target(args, err)
     except ScenarioError as exc:
@@ -498,6 +709,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     if args.workers is not None and args.workers < 1:
         err.write("redline load: --workers must be ≥ 1\n")
+        return EXIT_USAGE
+    flow_limits = _flow_limits(args.fail_flow_p95_ms, {f.name for f in scenario.flows})
+    if isinstance(flow_limits, str):
+        err.write(f"redline load: --fail-flow-p95-ms {flow_limits}\n")
         return EXIT_USAGE
 
     agents, agent_token = None, None
@@ -526,19 +741,26 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
     run_id = args.run_id or uuid.uuid4().hex
     sinks: list[Any] = []
-    from .storage.postgres import is_postgres_url
+    from .storage.registry import is_store_url
 
-    if args.register_url:
-        http_sink = _open_http_sink(args, err)
-        if http_sink is None:
+    register_urls = list(args.register_url or [])
+    register_token = None
+    if register_urls:
+        ok, register_token = _register_token(args, err)
+        if not ok:
             return EXIT_USAGE
-        sinks.append(http_sink)
+        for register_url in register_urls:
+            http_sink = _open_http_sink(register_url, register_token, err)
+            if http_sink is None:
+                return EXIT_USAGE
+            sinks.append(http_sink)
         store_target = None
 
-    # Stop and pid files live beside a local store; a shared PostgreSQL store has none, so
-    # they go to the default directory (the process that started the run reads them there).
+    # Stop and pid files live beside a local store; a shared store (PostgreSQL or a backend)
+    # has none, so they go to the default directory (the process that started the run reads
+    # them there).
     store_path = None if store_target is None else store_target
-    control_path = DEFAULT_STORE if store_path and is_postgres_url(store_path) else store_path
+    control_path = DEFAULT_STORE if store_path and is_store_url(store_path) else store_path
     if store_path:
         sink = _open_store_sink(store_path, err)
         if sink is not None:
@@ -571,6 +793,7 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             agent_verify=args.agent_ca or True,
             run_id=run_id,
             name=args.name,
+            recording=args.recording,
             on_event=printer,
             probe=_make_probe(args, scenario, run_id, sinks, err),
         )
@@ -586,9 +809,18 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             control.cleanup(run_id, control_path)
 
     _print_final(printer, result)
-    if args.register_url:
-        shown = _mask_url(str(args.register_url)).rstrip("/")
-        printer.line(f"Open the run in Redline: {shown}/#/load/{run_id}")
+    if register_urls:
+        for register_url in register_urls:
+            shown = _mask_url(register_url).rstrip("/")
+            printer.line(f"Open the run in Redline: {shown}/#/load/{run_id}")
+        if len(register_urls) > 1:
+            try:
+                table = _merged_bottlenecks(register_urls, register_token, run_id)
+                _print_merged_bottlenecks(printer, register_urls, table)
+                if table and args.json:
+                    _add_to_json(args.json, {"merged_bottlenecks": table})
+            except Exception as exc:  # the run is over: a failed merge must not fail it
+                err.write(f"warning: cannot merge the bottleneck tables: {exc}\n")
     elif store_path and sinks and not isinstance(sinks[0], JsonSink):
         ui_url = scenario.ui_url or _configured_mount()
         printer.line(f"Open the run in Redline: {_ui_hint(scenario.base_url, run_id, ui_url)}")
@@ -596,7 +828,10 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err.write(f"redline load: run failed: {result.message}\n")
         return EXIT_FAIL
     breaches = check_thresholds(
-        result.summary, fail_p95_ms=args.fail_p95_ms, fail_error_rate=args.fail_error_rate
+        result.summary,
+        fail_p95_ms=args.fail_p95_ms,
+        fail_error_rate=args.fail_error_rate,
+        flow_p95_ms=flow_limits,
     )
     for b in breaches:
         printer.line(f"FAIL: {b}")
@@ -629,6 +864,10 @@ def _print_final(printer: _Printer, result: Any) -> None:
             breakdown[key] = breakdown.get(key, 0) + n
     if breakdown:
         printer.line("errors: " + ", ".join(f"{k} ×{v}" for k, v in sorted(breakdown.items())))
+    from .load.analysis import recording_notes
+
+    for line in recording_notes(s.get("resources"), result.steps):
+        printer.line(line)
     if "ttfb_p95_ms" in s:
         printer.line(
             f"first byte: p50 {fmt_ms(s['ttfb_p50_ms'])}  p95 {fmt_ms(s['ttfb_p95_ms'])}"
@@ -2203,6 +2442,90 @@ def _cmd_check_findings(args: argparse.Namespace, out: TextIO, err: TextIO) -> i
     return EXIT_FAIL if findings else EXIT_OK
 
 
+def _configure_check_growth(p: argparse.ArgumentParser) -> None:
+    p.add_argument("suite", help="check suite (read-only requests only)")
+    p.add_argument(
+        "--dataset",
+        action="append",
+        nargs=2,
+        required=True,
+        metavar=("ROWS", "URL"),
+        help="dataset size and app base URL (repeat in increasing order)",
+    )
+    store = p.add_mutually_exclusive_group()
+    store.add_argument("--store", metavar="PATH", help="shared Redline store for query counts")
+    store.add_argument("--no-store", action="store_true", help="measure client latency only")
+    p.add_argument(
+        "--allow-linear-latency",
+        action="store_true",
+        help="allow latency to rise in proportion to the row count",
+    )
+    p.add_argument("--json", action="store_true", help="print comparisons as JSON")
+
+
+def _cmd_check_growth(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    import json
+
+    from .check.growth import run_growth
+    from .check.runner import CheckUnreachable
+    from .check.suite import Suite, SuiteError
+
+    store = _CheckStore(args, err)
+    previous_term = _graceful_sigterm()
+    try:
+        if args.store and store.metrics is None:
+            return EXIT_USAGE
+        datasets = []
+        for rows, url in args.dataset:
+            try:
+                datasets.append((int(rows), url))
+            except ValueError:
+                raise SuiteError("expected an integer row count", "--dataset") from None
+        comparisons = run_growth(
+            Suite.from_file(args.suite),
+            datasets,
+            sink=store.sink,
+            server_metrics=store.metrics,
+            redactor=_project_redactor(),
+            allow_linear_latency=args.allow_linear_latency,
+        )
+    except ValueError as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_USAGE
+    except CheckUnreachable as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_UNREACHABLE
+    except RuntimeError as exc:
+        err.write(f"redline check growth: {exc}\n")
+        return EXIT_FAIL
+    except KeyboardInterrupt:
+        err.write("redline check growth: stopped\n")
+        return EXIT_INTERRUPTED
+    finally:
+        store.close()
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
+
+    if args.json:
+        out.write(json.dumps({"comparisons": comparisons}, indent=2) + "\n")
+    else:
+        for row in comparisons:
+            before, after = row["before"], row["after"]
+            detail = row["note"] or row["reason"]
+            reason = f" ({detail})" if detail else ""
+            before_ms, after_ms = (side["latency_ms"] for side in (before, after))
+            before_queries, after_queries = (side["queries"] for side in (before, after))
+            out.write(
+                f"{row['request']} | {row['from_rows']:,} → {row['to_rows']:,} rows | "
+                f"{row['verdict']}{reason} | latency "
+                f"{fmt_ms(before_ms) if before_ms is not None else 'n/a'} → "
+                f"{fmt_ms(after_ms) if after_ms is not None else 'n/a'} | sampled queries "
+                f"{format(before_queries, ',g') if before_queries is not None else 'n/a'} → "
+                f"{format(after_queries, ',g') if after_queries is not None else 'n/a'}\n"
+            )
+    return EXIT_FAIL if any(r["verdict"] in {"slower", "broken"} for r in comparisons) else EXIT_OK
+
+
 def _cmd_check_show(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     import json
 
@@ -2225,8 +2548,37 @@ def _cmd_check_show(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return report.exit_code() if args.fail_on is not None else EXIT_OK
 
 
+def _configure_check_plan(p: argparse.ArgumentParser) -> None:
+    p.add_argument("current", metavar="EXPLAIN.json", help="Redline EXPLAIN response JSON")
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", metavar="FILE", help="write a query-plan baseline")
+    action.add_argument("--baseline", metavar="FILE", help="compare against a saved baseline")
+
+
+def _cmd_check_plan(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from .check.baseline import write_json_file
+    from .check.plan import compare_plans, read_plan
+
+    try:
+        current = read_plan(args.current)
+        if args.out:
+            write_json_file(args.out, current)
+            out.write(f"wrote query-plan baseline {args.out}\n")
+            return EXIT_OK
+        changes = compare_plans(read_plan(args.baseline, baseline=True), current)
+    except (OSError, ValueError) as exc:
+        err.write(f"redline check plan: {exc}\n")
+        return EXIT_USAGE
+    if changes:
+        out.write("query plan changed\n" + "\n".join(changes) + "\n")
+        return EXIT_FAIL
+    out.write("query plan unchanged\n")
+    return EXIT_OK
+
+
 CHECK_COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], Any]] = {
     "record": ("run a suite and write a baseline", _configure_check_record, _cmd_check_record),
+    "plan": ("save or compare a query-plan baseline", _configure_check_plan, _cmd_check_plan),
     "compare": (
         "run a suite again and compare it with a baseline (exit 1 on --fail-on verdicts, "
         "2 usage/suite error, 3 app unreachable)",
@@ -2248,6 +2600,11 @@ CHECK_COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], 
         "alternate requests between two running versions (exit 1 when responses differ)",
         _configure_check_compare_live,
         _cmd_check_compare_live,
+    ),
+    "growth": (
+        "compare request performance as dataset size increases",
+        _configure_check_growth,
+        _cmd_check_growth,
     ),
     "findings": (
         "list findings in a compare report with an agent brief each (exit 1 when any are new)",
@@ -2401,6 +2758,11 @@ COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], Handle
         {
             "init": ("write a scenario file", _configure_init, _cmd_init),
             "agent": ("run a remote load generator for a controller", _configure_agent, _cmd_agent),
+            "report": (
+                "rebuild the merged bottleneck table of a run registered with several apps",
+                _configure_load_report,
+                _cmd_load_report,
+            ),
         },
     ),
     "check": (

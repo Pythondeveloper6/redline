@@ -30,7 +30,8 @@ except ImportError:  # no greenlet: sync-only install (e.g. a Flask app), so no 
 
 from redline_core import record_query
 from redline_core.blocking import note_sync_call
-from redline_core.contrib._rawcursor import wrap_connection
+from redline_core.contrib._callers import called_by_sqlalchemy, engine_connecting, engine_executing
+from redline_core.contrib._rawcursor import FetchCountingMixin, wrap_connection
 from redline_core.recorder import _capture_failure, current, record_span
 from redline_core.transactions import begin_transaction, end_transaction
 
@@ -150,13 +151,13 @@ def _callsite(recorder: Any) -> Any:
     return None
 
 
-class _CountingCursor:
+class _CountingCursor(FetchCountingMixin):
     """DBAPI cursor proxy that counts fetched rows into a span's ``data["rows"]``.
 
     Installed on the execution context from ``after_cursor_execute`` – SQLAlchemy builds
     its result from ``context.cursor`` right after that event – for read statements whose
-    ``cursor.rowcount`` is unusable (sqlite, most async drivers). Everything but the three
-    fetch methods is forwarded untouched. ``rows`` means "rows read so far".
+    ``cursor.rowcount`` is unusable (sqlite, most async drivers). Everything but the fetch
+    methods is forwarded untouched. ``rows`` means "rows read so far".
     """
 
     __slots__ = ("_cursor", "_data", "_n")
@@ -175,24 +176,9 @@ class _CountingCursor:
         else:
             setattr(self._cursor, name, value)
 
-    def fetchone(self) -> Any:
-        row = self._cursor.fetchone()
-        if row is not None:
-            self._n += 1
+    def _on_fetch(self, rows: int, seconds: float, started: float) -> None:
+        self._n += rows
         self._data["rows"] = self._n
-        return row
-
-    def fetchmany(self, *args: Any) -> Any:
-        rows = self._cursor.fetchmany(*args)
-        self._n += len(rows)
-        self._data["rows"] = self._n
-        return rows
-
-    def fetchall(self) -> Any:
-        rows = self._cursor.fetchall()
-        self._n += len(rows)
-        self._data["rows"] = self._n
-        return rows
 
 
 def _auto_alias(engine):
@@ -274,9 +260,11 @@ def _install_engine(sync_engine, alias, *, _auto=False):
             setattr(context, _ATTR, _perf())
             context._redline_owner = builder.id
             context._redline_alias, context._redline_auto = binding
+            _begin_engine_statement(context)
 
     @_observer
     def after(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool):
+        _end_engine_statement(context)
         start = getattr(context, _ATTR, None) if context is not None else None
         if start is None:
             return
@@ -318,6 +306,7 @@ def _install_engine(sync_engine, alias, *, _auto=False):
     @_observer
     def failed(exc_context: Any):
         context = exc_context.execution_context
+        _end_engine_statement(context)
         start = getattr(context, _ATTR, None) if context is not None else None
         builder = current()
         if (
@@ -443,11 +432,15 @@ def _instrument_pool(sync_engine: Engine, alias: str) -> None:
             _observer_failed()
         # This is the application's database operation: propagate its original error
         # and never call it twice when only timing or recording fails.
-        dbapi_conn = original(*args, **kwargs)
+        token = engine_connecting.set(True)
+        try:
+            dbapi_conn = original(*args, **kwargs)
+        finally:
+            engine_connecting.reset(token)
         if binding is None or start is None:
             return dbapi_conn
         try:
-            if not _called_by_sqlalchemy(sys._getframe(1)):
+            if not called_by_sqlalchemy(sys._getframe(1)):
                 dbapi_conn = wrap_connection(dbapi_conn, vendor_of(sync_engine), binding[0])
         except Exception:
             _observer_failed()
@@ -479,11 +472,23 @@ def _instrument_pool(sync_engine: Engine, alias: str) -> None:
     sync_engine.raw_connection = raw_connection  # type: ignore[method-assign]
 
 
-def _called_by_sqlalchemy(frame: Any) -> bool:
-    """True when ``Engine.raw_connection`` was called by SQLAlchemy itself (its own events
-    already record that traffic); false for application code asking for a raw connection."""
-    name = frame.f_globals.get("__name__", "") if frame is not None else ""
-    return name == "sqlalchemy" or name.startswith("sqlalchemy.")
+def _begin_engine_statement(context: Any) -> None:
+    """Mark the context as inside an engine statement until ``after``/``failed`` ends it."""
+    try:
+        context._redline_exec_token = engine_executing.set(True)
+    except Exception:
+        pass
+
+
+def _end_engine_statement(context: Any) -> None:
+    token = getattr(context, "_redline_exec_token", None)
+    if token is None:
+        return
+    try:
+        context._redline_exec_token = None
+        engine_executing.reset(token)
+    except Exception:
+        pass
 
 
 def _pool_stat(pool: Any, name: str) -> int | None:
@@ -503,6 +508,43 @@ def _positional(params: Any) -> Any:
     if isinstance(params, list):
         return tuple(params)
     return params if params is not None else ()
+
+
+def _showplan_statement(sql: str, params: Any) -> tuple[str, Any]:
+    """Use typed local variables for qmark binds, since prepared ODBC calls return no plan."""
+    from redline_core.explain import ExplainError
+    from redline_core.sql import _TOKEN
+
+    params = _positional(params)
+    markers = [m for m in _TOKEN.finditer(sql) if m.lastgroup == "qmark"]
+    if not markers:
+        return sql, params
+    if not isinstance(params, tuple) or len(markers) != len(params):
+        raise ExplainError("explain_failed", "Estimated plan requires all positional bind values.")
+    types = {
+        bool: "bit",
+        int: "bigint",
+        float: "float",
+        str: "nvarchar(max)",
+        bytes: "varbinary(max)",
+        type(None): "nvarchar(1)",
+    }
+    prefix = "@redline_showplan_"
+    while prefix in sql.lower():
+        prefix += "_"
+    declarations, fragments, previous = [], [], 0
+    for index, (marker, value) in enumerate(zip(markers, params, strict=True)):
+        kind = types.get(type(value))
+        if kind is None:
+            raise ExplainError("explain_failed", "Unsupported bind type for SQL Server SHOWPLAN.")
+        if type(value) is int and -(2**31) <= value < 2**31:
+            kind = "int"
+        name = f"{prefix}{index}"
+        declarations.append(f"DECLARE {name} {kind};")
+        fragments.extend((sql[previous : marker.start()], name))
+        previous = marker.end()
+    fragments.append(sql[previous:])
+    return "\n".join(declarations) + "\n" + "".join(fragments), ()
 
 
 def build_executor(
@@ -533,6 +575,7 @@ def build_executor(
             return asyncio.run_coroutine_threadsafe(run_async(sql, params), loop).result(30)
 
         async def estimated_async(sql, params):
+            sql, params = _showplan_statement(sql, params)
             async with engine.connect() as conn:
                 try:
                     await conn.exec_driver_sql("SET SHOWPLAN_XML ON")
@@ -554,6 +597,7 @@ def build_executor(
             return asyncio.run_coroutine_threadsafe(estimated_async(sql, params), loop).result(30)
 
         async_executor.mssql_estimated_plan = async_plan
+        async_executor.mssql_capabilities_scope = engine
         return async_executor
 
     def executor(sql: str, params: Any) -> list[tuple[Any, ...]]:
@@ -567,6 +611,7 @@ def build_executor(
                 conn.rollback()
 
     def estimated(sql, params):
+        sql, params = _showplan_statement(sql, params)
         with engine.connect() as conn:
             try:
                 conn.exec_driver_sql("SET SHOWPLAN_XML ON")
@@ -588,6 +633,7 @@ def build_executor(
 
     executor.mssql_actual_plan = actual
     executor.mssql_estimated_plan = estimated
+    executor.mssql_capabilities_scope = engine
     return executor
 
 

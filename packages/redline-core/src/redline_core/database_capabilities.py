@@ -42,10 +42,13 @@ USAGE_NOTE = (
 _PROBE_SQL = (
     "SELECT USER_NAME(), "
     "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'SHOWPLAN'), "
-    "HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'), "
+    "HAS_PERMS_BY_NAME(NULL, NULL, CASE "
+    "WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 16 "
+    "THEN 'VIEW SERVER PERFORMANCE STATE' ELSE 'VIEW SERVER STATE' END), "
     "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE STATE'), "
     "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION'), "
-    "CAST(SERVERPROPERTY('EngineEdition') AS int)"
+    "CAST(SERVERPROPERTY('EngineEdition') AS int), "
+    "CAST(SERVERPROPERTY('ProductMajorVersion') AS int)"
 )
 
 #: Engine editions of the managed services (Azure SQL Database, Managed Instance, Edge).
@@ -72,7 +75,8 @@ def probe_mssql(executor: Callable[[str, Any], Sequence[Sequence[Any]]]) -> dict
         row = rows[0]
         user = str(row[0] or "")
         showplan, server_state, db_state, definition = (_flag(v) for v in row[1:5])
-        edition = int(row[5]) if row[5] is not None else 0
+        edition = int(row[5] or 0)
+        major = int(row[6] or 0)
     except Exception as exc:
         return {
             "vendor": "mssql",
@@ -89,12 +93,15 @@ def probe_mssql(executor: Callable[[str, Any], Sequence[Sequence[Any]]]) -> dict
         }
     managed = edition in _AZURE_EDITIONS
     who = _quote(user or "<login>")
-    state_ok = db_state if managed else (server_state or db_state)
-    grant_state = (
-        f"GRANT VIEW DATABASE STATE TO {who};"
+    state_ok = db_state if managed else server_state
+    state_permission = (
+        "VIEW DATABASE STATE"
         if managed
-        else f"GRANT VIEW SERVER STATE TO {who};  -- or VIEW DATABASE STATE on SQL Server 2022+"
+        else "VIEW SERVER PERFORMANCE STATE"
+        if major >= 16
+        else "VIEW SERVER STATE"
     )
+    grant_state = f"GRANT {state_permission} TO {who};"
 
     def entry(ok: bool | None, what: str, grant: str) -> dict[str, Any]:
         if ok is None:
@@ -143,6 +150,11 @@ def partial_visibility(report: dict[str, Any] | None) -> bool:
 _PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"SHOWPLAN permission denied", re.I), "SHOWPLAN", "GRANT SHOWPLAN TO {who};"),
     (
+        re.compile(r"VIEW SERVER PERFORMANCE STATE.*?permission", re.I),
+        "VIEW SERVER PERFORMANCE STATE",
+        "GRANT VIEW SERVER PERFORMANCE STATE TO {who};",
+    ),
+    (
         re.compile(r"VIEW SERVER STATE permission", re.I),
         "VIEW SERVER STATE",
         "GRANT VIEW SERVER STATE TO {who};",
@@ -151,6 +163,11 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
         re.compile(r"VIEW DATABASE STATE permission", re.I),
         "VIEW DATABASE STATE",
         "GRANT VIEW DATABASE STATE TO {who};",
+    ),
+    (
+        re.compile(r"VIEW DATABASE PERFORMANCE STATE permission", re.I),
+        "VIEW DATABASE PERFORMANCE STATE",
+        "GRANT VIEW DATABASE PERFORMANCE STATE TO {who};",
     ),
     (
         re.compile(r"VIEW DEFINITION permission", re.I),
@@ -197,7 +214,7 @@ def _hint(permission: str, grant: str) -> dict[str, str]:
 
 # ── a small cache: the probe runs once per database, not per request ───────────────────
 
-_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, int], tuple[float, object, dict[str, Any]]] = {}
 _LOCK = threading.Lock()
 TTL_S = 600.0
 _MAX_CACHE = 64
@@ -210,19 +227,22 @@ def capabilities_for(
     *,
     refresh: bool = False,
 ) -> dict[str, Any] | None:
-    """The cached probe for ``key`` (a database alias), or ``None`` for vendors without one."""
+    """The cached probe for a database alias and connection source."""
     if vendor != "mssql":
         return None
+    scope = getattr(executor, "mssql_capabilities_scope", executor)
+    cache_key = (key, id(scope))
     now = time.monotonic()
     with _LOCK:
-        hit = _CACHE.get(key)
+        hit = _CACHE.get(cache_key)
         if hit is not None and not refresh and now - hit[0] < TTL_S:
-            return hit[1]
+            return hit[2]
     report = probe_mssql(executor)
     with _LOCK:
         if len(_CACHE) >= _MAX_CACHE:  # bounded: aliases from callers cannot grow it
             _CACHE.pop(min(_CACHE, key=lambda k: _CACHE[k][0]))
-        _CACHE[key] = (now, report)
+        # Hold the connection source while its entry exists so its id cannot be reused.
+        _CACHE[cache_key] = (now, scope, report)
     return report
 
 

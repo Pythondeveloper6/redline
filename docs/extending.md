@@ -171,9 +171,14 @@ restore = instrument_client_method(
     target=lambda self, args, kwargs: args[0],                      # e.g. the table name
     payload_bytes=lambda self, args, kwargs: payload_size(args[1]),  # request size
     result_bytes=payload_size,           # response size, from the return value
+    after=None,                          # (self, args, kwargs, result) -> None, after a successful call
 )
 # restore() puts the original method back
 ```
+
+`after` runs after each successful call, traced or not, and receives the return value. Use it
+to tag a returned cursor, so the batches it fetches later are named after the call that
+created it. A failing `after` is ignored and the call still returns its result.
 
 | Property | Behaviour |
 |---|---|
@@ -181,7 +186,7 @@ restore = instrument_client_method(
 | Sizes | `payload_size(value)` measures only bytes-like and text values; anything else is `None` rather than serialized to be measured |
 | Errors | the exception class name only, never its message; the exception is re-raised unchanged |
 | Safety | a hook that raises is ignored (the call still runs and is recorded); the target is redacted and capped at 200 characters |
-| Async | coroutine functions are wrapped as coroutines |
+| Async | coroutine functions are wrapped as coroutines; a plain method that returns an awaitable (a future) is timed until that awaitable completes |
 | Idempotent | wrapping an already wrapped method does nothing; the undo function restores the original and does nothing if another patch replaced yours |
 | Cost | outside a traced request, one `ContextVar` read per call |
 

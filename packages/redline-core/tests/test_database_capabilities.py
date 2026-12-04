@@ -20,10 +20,10 @@ PLAN = (
 )
 
 
-def probe_executor(*flags, user="app_user", edition=3):
+def probe_executor(*flags, user="app_user", edition=3, major=15):
     def run(sql, params):
         assert "HAS_PERMS_BY_NAME" in sql  # the probe only asks about permissions
-        return [(user, *flags, edition)]
+        return [(user, *flags, edition, major)]
 
     return run
 
@@ -56,6 +56,13 @@ def test_missing_permissions_name_the_exact_grant():
     assert dc.partial_visibility(report)
 
 
+def test_sql_server_2022_requires_server_performance_state_for_index_usage():
+    report = dc.probe_mssql(probe_executor(1, 0, 1, 1, major=16))
+    usage = report["capabilities"]["index_usage"]
+    assert usage["status"] == "missing"
+    assert usage["grant"] == "GRANT VIEW SERVER PERFORMANCE STATE TO [app_user];"
+
+
 def test_managed_instances_use_view_database_state():
     report = dc.probe_mssql(probe_executor(1, 0, 0, 1, edition=5))
     assert report["managed"] is True
@@ -79,13 +86,22 @@ def test_the_probe_is_cached():
 
     def counting(sql, params):
         calls.append(sql)
-        return [("u", 1, 1, 0, 1, 3)]
+        return [("u", 1, 1, 0, 1, 3, 15)]
 
     first = dc.capabilities_for("db1", counting, "mssql")
     assert dc.capabilities_for("db1", counting, "mssql") is first
     dc.capabilities_for("db1", counting, "mssql", refresh=True)
     assert len(calls) == 2
     assert dc.capabilities_for("db1", counting, "postgresql") is None
+
+
+def test_executors_for_one_alias_keep_separate_permission_reports():
+    admin = probe_executor(1, 1, 0, 1, user="admin")
+    app = probe_executor(0, 0, 0, 0, user="app")
+    assert dc.capabilities_for("default", admin, "mssql")["principal"] == "admin"
+    report = dc.capabilities_for("default", app, "mssql")
+    assert report["principal"] == "app"
+    assert dc.partial_visibility(report)
 
 
 # --------------------------------------------------------------------- error mapping
@@ -98,6 +114,10 @@ def test_the_probe_is_cached():
             "VIEW SERVER STATE",
         ),
         ("VIEW DATABASE STATE permission denied in database 'x'", "VIEW DATABASE STATE"),
+        (
+            "VIEW DATABASE PERFORMANCE STATE permission denied in database 'x'. (262)",
+            "VIEW DATABASE PERFORMANCE STATE",
+        ),
         ("[42000] [Microsoft][ODBC Driver] ... (297) (SQLExecDirectW)", "VIEW SERVER STATE"),
     ],
 )

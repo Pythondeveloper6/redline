@@ -8,6 +8,263 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the
 version is below `1.0` the public API may change between minor versions.
 
+## 0.5.0b3 (2026-12-04)
+
+### Added
+
+- `redline check growth` measures a read-only suite across datasets of increasing size and
+  compares adjacent sizes. A shared SQLite store adds sampled query counts. The Checks page
+  opens the JSON report. Use `--allow-linear-latency` for endpoints expected to scale with row count.
+- `redline check plan` saves and compares query-plan baselines across releases and database
+  changes. Download EXPLAIN JSON or compare a saved plan directly from the Explain drawer.
+  Thanks to Davidamgad2 for both check features.
+
+- The SQL Server Compose suite now checks estimated and actual ODBC plans, SHOWPLAN
+  permissions, a separate plan login, and unused indexes. Estimated parameterized ODBC
+  plans compile with typed local variables without embedding bind values.
+
+- Load scenarios can sample external metrics during each step with live metric sources.
+  The existing string form still reads historical metrics once per step after the run.
+
+- The load run's limiting-resource verdict can name **server workers**. Each process counts
+  requests in progress and samples the peak once a second; the per-second counts are summed
+  across processes. Set `server_concurrency` (workers x threads, `None` = unknown) and the
+  verdict reports "server workers saturated" when the server is at that capacity for at least
+  half of a step's seconds. The check runs after the connection pool and before CPU.
+- The `unknown` verdict lists in `not_measured` the limits (`workers`, `queue`, `database`)
+  that had no samples, so it no longer says "nothing exhausted" for a limit it could not see.
+- Raw DB-API cursors record the rows and the time of their fetches. `fetchone`, `fetchmany`,
+  `fetchall`, `fetchval` and iteration set `rows` and `fetch_s` on the statement's span, and
+  fetch time of 5 ms or more is also a `custom` child span named `fetch`. Large raw-cursor
+  results now reach the row-count detectors, and their fetch time is attributed instead of
+  unattributed. The SQLAlchemy engine's result counter shares the same fetch code.
+- The pymongo integration records aggregation (`aggregate`, `aggregate_raw_batches`),
+  `list_indexes`, `drop`, `rename`, each further batch of an aggregation cursor (named after
+  the call that created it) and `Database.command` (named by the command's first key). Before,
+  their time appeared as unattributed time.
+- `instrument_motor()` (in the pymongo module) records the awaited collection calls of motor,
+  the asyncio MongoDB driver: one span per call, lasting until its result arrives. It is
+  tested against a stand-in motor module; the real-library test is skipped when motor is not
+  installed, and motor is not in the CI job.
+- `instrument_client_method` takes an `after` hook, called with the result of each successful
+  call, traced or not. It lets a method that returns a cursor tag it for later spans.
+- The raw-SQL N+1 rewrite covers joins, a key predicate anywhere in an `AND` chain, driver
+  `?`/`%s` placeholders, `.first()`/`.fetchone()` results (code block), aggregates with
+  `GROUP BY`, and a helper function called once per row (a `<helper>_many(keys)` code block).
+  Each shape it cannot rewrite gets its reason: a stored procedure call, a per-parent
+  `TOP`/`LIMIT` (window function), an `OR` on the key, an aggregate without `GROUP BY`, and
+  a statement built at run time (an f-string, concatenation, `format()` or a variable), which
+  gets its own reason instead of the generic batching hint.
+- `redline load --register-url` can be repeated: one run is registered with several
+  application instances, each with its own store, and no PostgreSQL is needed. The recording
+  probe passes only when every instance recorded the run (a warning names the others); the
+  bottleneck tables are merged after the run (exact means, p95 as an upper bound) and resource
+  samples are merged per step.
+- Store backends by URL scheme: a package registers a `redline.stores` entry point, and
+  `storage_url` or `--store-url` accepts its `scheme://` URL (`redline_core.storage.registry`).
+- `redline load report RUN_ID --register-url URL ...` rebuilds a run's merged bottleneck table
+  from the applications that recorded it (`--json OUT` writes `{run_id, bottlenecks}`).
+  `redline load --json` adds the merged table under `merged_bottlenecks` when several
+  `--register-url` flags are given.
+- `redline_core.testing.store_contract.StoreRunContract`: a contract kit for store backends.
+  A backend's test module subclasses it with a `store` fixture and runs the run checks
+  (run round trip, listing, deletion, per-step bottleneck counts, other runs not counted).
+  The `testing` module is now a package; its names are unchanged.
+
+- `redline load --recording sampled|full|off` sends the `rec=` part of `X-Redline-Run`.
+  `full` keeps every tagged request with no cap (the recorder at full load); `off` makes a
+  known run's requests capture nothing (the application's latency without Redline).
+- Each load step reports a `recording` block: tagged requests seen and kept, dropped by the
+  store queue, the recorder's own milliseconds per request, and the sampling ratio. The
+  console prints one `recording step N` line per step, and warns when drops pass 1% of the
+  tagged requests or the recorder's time passes 5% of the mean request time. The
+  `shared-dev` and `production` presets name the run budget (`run_sample_rate`,
+  `run_sample_max_per_s`) with its default values.
+
+- Work a request started on a thread that outlives it is recorded as a job trace
+  (`thread:<name>`, method `TASK`) tagged `parent_trace_id`, and the request is tagged
+  `late_thread_work`. Settings `late_thread_jobs` and `late_thread_job_max_s`.
+- The timeline shows one lane per thread when a request ran work on several threads.
+- A request whose thread work was still running when it ended shows a "Work continued after
+  the response" notice that links to its job traces, found by the `parent_trace_id` tag.
+
+- Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
+  integrations run against the real libraries in the integration CI job. They check that each
+  patched method still exists and that one call yields one span.
+- `integration_status()` and `redline instrumentation` report `partial` with the `missing`
+  patch targets when an installed library lacks a method an integration patches. The docs table
+  lists the library version the contract tests ran against.
+
+- `max_sessions` (default 10000) caps the flows open per worker. Thinking sessions no longer
+  use `max_inflight`, so a long think time does not drop arrivals at the request cap.
+- `sticky_scope = "session"`: with `identity_mode = "sticky"`, each arrival takes the next
+  identity in turn. The default `"worker"` keeps the old meaning (one identity per worker
+  process).
+- `[auth] per_identity = true` gives each identity its own token, fetched on its first send
+  and refreshed before it expires. Identities take extra `fields` (extra CSV columns or a
+  JSON Lines `fields` object) that the token request reads as `{identity:field}`; a command
+  reads `REDLINE_IDENTITY_<FIELD>`. `max_concurrent_refresh` bounds the token requests in
+  flight.
+- A JWT's `exp` claim sets the token lifetime when no `expires_extract` or `ttl_s` does.
+- `[auth] fail_on_401_ratio` (default 0.5) stops a run when most responses are 401 for three
+  seconds, with the error `credentials rejected`. Responses the scenario expects to be 401
+  are not counted; `0` turns the guard off.
+- Flow `extract` reads a whole list: a JSON path with `[*]` and `pick = "first"` (default),
+  `"last"` or `"random"` (seeded by the scenario `seed`), so sessions open different items.
+  An empty list ends the flow with error class `empty`.
+- A users profile holds N virtual users open: `mode = "users"` with `stages = [{ users, duration_s }]`
+  (or `users` and `duration_s`), or `redline load --users N --duration D` and
+  `--user-stages 50:2m,100:2m`. This is a closed model: the number held does not depend on the
+  server's speed, each stage reports its users and request rate, and the verdict is
+  `closed model` with no knee. Users are split over the workers and agents.
+- `redline load --fail-flow-p95-ms NAME=X` (repeatable) exits 1 when flow NAME's p95 journey
+  latency, think time included, exceeds X ms. An unknown flow name is a usage error. Runs
+  carry `summary.latency_unit = "request"`; the step table notes the unit.
+- The `json_count` response check: `{ json_count = "$.items[*]", min = 1 }` (with `min`,
+  `max` or both) fails a response whose list is too short or too long (`assertion`).
+
+### Changed
+
+- Remote agents declare their message protocol (`v`, now 2). A scenario with flows needs
+  protocol 2 on every agent: an older agent is refused before the run starts, because its
+  step histograms count whole journeys. Plain-request scenarios run on any agent.
+- `max_inflight` counts plain requests on the wire. Flows are limited by `max_sessions`.
+- For scenarios with flows, a step's latency and counts are per request. Before, each step
+  recorded the whole journey, so a step's p95 included its flow's think time. A request is
+  timed from its own start, and `sent`, `ok` and `err` count requests. A flow is one arrival:
+  the new `arrivals` count and the `achieved` rate count arrivals, `request_rps` counts
+  requests, and the flow's whole-journey numbers stay in `summary.flows`. Scenarios without
+  flows are unchanged.
+- Load scenarios no longer send one virtual user's cookies to another. A scenario that
+  depended on the shared cookies (one login request, then many cookie-less requests) must
+  declare the cookie as an identity `cookies` entry. `cookies = "none"` turns off the
+  response cookies altogether, so only declared cookies are sent.
+- Load scenarios: values from `{var:...}` and `{data:...}` in a request path are URL-encoded
+  (`/` and `?` inside a value stay in one segment; query values use `+`/`%` encoding). Use
+  `{raw:var:name}` or `{raw:data:source.column}` for the old, unencoded insert. A path that
+  is exactly one `{data:source.path}` placeholder, or one after a single `/`, stays raw.
+  Generated scenarios from
+  `load init --from-traces` use `{raw:data:...}`.
+- `instrument_dbapi(module, engine_connections=...)`: `"skip"` (default) leaves connections
+  that SQLAlchemy opens on the driver unwrapped while an engine is instrumented, and
+  `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
+  engine is executing, so an application that uses an engine and direct connections on one
+  driver gets each statement recorded once.
+- The task-queue integration is tested against a real Redis broker and a two-process pre-fork
+  worker in the integration CI job: linked jobs, one job per retry, spans recorded in a child
+  process, a store every child writes to, a warm restart without lost or doubled jobs, and
+  scheduled tasks as root jobs.
+- The unattributed-time check counts only the request thread's spans as coverage, so parallel
+  pool work no longer hides a gap on the request thread. Its finding reports `thread_ms`.
+- Requests tagged with a running load run are no longer all kept. The new settings
+  `run_sample_rate` (default 1.0) and `run_sample_max_per_s` (default 50, per process) cap
+  them; slow and failed requests and the probe are never capped. Set
+  `run_sample_max_per_s = 0` to keep every tagged request as before. Each worker process has
+  its own budget.
+- The bottleneck table scales each step's query and route counts by the sampling ratio
+  (requests seen over requests kept) and reports `sampling_ratio` per step. Means are not
+  scaled. Traces kept for another reason (error, slow, sample rate) are counted as they are.
+
+### Fixed
+
+- Load runs count each request of a flow in the step it is sent in, not the step its arrival
+  was scheduled in: latency, counts, errors and the `step` of `X-Redline-Run` follow the send
+  time, so think time no longer moves a slow step's requests into an earlier step or the knee.
+  Arrivals still count in their scheduled step.
+- The run summary's `recording` block includes the application's last sample interval: the
+  generator waits one sample interval after the last step before it reads the counters, so the
+  last second of requests is no longer missing from `seen` and `kept`.
+- SQL Server permission results are cached separately for each connection source. Live
+  tests cover least-privilege catalog and index advice, async plans and pooled connection cleanup.
+- The recording probe shares request rendering with load workers and can verify each registered
+  instance using repeatable `--probe-url` options. It reports HTTP status, and per-identity auth
+  refresh accounts for time spent fetching tokens.
+- Recorder queue drops are attributed to the originating run and step even when runs overlap.
+  Merged worker-saturation verdicts keep each instance's samples paired with its own capacity.
+- Automatic DB-API instrumentation preserves Django's native connections and avoids duplicate SQL
+  spans. Raw cursor row counts only include non-null `fetchval()` results, because a null scalar
+  can also signal the end of the result set.
+- Late thread traces are saved at their deadline with a truncation tag. Cancelled futures and idle
+  AnyIO workers no longer count as late work or inflate server concurrency.
+- Raw SQL N+1 fixes handle separate execution and fetch, stable SQLAlchemy binds and one-shot
+  iterables. Automated diffs preserve the result row shape.
+- The raw SQL N+1 detector offers no rewrite when the loop may change or reassign a bound value
+  or the iterable, or creates or reassigns the connection or cursor. Before, a "high" confidence
+  diff could read a value or receiver too early and return empty results.
+- When a raw SQL rewrite is withheld (a value assigned inside the loop, `.one()`,
+  `.mappings().all()`, a later fetch and similar), the finding names the reason instead of
+  showing generic `IN :ids` code.
+- Docs: corrected the qualification status of MySQL, SQL Server, the Celery pre-fork worker,
+  the shared PostgreSQL store and RQ/Dramatiq.
+
+- A stored run's config holds no value of the `[auth]` token request. Every literal header,
+  JSON or body value of `auth.request` is masked whatever its name (only `{identity:field}`
+  placeholders stay), so a credential under a name the key-based mask did not know is no
+  longer stored.
+- Agents received identities without their `fields`, so a per-identity token request could
+  not render `{identity:field}` on a remote generator. Identity headers, cookies and fields sent
+  to an agent are now bounded (256 entries, 4,096 characters each, no line breaks).
+- A token is read when each request is sent, not copied when the arrival starts. A flow with
+  long think time no longer sends a token that expired during its pauses.
+- A token with a lifetime shorter than `refresh_before_s` is refreshed at half its lifetime
+  (at most once a second) instead of every 0.5 s.
+- An identity's `Authorization` header no longer overrides the refreshed token; the scenario
+  is refused when an identity sets the token header.
+- The recording probe is built like a worker's request: scenario headers, the first
+  identity, the `[auth]` token and one data row, and it can be a flow's first `GET` step
+  when a scenario has no plain `GET`. Before, a scenario that needed a token or a
+  `{data:...}` path had its probe rejected or raised an uncaught error. A rejected
+  credential (`401`/`403` with no trace) and a request that cannot be built are reported as
+  probe failures, and a skipped probe prints a note (a failure with `--require-recording`).
+- Virtual users on one worker no longer share cookies. A `Set-Cookie` from one user's
+  response was sent on the next user's requests through the shared connection pool. Each
+  arrival now keeps its own jar (`cookies = "per_user"`, the default).
+
+
+
+- The raw-cursor proxy forwards `execute`, `executemany` and `callproc` arguments exactly as
+  the application passed them. A `None` parameter is no longer dropped, and positional
+  parameters after the first are no longer lost. Recording still reads the same values.
+- SQL that an application ran through a direct driver connection was recorded twice when an
+  engine on the same driver was also instrumented.
+- `note_pool_wait` updates its counter under the same lock the sampler reads it with.
+- A wrapped client method that returns an awaitable without being a coroutine function (a
+  future, as some asyncio drivers do) is timed until the awaitable completes. Before, its span
+  was recorded at the moment the future was returned, so it showed no wait.
+
+
+- The Celery integration recorded no jobs in a worker that starts its pre-fork children with
+  the spawn method (the macOS default): a spawned child rebuilds the app object when it
+  unpickles a task, so the identity check dropped every task. It now compares the app's main
+  name as well. Two unnamed apps (`Celery()` with no main name) match only by identity.
+- `instrument_dbapi(psycopg2)` no longer breaks psycopg2's C functions
+  (`extras.register_default_jsonb(conn)`, `sql.Identifier(...).as_string(conn)`), including on
+  SQLAlchemy engine connections. psycopg2 connections and cursors are now recording subclasses
+  of the driver's own classes instead of proxies. Iteration over a named (server-side) cursor
+  is not counted.
+- A `multiprocessing.pool.ThreadPool` created during a request no longer tags the request with
+  `late_thread_work` or attributes its later work to that request.
+- The OpenAI and Anthropic integrations report a missing SDK class as `partial`, with a
+  warning, like the other integrations, instead of skipping it silently.
+- The pymongo integration records `Collection.watch` and `Database.watch` (`op="watch"`, also
+  for the change stream's further batches), and the Motor integration records
+  `AsyncIOMotorDatabase.command`, named by its first key.
+
+### Security
+
+Findings of the security review of this release, all fixed in the same branch with regression
+tests:
+
+- A remote agent now refuses a token request whose `auth.request.path` does not start with a
+  single `/`. An absolute URL there replaced the checked `auth.request.base_url`, so a
+  controller could aim the token request at a link-local, metadata or non-allowed address.
+- The `rec`, `identity`, `flow`, `page` and `fstep` parts of `X-Redline-Run` are dropped with
+  `run_id` and `step` when the run is unknown, and ignored when the header names no run. A
+  client could otherwise attach invented identity, flow or page tags to a trace that was
+  stored for another reason.
+- The lockfile moves `opentelemetry-api`, a dependency of the integration tests, to 1.45.3
+  (CVE-2026-126360).
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added

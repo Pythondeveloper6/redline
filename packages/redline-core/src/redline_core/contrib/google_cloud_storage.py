@@ -12,10 +12,13 @@ from __future__ import annotations
 from typing import Any
 
 from redline_core.extending import instrument_client_method, payload_size
+from redline_core.integration_status import warn_missing_targets
 
 __all__ = ["instrument_google_cloud_storage", "uninstrument_google_cloud_storage"]
 
 _originals: dict[str, Any] = {}
+#: Names this integration lists that the installed library does not have (reported as partial).
+_missing: list[str] = []
 _UPLOADS = ("upload_from_string", "upload_from_file", "upload_from_filename")
 _DOWNLOADS = (
     "download_as_bytes",
@@ -43,6 +46,7 @@ def instrument_google_cloud_storage() -> bool:
         from google.cloud.storage import Blob
     except ImportError:
         return False
+    _missing.clear()
     for name in _UPLOADS:
         if hasattr(Blob, name):
             _originals[name] = instrument_client_method(
@@ -53,6 +57,8 @@ def instrument_google_cloud_storage() -> bool:
                 target=_bucket,
                 payload_bytes=_upload_bytes if name == "upload_from_string" else None,
             )
+        else:
+            _missing.append(f"Blob.{name}")
     for name in _DOWNLOADS:
         if hasattr(Blob, name):
             _originals[name] = instrument_client_method(
@@ -63,6 +69,9 @@ def instrument_google_cloud_storage() -> bool:
                 target=_bucket,
                 result_bytes=payload_size,
             )
+        else:
+            _missing.append(f"Blob.{name}")
+    warn_missing_targets("google_cloud_storage", _missing)
     return True
 
 
@@ -71,3 +80,4 @@ def uninstrument_google_cloud_storage() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()

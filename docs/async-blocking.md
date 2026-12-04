@@ -118,12 +118,32 @@ harmless. Outside a recorded request the wrappers do nothing. It is not enabled 
 
 Limits:
 
-- Work still running when the request finishes is **not** recorded. The trace is closed, so
-  later spans are dropped; they are not attached to a finished request and are not turned
-  into a separate job the way [background tasks](fastapi.md#in-process-background-tasks)
-  are. Wait for the futures before returning if you want them counted.
+- Work still running when the request finishes is recorded as a **job trace** of its own. The
+  first span it records after the response becomes a trace with method `TASK`, route
+  `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
+  `late_thread_work` with the number of thread tasks still running when it ended, so the
+  request page shows a "Work continued after the response" notice that links to the job
+  traces tagged with the request's id. Redline keeps these jobs when it kept the request.
+  At `late_thread_job_max_s` (300 s) after the response, Redline stores any active job with
+  `late_thread_truncated=1`. Set `late_thread_jobs = false` to disable this. Cancelled
+  futures are excluded from the count. Wait for the futures before returning to keep their
+  work in the request's trace.
+
+The timeline groups the spans of a request into one **lane per thread** when work ran on more
+than one thread, the main thread first. A late job is not drawn in the request's timeline; it
+is its own trace, reached from the notice above. Time that only pool threads covered does not count
+as covered for the [unattributed-time](detectors.md#unattributed-time) check, so a parallel
+pool cannot hide a gap on the request thread; the finding reports `thread_ms`, the time only
+other threads covered.
 - Only threads started *inside* a recorded request get its context. Long-lived pool workers
   created earlier keep a clean context between tasks; each task gets its own copy.
+- The threads of a `multiprocessing.pool.ThreadPool` created inside a request are long-lived
+  workers: their spans are recorded on the request while it runs, but they are not counted in
+  `late_thread_work` and get no job trace.
+- A hand-rolled worker thread started inside a request cannot be told apart from
+  fire-and-forget work. It keeps that request's context, so the request is tagged
+  `late_thread_work` and later spans, including work a later request hands over through a
+  queue, land in the first request's late job. Start such workers at import or startup time.
 - Threads whose name starts with `redline` (the store's writer, the loop watchdog) are never
   touched. `ProcessPoolExecutor` and `multiprocessing` are not covered: a child process has no
   recorder.

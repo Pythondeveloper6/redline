@@ -45,3 +45,16 @@ def test_eager_success_failure_retry(store):
     finally:
         integration.uninstall()
         app.close()
+
+
+def test_same_app_needs_a_named_app_or_identity():
+    import pickle
+
+    from redline_core.contrib.celery import _same_app
+
+    named = celery.Celery("redline-same-app")
+    rebuilt = pickle.loads(pickle.dumps(named))  # noqa: S301 - a spawn worker rebuilds the app
+    assert rebuilt is not named and _same_app(rebuilt, named)
+    assert not _same_app(celery.Celery(), celery.Celery())  # two unnamed apps are not one
+    unnamed = celery.Celery()
+    assert _same_app(unnamed, unnamed)

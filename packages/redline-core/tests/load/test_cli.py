@@ -186,11 +186,14 @@ def test_init_writes_optional_keys_that_parse_once_uncommented(tmp_path, capsys)
     out = tmp_path / "scenario.toml"
     assert cli.main(["load", "init", "--from-openapi", str(spec), "-o", str(out)]) == 0
     text = out.read_text()
-    assert "# [auth]" in text and "# [[flows]]" in text
+    assert "# [auth]" in text and "# [[flows]]" in text and "# [[metric_sources]]" in text
     uncommented = re.sub(r"(?m)^# (?=[\[a-z])", "", text)
     out.write_text(uncommented)
     sc = load_scenario(out)
     assert sc.auth is not None and sc.auth.refresh_before_s == 30
+    assert sc.sticky_scope == "worker" and sc.max_sessions == 1000
+    (monitor,) = sc.to_dict()["metric_sources"]
+    assert monitor == {"callable": "perf_monitors:database", "mode": "live", "interval_s": 2}
     (flow,) = sc.flows
     assert [s.path for s in flow.steps] == ["/items", "/items/{var:id}"]
     assert flow.steps[1].max_ms == 500
@@ -273,6 +276,23 @@ def test_cli_run_json_and_threshold(tmp_path, capsys, http_server):
     assert doc["status"] == "done" and doc["run"]["name"] == "ci"
     assert [s["sent"] for s in doc["steps"]] == [10, 20]
     assert len(state.headers) == 30
+
+
+@pytest.mark.slow
+def test_fail_flow_p95(tmp_path, capsys, http_server):
+    _, url = http_server
+    sc = tmp_path / "flow.json"
+    flow = {"name": "visit", "steps": [{"path": "/a"}, {"path": "/a"}]}
+    sc.write_text(json.dumps({"name": "fl", "base_url": url, "flows": [flow]}))
+    base = [
+        "load", str(sc), "--rps", "5", "--duration", "2s", "--workers", "1", "--no-store",
+    ]  # fmt: skip
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit=0.001"]) == 1
+    assert "FAIL: flow visit p95" in capsys.readouterr().out
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit=60000"]) == 0
+    # a flow the scenario does not have is a usage error, before any run
+    assert cli.main([*base, "--fail-flow-p95-ms", "nope=5"]) == 2
+    assert cli.main([*base, "--fail-flow-p95-ms", "visit"]) == 2
 
 
 @pytest.mark.slow

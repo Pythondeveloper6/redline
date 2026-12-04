@@ -146,7 +146,7 @@ function RunDetail({ id }: { id: string }) {
         {steps.length > 0 && mx.data && mx.data.steps.length > 0 && <div className="mt-2 border-t border-line pt-2"><ResourceChart steps={steps} metrics={mx.data.steps} /></div>}
       </section>
 
-      <RunInsights summary={run.summary} metrics={mx.data} />
+      <RunInsights summary={run.summary} metrics={mx.data} steps={steps} />
 
       {steps.length > 0 && (
         <section className="card overflow-x-auto" aria-label="Steps table">
@@ -170,6 +170,13 @@ function RunDetail({ id }: { id: string }) {
               </tr>))}
             </tbody>
           </table>
+          {run.summary?.flows && Object.keys(run.summary.flows).length > 0 && (
+            <p className="m-0 px-3 py-2 text-[12px] text-muted">
+              {run.summary.latency_unit === 'request'
+                ? 'Step latency is per request; a flow’s whole journey is in the flow results.'
+                : 'This run was recorded before per-request latency: a flow step’s latency includes its think time.'}
+            </p>
+          )}
         </section>
       )}
 

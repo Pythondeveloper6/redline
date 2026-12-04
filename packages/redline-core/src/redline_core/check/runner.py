@@ -167,6 +167,7 @@ def run_suite(
     redactor: Any = None,
     environ: Mapping[str, str] | None = None,
     git: Mapping[str, Any] | None = None,
+    registration_wait_s: float = 0.0,
 ) -> CheckResult:
     """Run ``suite`` against ``base_url``.
 
@@ -232,6 +233,8 @@ def run_suite(
     successes = 0
     stopped_reason: str | None = None
     try:
+        if registration_wait_s and sink is not None:
+            time.sleep(registration_wait_s)
         with httpx.Client(
             transport=transport,
             timeout=suite.timeout_s,

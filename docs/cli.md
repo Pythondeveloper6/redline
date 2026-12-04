@@ -17,6 +17,7 @@ redline export --store DB [ID --html OUT]   OTLP preview/send, or one HTML summa
 redline digest --store DB --webhook URL    post newly seen issues to a chat webhook
 redline init                          write a starter redline.toml and update .gitignore
 redline load init ...                 write a scenario file
+redline load report RUN_ID --register-url URL ...   rebuild a run's merged bottleneck table
 redline check record|compare|run|init|show|ratchet|comment|verify|findings|compare-live   refactor check: prove a refactor is safe
 redline instrumentation --store DB    what redline cannot see (inactive integrations, truncated traces, drops)
 redline mcp --store DB                serve read-only tools to an AI agent over MCP (stdio)
@@ -128,7 +129,12 @@ redline check comment REPORT            post a report as the sticky PR comment (
 redline check verify  REPORT --kind K   is a finding gone, still_present or inconclusive? (exit 0 only when gone)
 redline check findings REPORT [--new-only]  list findings, with an agent brief each (exit 1 when any are new)
 redline check compare-live SUITE --old URL --new URL  alternate requests between two running versions
+redline check growth SUITE --dataset ROWS URL --dataset ROWS URL  compare across data sizes
+redline check plan EXPLAIN.json --out FILE  save a query-plan baseline
+redline check plan EXPLAIN.json --baseline FILE  compare against a query-plan baseline
 ```
+
+See [data-growth checks](refactor-check.md#data-growth-checks) and [query-plan baselines](explain.md#track-query-plan-changes) for examples.
 
 `SUITE` is a `.toml` or `.json` [suite file](refactor-check.md#the-suite-file).
 

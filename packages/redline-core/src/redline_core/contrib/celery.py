@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from typing import Any
 
 from ..jobs import job, propagation_headers, tag
 
 _active = ContextVar("redline_celery_job", default=())
+
+
+def _same_app(task_app: Any, app: Any) -> bool:
+    """Whether a task belongs to ``app``. A worker started with the spawn method (the macOS
+    default) rebuilds the app object when it unpickles a task, so identity is not enough: the
+    application's main name decides. Two unnamed apps (``main`` is ``None``) only match by
+    identity."""
+    main = getattr(app, "main", None)
+    return task_app is app or (main is not None and getattr(task_app, "main", None) == main)
 
 
 class CeleryIntegration:
@@ -30,7 +40,7 @@ class CeleryIntegration:
     def pre(self, task_id=None, task=None, **kwargs):
         if (
             task is None
-            or task.app is not self.app
+            or not _same_app(task.app, self.app)
             or (self.task_filter and not self.task_filter(task.name))
         ):
             return

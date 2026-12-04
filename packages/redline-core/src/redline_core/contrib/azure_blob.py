@@ -15,10 +15,13 @@ from __future__ import annotations
 from typing import Any
 
 from redline_core.extending import instrument_client_method, payload_size
+from redline_core.integration_status import warn_missing_targets
 
 __all__ = ["instrument_azure_blob", "uninstrument_azure_blob"]
 
 _originals: dict[str, Any] = {}
+#: Names this integration lists that the installed library does not have (reported as partial).
+_missing: list[str] = []
 _OPS = {"upload_blob": "upload", "download_blob": "download", "delete_blob": "delete"}
 
 
@@ -42,6 +45,8 @@ def _patch(cls: Any, label: str) -> None:
                 target=_container,
                 payload_bytes=_upload_bytes if op == "upload" else None,
             )
+        else:
+            _missing.append(f"{label}.{name}")
 
 
 def instrument_azure_blob() -> bool:
@@ -52,6 +57,7 @@ def instrument_azure_blob() -> bool:
         from azure.storage.blob import BlobClient
     except ImportError:
         return False
+    _missing.clear()
     _patch(BlobClient, "sync")
     try:
         from azure.storage.blob.aio import BlobClient as AsyncBlobClient
@@ -59,6 +65,7 @@ def instrument_azure_blob() -> bool:
         pass
     else:
         _patch(AsyncBlobClient, "aio")
+    warn_missing_targets("azure_blob", _missing)
     return True
 
 
@@ -67,3 +74,4 @@ def uninstrument_azure_blob() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()

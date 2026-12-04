@@ -151,9 +151,11 @@ patching both would record each query twice.
 
 !!! warning "One path per query"
 
-    Use exactly one capture path per database driver: the ORM's (Django, SQLAlchemy) *or*
-    the driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
-    use SQLAlchemy's asyncpg dialect, every query is recorded twice.
+    Use exactly one capture path per query: the ORM's (Django, SQLAlchemy) *or* the
+    driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
+    use SQLAlchemy's asyncpg dialect, every query is recorded twice. (Raw DB-API cursors on
+    a driver that an instrumented engine also uses are the exception: see
+    [Raw DB-API cursors](#raw-db-api-cursors).)
 
 ## Raw DB-API cursors
 
@@ -161,6 +163,12 @@ SQL that bypasses the engine is recorded too. With an instrumented SQLAlchemy en
 `engine.raw_connection()` called from your code returns a thin proxy: `cursor().execute`,
 `executemany` and `callproc` become `sql` spans with `source="raw_cursor"`. An `executemany`
 is one span with a `batch_size`, not one span per row.
+
+Fetching is counted too. `fetchone`, `fetchmany`, `fetchall`, `fetchval` and iteration add the rows read
+to the statement's span as `rows`, and the time spent in the driver's fetch calls as `fetch_s`.
+Once that fetch time reaches 5 ms, a `custom` child span named `fetch` is recorded, so a slow
+read of a large result is attributed instead of appearing as unattributed time.
+For `fetchval`, a null result is ambiguous, so only non-null values add to the row count.
 
 For a driver used with no engine at all, opt in once at startup:
 
@@ -171,13 +179,41 @@ from redline_core.contrib.dbapi import instrument_dbapi
 instrument_dbapi(sqlite3)  # patches sqlite3.connect; undo with uninstrument_dbapi(sqlite3)
 ```
 
+An application can use an engine and direct driver connections on the same driver. Each
+statement is recorded once: SQL that SQLAlchemy runs is recorded by the engine events, and
+SQL your code sends through a direct connection is recorded by the proxy.
+
+```python
+instrument_dbapi(sqlite3)                              # default: engine_connections="skip"
+instrument_dbapi(sqlite3, engine_connections="record") # wrap engine connections too
+```
+
+With `"skip"` (default), connections that SQLAlchemy opens on the driver stay unwrapped while
+an engine is instrumented; with `"record"` they are wrapped, and the proxy stays quiet during
+engine statements so nothing is counted twice.
+
 Limits: statements run through `connection.connection.cursor()` of a SQLAlchemy
 `Connection` and connections opened before `instrument_dbapi` was called are not recorded.
+An engine that is not instrumented, on a driver where another engine is instrumented, is
+treated the same as the instrumented one under `"skip"`: its statements are not recorded.
+Use `"record"` for that mix.
 
 `redline instrumentation` lists every loaded raw driver (psycopg2, pymysql, MySQLdb, pyodbc,
 pymssql, oracledb, cx_Oracle) as `dbapi:<driver>: active` or `inactive`. Inactive means SQL
-sent through that driver's own `connect()` is not recorded. `auto_instrument` never wraps a
-driver, because SQLAlchemy calls the same `connect()` and the SQL would be recorded twice.
+sent through that driver's own `connect()` is not recorded. Set `auto_instrument="on"`
+to wrap drivers already loaded when Redline installs. Or call `instrument_dbapi(module)`
+after importing a driver. Django connections use Django’s execute wrapper. Automatic
+instrumentation also leaves SQLAlchemy’s psycopg2 connections native for driver setup.
+Direct DB-API connections are still wrapped.
+
+psycopg2 is not given a proxy: its C functions (`extras.register_default_jsonb(conn)`,
+`sql.Identifier(...).as_string(conn)`, `register_type`) accept only real driver objects. Its
+connections and cursors are instead subclasses of the driver's own classes, created through
+`connection_factory` and `cursor_factory`; a factory you pass (`DictConnection`,
+`RealDictCursor`) is kept and extended. `execute`, `executemany` and `callproc` are recorded
+and fetches set `rows` and `fetch_s` as on other drivers, except iteration over a named
+(server-side) cursor, which is not counted. A `connection_factory` passed positionally leaves
+that connection unrecorded.
 
 ## Marshmallow
 
@@ -208,18 +244,29 @@ imports its library only when called and returns `False` if it is not installed,
 without the library is unaffected. Filters, documents, message keys and bodies, object names,
 URLs and credentials are never captured, and an error is recorded as its class name.
 
-| Integration | What a span covers | Target | Size |
-|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, and each network batch of a `find()` cursor (`op="find"`) | `database.collection` | none |
-| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes |
-| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body |
-| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text |
-| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data |
+| Integration | What a span covers | Target | Size | Tested with |
+|---|---|---|---|---|
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, index creation and deletion, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); database-level `aggregate` and `command`, with `command` named by its first key (`op="dbStats"`); and `Collection.watch` and `Database.watch` (`op="watch"`) when the change stream opens, with its further batches also named `watch`. Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
+| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.0.2 to <3 |
+| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.3.0 to <2 |
+| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 2.10.0 to <4 |
+| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.19.0 to <13 |
+
+The contract matrix tests supported minimum and latest versions against installed client
+libraries. It runs on pull requests and weekly. When an expected method is missing,
+`integration_status()` and `redline instrumentation` report `partial` and list the missing targets.
+The Motor, OpenAI and Anthropic integrations report a missing class or method the same way.
 
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
-Asynchronous drivers (motor, aiokafka) are not covered; wrap their coroutine methods with the helper.
+Call `instrument_motor()` for Motor. It records awaited operations, fetches from find,
+aggregate, raw aggregation and index-list cursors, database-level aggregate calls, and
+`AsyncIOMotorDatabase.command` (named by its first key). Motor change streams (`watch`) run
+in Motor's worker thread and are not recorded by `instrument_motor()`.
+The latest-version contract checks include Motor. Use Motor instrumentation alone for
+a Motor application to keep its internal PyMongo calls from producing duplicate spans.
+aiokafka is not covered; wrap its coroutine methods with the helper.
 
 ## Threads and pools
 
@@ -235,7 +282,10 @@ threads do not inherit `contextvars`. `instrument_threads()` patches `ThreadPool
 and `Thread.start` so the work runs in a copy of the request's context. The spans appear under
 the request, each with the thread's name in `data["thread"]`. It is process-wide, reversible
 with `uninstrument_threads()`, and never enabled by `auto_instrument`. Work that outlives the
-request is not recorded. Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
+request is recorded as a linked job trace (`thread:<name>`). The threads of a
+`multiprocessing.pool.ThreadPool` are treated as long-lived: they record while the request
+runs but do not tag the request or start a job.
+Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
 
 ## GraphQL
 

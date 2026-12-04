@@ -4,6 +4,7 @@ import { ago } from '../lib/format'
 import { useNow } from '../lib/hooks'
 import { registerRoute } from '../lib/routes'
 import { GitChip, SummaryBadges, useCheckAccess } from '../components/CheckParts'
+import GrowthReport from '../components/GrowthReport'
 import { LoadError } from '../components/Unsupported'
 import { Empty, I, Icon, Pill, Spinner, useAsync } from '../components/ui'
 
@@ -68,6 +69,7 @@ export default function Checks() {
           </table>
         </div>
       )}
+      <GrowthReport />
     </div>
   )
 }

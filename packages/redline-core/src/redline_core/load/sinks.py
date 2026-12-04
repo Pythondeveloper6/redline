@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import tempfile
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -41,6 +44,32 @@ __all__ = [
 log = logging.getLogger("redline.load")
 
 STORE_RUN_METHODS = ("save_run", "save_run_step", "finish_run")
+
+
+_PLACEHOLDER = re.compile(r"\{identity:[A-Za-z_][A-Za-z0-9_]{0,63}\}")
+
+
+def _masked_template(value: Any) -> Any:
+    """A value of the token request with every literal part masked and every
+    ``{identity:field}`` placeholder kept (it names where the value comes from)."""
+    if isinstance(value, Mapping):
+        return {k: _masked_template(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_masked_template(v) for v in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if not isinstance(value, str):
+        return MASK
+    out: list[str] = []
+    pos = 0
+    for m in _PLACEHOLDER.finditer(value):
+        if m.start() > pos:
+            out.append(MASK)
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(value):
+        out.append(MASK)
+    return "".join(out)
 
 
 def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, Any]:
@@ -87,6 +116,19 @@ def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, 
             item["body"] = r.body(item["body"], ctype)[0]
         return item
 
+    def identity(item: Any) -> Any:
+        if not isinstance(item, Mapping):
+            return item
+        item = dict(item)
+        if "headers" in item:
+            item["headers"] = headers(item["headers"])
+        for key in ("cookies", "fields"):  # values are secrets as far as a store is concerned
+            if isinstance(item.get(key), Mapping):
+                item[key] = dict.fromkeys(item[key], MASK)
+        return item
+
+    if isinstance(out.get("identities"), (list, tuple)):
+        out["identities"] = [identity(item) for item in out["identities"]]
     requests = out.get("requests")
     if isinstance(requests, (list, tuple)):
         out["requests"] = [request(item) for item in requests]
@@ -140,12 +182,14 @@ def redact_config(config: Mapping[str, Any], redactor: Any = None) -> dict[str, 
         request = auth.get("request")
         if isinstance(request, Mapping):
             request = dict(request)
-            if "headers" in request:
-                request["headers"] = headers(request["headers"])
+            # every literal value of the token request is a credential as far as a store is
+            # concerned, whatever its name; only {identity:field} placeholders stay visible
+            if "headers" in request and isinstance(request["headers"], Mapping):
+                request["headers"] = {k: _masked_template(v) for k, v in request["headers"].items()}
             if "json" in request:
-                request["json"] = r.mapping(request["json"])
-            if isinstance(request.get("body"), str):
-                request["body"] = MASK
+                request["json"] = _masked_template(request["json"])
+            if request.get("body") is not None:
+                request["body"] = _masked_template(request["body"])
             auth["request"] = request
         out["auth"] = auth
     return out
@@ -359,7 +403,14 @@ class MultiSink:
                     log.exception("redline load: %s.save_metrics failed", type(sink).__name__)
 
     def resource_report(self, run_id: str, knee_step: int | None) -> dict[str, Any] | None:
-        """The first sink's answer: sinks that cannot hold metrics are skipped."""
+        """The resource samples of the run. One sink's report is returned as it is; several
+        (one run registered with several applications) are merged step by step and the
+        limiting resource is worked out again from the merged samples. Sinks that cannot hold
+        metrics are skipped."""
+        from ..run_metrics import limiting_resource
+        from .merge import merge_resource_steps
+
+        reports: list[dict[str, Any]] = []
         for sink in self.sinks:
             method = getattr(sink, "resource_report", None)
             if not callable(method):
@@ -370,8 +421,51 @@ class MultiSink:
                 log.exception("redline load: %s.resource_report failed", type(sink).__name__)
                 continue
             if report:
-                return report  # type: ignore[no-any-return]
-        return None
+                reports.append(report)
+        if not reports:
+            return None
+        if len(reports) == 1:
+            return reports[0]
+        steps = merge_resource_steps([r.get("steps") or [] for r in reports])
+        return {"steps": steps, "limiting_resource": limiting_resource(steps, knee_step)}
+
+    def _trace_sinks(self) -> list[Any]:
+        return [s for s in self.sinks if callable(getattr(s, "has_run_trace", None))]
+
+    def missing_applications(self, run_id: str) -> list[str]:
+        """The labels of the registered applications that hold no trace tagged with the run.
+        Used after a failed recording probe, to say which application did not record it."""
+        missing = []
+        for sink in self._trace_sinks():
+            try:
+                found = bool(sink.has_run_trace(run_id))
+            except Exception:  # an application that cannot be asked has not recorded it
+                found = False
+            if not found:
+                missing.append(str(getattr(sink, "label", type(sink).__name__)))
+        return missing
+
+    def has_run_trace(self, run_id: str) -> bool:
+        """Whether every registered application recorded a trace tagged with the run."""
+        return bool(self._trace_sinks()) and not self.missing_applications(run_id)
+
+    def bottlenecks(self, run_id: str) -> dict[str, Any] | None:
+        """One bottleneck table for the run, merged over the applications that have one."""
+        from .merge import merge_bottlenecks
+
+        parts = []
+        for sink in self.sinks:
+            method = getattr(sink, "bottlenecks", None)
+            if not callable(method):
+                continue
+            try:
+                payload = method(run_id)
+            except Exception:
+                log.exception("redline load: %s.bottlenecks failed", type(sink).__name__)
+                continue
+            if payload:
+                parts.append((str(getattr(sink, "label", type(sink).__name__)), payload))
+        return merge_bottlenecks(parts) if parts else None
 
     def step(self, run_id: str, step: StepResult) -> None:
         self._each("step", run_id, step)
@@ -415,8 +509,21 @@ class HttpSink:
 
             client = httpx.Client(timeout=timeout)
         self._client = client
+        self.clock_offset_ms: float | None = None
 
-    def _call(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
+    @property
+    def label(self) -> str:
+        """The application's Redline mount, with any password removed (for messages)."""
+        return self._shown
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        missing_ok: bool = False,
+    ) -> Any:
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         try:
             response = self._client.request(
@@ -426,6 +533,8 @@ class HttpSink:
             raise RegisterError(
                 f"cannot reach the application at {self._shown}: {type(exc).__name__}"
             ) from None
+        if missing_ok and response.status_code == 404:
+            return None
         if response.status_code >= 400:
             code = ""
             try:
@@ -444,7 +553,9 @@ class HttpSink:
 
     def preflight(self) -> None:
         """Fail early: the application is reachable and accepts this token."""
+        started = time.time()
         response = self._call("GET", "api/meta")
+        ended = time.time()
         try:
             meta = response.json()
         except Exception:
@@ -454,6 +565,12 @@ class HttpSink:
                 f"{self._shown} does not look like a Redline mount (api/meta has no version)"
             )
 
+        stamp = meta.get("server_epoch")
+        if type(stamp) in (float, int) and math.isfinite(stamp) and 0 <= ended - started <= 0.1:
+            self.clock_offset_ms = (stamp - (started + ended) / 2) * 1000
+        else:
+            self.clock_offset_ms = None
+
     def has_run_trace(self, run_id: str) -> bool:
         """Whether the application holds a trace tagged with this run (the recording probe)."""
         from urllib.parse import quote
@@ -461,6 +578,14 @@ class HttpSink:
         response = self._call("GET", f"api/traces?tag=run_id:{quote(run_id, safe='')}&limit=1")
         data = response.json()
         return bool(isinstance(data, Mapping) and data.get("items"))
+
+    def bottlenecks(self, run_id: str) -> dict[str, Any] | None:
+        """This application's bottleneck table for the run (``None`` when it has none)."""
+        data = self._call("GET", f"api/runs/{run_id}/bottlenecks", missing_ok=True)
+        if data is None:
+            return None
+        payload = data.json()
+        return payload if isinstance(payload, Mapping) else None
 
     def save_metrics(self, run_id: str, step: int, values: dict[str, float], ts: float) -> None:
         self._call("POST", f"api/runs/{run_id}/metrics", {"step": step, "values": values, "ts": ts})
@@ -473,6 +598,9 @@ class HttpSink:
 
     def start(self, meta: RunMeta) -> None:
         row = meta.to_dict()
+        config = dict(meta.config)
+        if self.clock_offset_ms is not None:
+            config["clock_offset_ms"] = self.clock_offset_ms
         self._call(
             "POST",
             "api/runs/register",
@@ -480,7 +608,7 @@ class HttpSink:
                 "id": row["id"],
                 "name": row.get("name") or "",
                 "created_at": row["created_at"],
-                "config": row.get("config") or {},
+                "config": config,
             },
         )
 
@@ -510,6 +638,10 @@ class HttpSink:
         try:
             self._call("POST", f"api/runs/{run_id}/finish", {"status": status, "summary": summary})
         finally:
-            close = getattr(self._client, "close", None)
-            if callable(close):
-                close()
+            self.close()
+
+    def close(self) -> None:
+        """Release the HTTP client (``finish`` does this for a registered run)."""
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()

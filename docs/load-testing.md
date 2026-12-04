@@ -59,7 +59,8 @@ the session waits `think_s` between its steps like a person reading a page, and 
 law the number of sessions in flight is the arrival rate times the session length. 20 arrivals
 per second with 5 s of think time holds about 100 sessions at once, and the run reports the
 peak per step ([Sessions and think time](#sessions-and-think-time)). The offered load still
-does not fall when the server slows.
+does not fall when the server slows. To ask the question directly, with N users held open
+whatever the server does, use the [users mode](#users-closed-model) (a closed model).
 
 ### Coordinated omission
 
@@ -147,7 +148,8 @@ verdict: saturated (knee at step 8 (80 rps): error rate 3.1% > 1%)
 
 ### Correlating with the app
 
-Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. A Redline-instrumented
+Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. Calibrated generators
+also send `sent=<epoch milliseconds>` for queue timing. A Redline-instrumented
 app turns it into the trace tags `run_id` and `step`, as long as that run is in the app's
 store and running (or ended less than a minute ago): a made-up header tags nothing, and a
 run with `--no-store`, or written to another store, does not tag the app's traces. The
@@ -155,8 +157,35 @@ run with `--no-store`, or written to another store, does not tag the app's trace
 those tags with the per-query summaries, so the app must be recording the load. Remember
 [sampling](production.md#sampling): in a profile that keeps 5% of requests you still get
 enough traces at high rps, but at 5 rps you may get none. Requests tagged with a run that
-is registered in the app's store and running are always kept (`sampled_by` is `run`), so a
-low-rate step still produces traces without changing `sample_rate`.
+is registered in the app's store and running are kept (`sampled_by` is `run`), so a low-rate
+step still produces traces without changing `sample_rate`. They are kept at `run_sample_rate`
+(default 1.0) and at most `run_sample_max_per_s` a second (default 50) in each app process,
+so a high-rps run does not make the recorder the bottleneck. Each process has its own budget.
+Slow and failed requests and the probe are kept whatever the budget says.
+
+The header takes a `rec=` part as well, set by `redline load --recording`: `sampled` (the
+default, the budget above), `full` (every request is kept, no cap: measures the recorder at
+full load) or `off` (the app captures nothing for that run: the application's own latency
+without Redline). The bottleneck table scales each step's counts by the sampling ratio
+(requests seen over requests kept), so counts stay comparable to the generator's; the
+means are not scaled, and a step with nothing kept shows no sample.
+
+The run summary includes a `recording` block with the mode, the number of steps with
+recorder data, and totals from those measured samples. Counts are null when recorder
+data is unavailable. The built-in stores attribute queue drops to the run and step that
+produced each trace, even when runs overlap. The application writes its counters once a
+second, so the generator waits about a second after the last step before it reads them.
+
+To estimate the latency cost of recording, compare the same step with both modes:
+
+```sh
+redline load scenario.toml --rps 100 --duration 30s --recording sampled
+redline load scenario.toml --rps 100 --duration 30s --recording off --no-probe
+```
+
+Subtract the recording-off p50 from the sampled p50 to estimate the median latency
+difference under the same offered load. The per-step recorder time reports measured
+recorder work per request and can help explain that difference.
 
 The run itself (its steps and latency histograms) is written to the same store the app
 uses. The default is `.redline/redline.db` in the working directory, and `--store` points
@@ -166,9 +195,18 @@ it under **Load**.
 ### Checking that the app records the run
 
 Before the first step, `redline load` can send one harmless request (the scenario's first
-enabled `GET`, tagged `step=probe`, which the bottleneck analysis ignores) and look for the
-trace it should have produced. If none appears it says why it usually happens: the app uses
-a different store than the run, sampling dropped the request, or recording is disabled.
+enabled `GET`, or, when there is none, the first step of the first flow if that step is a
+`GET` without extracted values; tagged `step=probe`, which the bottleneck analysis ignores)
+and look for the trace it should have produced. The probe is built the way a worker builds a
+request: it sends the scenario and request headers, an identity selected by the scenario,
+that identity’s token when `per_identity = true`, and one data row, so a scenario that needs a login reaches the application as a logged-in
+user. If none appears it says why it usually happens: the app uses a different store than
+the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer is reported as a rejected credential even when the app recorded
+the failed request. A request that cannot be built (a missing
+data column, a token that cannot be fetched) is a probe failure. The probe reports the HTTP
+status when available. The response’s Date header provides a coarse clock offset for the
+console. Remote queue estimates use the separately calibrated application clock. When the
+scenario has no safe request, the probe is skipped with a note.
 
 - With `--store-url` or `--register-url` the probe is on by default and only warns.
 - With a file store it is off, so existing runs send no extra request; add `--probe` to turn
@@ -192,6 +230,21 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   `--token-file`, never from the command line. The generator checks the application is
   reachable and accepts the token before the first request, and only runs registered this
   way can be changed over HTTP, never runs written by a local process.
+- **Several application instances, no PostgreSQL.** Repeat the flag, one URL per instance,
+  each instance with its own store file:
+  `redline load scenario.toml --register-url https://app-1/_redline --register-url https://app-2/_redline`.
+  The run is registered with every instance, and the bottleneck tables are merged when it
+  ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
+  of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
+  step. A worker-saturation verdict uses the measured capacity and in-flight samples from
+  the same instance. The recording probe passes when every instance records the run and
+  names any instance with missing traces. Behind a load balancer, pass a direct application
+  base URL in `--probe-url` for each `--register-url`, in the same order. Probe targets receive
+  the scenario’s request headers and credentials. Use only trusted application URLs.
+  The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
+  it later, from the instances' stores, run
+  `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
+  (optionally `--json OUT`, which writes `{run_id, bottlenecks}`).
 
 ## Profiles
 
@@ -208,6 +261,24 @@ Results are reported **per step**. A ramp is reported in steps too (each at the 
 rate at the step's midpoint), so the knee finder works on it. Prefer `steps` when looking
 for a knee: each step is long enough for a stable p95, and "the server held 70 rps and
 broke at 80" is a sentence you can act on.
+
+### Users (closed model)
+
+When the question is "how does it behave with N people logged in", set the users, not a rate:
+
+```toml
+[profile]
+mode = "users"
+stages = [{ users = 50, duration_s = 120 }, { users = 100, duration_s = 120 }]
+```
+
+On the command line: `--users 100 --duration 2m` or `--user-stages 50:2m,100:2m`. Each user runs
+its sessions one after another (a request, or a flow with its think time), so the number open
+stays at the stage's count whatever the server's speed: a slow app gets fewer requests per second,
+not more users. Users are split over the workers (and agents) and each stage reports its users,
+request rate and latency. The verdict is `closed model`: there is no rate to find a knee for. A
+zero-think plain request is a loop at full speed, so cap it with `connections`. `poisson`, `rps`
+and the ramp keys do not apply to this mode.
 
 ### Spikes, soaks and custom shapes
 
@@ -302,10 +373,13 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `profile` | constant 10 rps for 30 s | See [Profiles](#profiles) |
 | `workers` | min(CPUs, 8) | Worker **processes** |
 | `connections` | `64` | Keep-alive connections per worker |
-| `max_inflight` | `1000` | In-flight cap per worker; arrivals beyond it are counted `dropped` |
+| `max_inflight` | `1000` | In-flight HTTP cap per worker, including active flow requests. Plain arrivals beyond the cap count as `dropped` |
+| `max_sessions` | `10000` | Flows (sessions) open at once per worker. A thinking session holds a session, not a request slot |
+| `sticky_scope` | `"worker"` | With `identity_mode = "sticky"`: `"worker"` gives each worker process one identity; `"session"` gives each arrival the next identity in turn |
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
 | `ui_url` | config `mount_path`, else `/_redline` | Where the Redline UI is mounted (path on `base_url`'s host, or a full URL); only used for the printed link |
 | `identities`, `identities_file`, `identity_mode` | none | Many users instead of one: see [Identities](#identities) |
+| `cookies` | `"per_user"` | `"per_user"`: each virtual user (flow or request) keeps the cookies its own responses set. `"none"`: only the cookies a scenario declares are sent. See [Cookies](#cookies) |
 | `data` | none | CSV / JSON Lines files that fill `{data:source.column}`: see [Data feeds](#data-feeds) |
 | `auth` | none | A token provider refreshed during the run: see [Token refresh](#token-refresh) |
 | `flows` | none | Weighted journeys of chained requests: see [Flows](#flows). `requests` may then be empty |
@@ -337,8 +411,16 @@ Rendered separately for every request:
 | `{random_int:A:B}` | a random integer from A to B, inclusive |
 | `{random_choice:a\|b\|c}` | one of the listed values |
 | `{uuid}` | a fresh random UUID (32 hex digits, no dashes) |
-
 | `{data:source.column}` | a value from a [data feed](#data-feeds); also works in headers, JSON and raw bodies |
+| `{var:name}` | a value extracted by an earlier step of a [flow](#flows) |
+
+Values from `{var:...}` and `{data:...}` are **URL-encoded** in the path and in the query
+string: `a b/c` arrives as one path segment (`a%20b%2Fc`) and `a&b` as one query value. Write
+`{raw:var:name}` or `{raw:data:source.column}` to insert the value unchanged, for example
+`/files/{raw:var:path}` when the value is a path of its own. A path that is exactly one
+`{data:source.path}` placeholder, or one after a single `/` (the form `load init --from-traces`
+wrote), is never encoded.
+Random placeholders are not encoded. Headers, JSON and raw bodies are never encoded.
 
 Any other `{...}` in a path is an **error**, so an OpenAPI path such as `/orders/{id}` can
 never be sent by accident.
@@ -358,21 +440,43 @@ weight = 3
 path = "/items"
 extract = { id = "$.items[0].id" }          # a JSON path (shorthand), or ...
 # extract = { tok = { header = "X-Next" }, n = { regex = "id=(\\d+)", group = 1 } }
+# extract = { id = { json = "$.items[*].id", pick = "random" } }   # one of many; see below
 
 [[flows.steps]]
 path = "/items/{var:id}"                    # {var:name} works in the path, headers, JSON and body
 expect = [{ json = "$.name" }]
 ```
 
+A JSON path with `[*]` reads every item of a list, and `pick` chooses one: `first` (the
+default), `last` or `random`. `random` draws from the worker's seeded generator, so a `seed`
+reproduces the run. Use it so that sessions open different items instead of all the same
+one: the list step extracts `$.items[*].id` with `pick = "random"` and the detail step
+requests `/items/{var:id}`. An empty list ends the flow with error class `empty`.
+
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
-measured from its scheduled start to the end of its last step, and each step has its own
-numbers. A failed step ends the flow and is counted **once** as a flow error, with the class
+measured from its scheduled start to the end of its last step (`summary.flows`). The step
+numbers are **per request**: each request of a flow adds one latency sample to its step, measured
+from its own start (the first step from the arrival's schedule), so think time never counts. A
+request counts in the step it is sent in: after a pause the next request of a flow may belong to
+a later step, and its `X-Redline-Run` header says so. An arrival is counted once as `arrivals`
+in the step it was scheduled in, and each of its requests in `sent`, `ok` and `err`; the
+`achieved` rate counts arrivals, `request_rps` counts requests. A failed step ends the flow and is counted **once** as a flow error, with the class
 of the failing step (a status code, an exception, `assertion`, or `extract` when a value the
 next step needs was not in the response). The identity and data row stay the same for the
 whole flow. The run summary has a `flows` entry (runs, errors, p50/p95/p99, per-step counts and
 percentiles) that the CLI prints, and the app's traces carry `flow` and `fstep` tags next to
 `run_id` and `step`, so the bottleneck table gets rows for every step of the journey. Plain
 requests and flows can be mixed; each arrival picks one by weight.
+
+### Cookies
+
+By default each arrival has its own cookie jar. A `Set-Cookie` from a response is sent back
+on that arrival's later requests (a login cookie reaches the steps after the login step), and
+never on another virtual user's requests, even when both run on the same worker. Cookie
+`Path` and `Domain` are ignored because a run has one base URL; `Max-Age=0` deletes a
+cookie. A jar holds at most 50 cookies of up to 4 KB each. A `Cookie` header from an identity
+seeds the jar. Set `cookies = "none"` to send only what the scenario declares. In both modes
+the shared connection pool keeps no cookies of its own.
 
 ### Sessions and think time
 
@@ -392,12 +496,17 @@ path = "/products/{var:id}"
 ```
 
 `think_s` is picked at random per pause (seeded by the scenario `seed`) and a stop cuts it
-short. The flow's latency includes the pauses, a step's own latency does not. With
+short. The flow's journey latency includes the pauses. The flow’s active latency and
+each request’s latency exclude them. With
 `own_connection` the session does not share the worker's keep-alive pool: it connects, sends
 its steps and closes, so the server sees as many connections as there are sessions. Every
 step of the run table reports the **peak sessions in flight** (summed over the workers' own
-peaks), printed by the CLI and in `summary.sessions`. To hold N sessions of length L seconds,
-use `rps = N / L`.
+peaks), printed by the CLI and in `summary.sessions`. Use [users mode](#users-closed-model)
+to hold a fixed number of sessions as server response times change.
+
+A thinking session holds one of `max_sessions` slots per worker (default 10,000), not a request
+slot: `max_inflight` counts only requests on the wire, so a long think time never drops arrivals
+at the request cap.
 
 ### Response checks
 
@@ -408,6 +517,7 @@ by default those count as successes. Add `expect` to a request (one rule or a li
 |---|---|
 | `{ json = "$.items[0].id" }` | the JSON path exists (`exists = false` to require it absent) |
 | `{ json = "$.status", equals = "ok" }` | the value equals this |
+| `{ json_count = "$.items[*]", min = 1 }` | the list has at least `min` items (`max` sets an upper bound; either or both) |
 | `{ contains = "text" }` / `{ not_contains = "text" }` | the body does / does not contain it |
 | `{ min_bytes = 200 }` | the body is at least this large |
 | `{ header = "Content-Type", contains = "json" }` | the header exists (and `equals` / `contains` match) |
@@ -451,6 +561,10 @@ Each worker also reports its own CPU use. A step where a generator worker was ab
 core is marked `generator_limited` (and listed in `summary.generator.limited_steps`): the
 generator, not the app, may have capped the rate there, so add agents before believing the
 knee.
+
+An agent declares its message protocol (`v`, 2 in this build). A scenario with flows needs
+protocol 2 on every agent: an older agent's step histograms count whole journeys, so the
+controller refuses it before the run starts. Plain-request scenarios run on any agent.
 
 ### Streams and WebSockets
 
@@ -524,7 +638,9 @@ scenario `headers`, then the identity's, then the request's own.
 
 `round_robin` cycles through every identity (all workers together visit them in order),
 `random` picks with the scenario `seed`, and `sticky` gives each worker process one fixed
-identity (one virtual user per process).
+identity (one virtual user per process). With `sticky_scope = "session"` each arrival takes
+the next identity in turn instead, so a flow keeps one identity for all its steps and the
+identities are spread over the sessions.
 
 Only the identity **name** is ever recorded: as the `identity` tag on the app's traces
 (filter with `tag=identity:alice`), and as per-identity request counts in the run summary.
@@ -579,6 +695,34 @@ errors. The stored config masks command arguments and request credentials.
 `auth`, `identities`, `identities_file` and `data` can run a program or read a file, so they
 are accepted only from a scenario file, never from the UI or `POST api/runs`.
 
+A JWT is refreshed when its `exp` claim says so, even without `expires_extract`. A lifetime
+shorter than `refresh_before_s` is refreshed at half its length (at most once a second). The
+token is read when each request is sent, so a flow with long think time sends the current
+token at every step. A configured lifetime starts when the refresh request begins.
+
+**One token per identity.** With `identities` and `per_identity = true`, each identity fetches
+its own token the first time it sends, and refreshes it before it expires. An identity's
+values are its `fields` (from extra CSV columns or a JSON Lines `fields` object) and they can
+go into the token request as `{identity:field}`, in the path, headers and JSON body. A
+`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment. A
+Python provider may accept one dictionary with the identity fields and `name`.
+
+```toml
+identities_file = "users.csv"        # columns: name, username, password
+[auth]
+provider = "request"
+per_identity = true
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+expires_extract = "expires_in"
+max_concurrent_refresh = 4           # token requests in flight at once (1 to 64)
+fail_on_401_ratio = 0.5              # stop when this share of responses is 401 for 3 s; 0 turns it off
+```
+
+An identity must not set the token header itself (`Authorization` here): it is refused when
+the scenario is read. The guard counts only responses that the scenario did not expect to be
+401 (`expect_status`). The fields are masked in the stored config.
+
 ### Authentication
 
 Put credentials in `headers`. Do not commit tokens: read them from the environment in a
@@ -606,6 +750,8 @@ SCENARIO = {
 | `--rps N` | constant rate |
 | `--ramp A:B` | ramp from A to B rps over `--duration` |
 | `--stages RPS:DURATION,...` | ordered stages, for example `10:1m,200:30s,10:3m` (spike) or `40:30m` (soak) |
+| `--users N` | hold N virtual users for `--duration`: a closed model ([Users](#users-closed-model)) |
+| `--user-stages USERS:DURATION,...` | stages of virtual users, for example `50:2m,100:2m` |
 | `--agents URL,URL` | run workers on remote `redline load agent` hosts; the controller runs none unless `--workers` is given |
 | `--agent-token-file PATH`, `--agent-ca PATH` | the agents' token (else `REDLINE_AGENT_TOKEN`) and the CA bundle that verifies their TLS certificates |
 | `--steps A:B:STEP` | steps from A to B rps, STEP apart, each `--step-duration` |
@@ -622,15 +768,17 @@ SCENARIO = {
 | `--token-file PATH` | file holding the Redline access token for `--register-url` (else `REDLINE_TOKEN`) |
 | `--no-store` | do not write to a store |
 | `--probe`, `--no-probe` | send (or skip) one tagged `GET` before the run to check the app records it. On by default with `--store-url` / `--register-url`, off with a file store |
+| `--probe-url URL` | send a safe probe directly to each application (one URL per `--register-url`) |
 | `--require-recording` | stop the run when the probe request is not recorded (default: warn) |
 | `--probe-timeout 5s` | how long to wait for the probe trace |
 | `--json OUT` | also write the results as JSON |
 | `--fail-p95-ms X` | exit 1 if the run-wide p95 exceeds X ms |
 | `--fail-error-rate Y` | exit 1 if the error rate exceeds Y (`0.01` or `1%`) |
+| `--fail-flow-p95-ms NAME=X` | exit 1 if flow NAME's p95 journey latency (think time included) exceeds X ms; repeatable |
 | `--quiet`, `-q` | only print the final table |
 | `--ui-url URL` | the Redline UI address printed in the "See bottlenecks in the Redline UI at ..." line after the run. Default: the scenario's host plus the `mount_path` setting (from `redline.toml` or `REDLINE_MOUNT_PATH`), else `/_redline` |
 
-`--rps`, `--ramp`, `--steps` and `--stages` are mutually exclusive. `redline load init` writes
+`--rps`, `--ramp`, `--steps`, `--stages`, `--users` and `--user-stages` are mutually exclusive. `redline load init` writes
 scenarios; see [Generating scenarios](#generating-scenarios). A TOML scenario it writes ends
 with a commented-out example of the optional keys (`[auth]`, `[[flows]]` with `extract`,
 `expect`, `max_ms`, `think_s` and `own_connection`): uncomment the lines you need and edit them.
@@ -657,10 +805,15 @@ for numbers you trust, run it from another host.
 
 ### The step table
 
+Latency and `sent`/`ok`/`errors` count requests (`summary.latency_unit` is `"request"`). A flow
+is one arrival: `arrivals` and `achieved` count arrivals, `request_rps` counts requests, and the
+flow's whole-journey numbers are in `summary.flows`. Runs recorded before this build have no
+`latency_unit`; their flow steps' latency includes think time.
+
 | Column | Meaning |
 |---|---|
 | `target`, `achieved` | the offered rate, and what was actually completed per second |
-| `sent`, `ok`, `err` | requests started, successful, failed |
+| `sent`, `ok`, `err` | requests started, successful, failed (a flow adds one per request) |
 | `drop` | arrivals that could not start because the in-flight cap was reached. Non-zero means the **generator** or the server's queue was saturated |
 | `p50`, `p95`, `p99`, `max` | latency, from the *scheduled* time |
 | `err%` | errors divided by completed requests |
@@ -693,9 +846,38 @@ limiting resource: step 8: connection pool exhausted (5/5 checked out), wait tim
 ```
 
 The verdict looks at the knee step (else the last one) in this order: **pool** (every
-connection checked out and requests waiting for one), **cpu** (a worker above 85% of a core),
-**gc** (pauses of 10% of the time or more), else `unknown`. Memory that grew by 30% over the
-run is added as a note, never as the limit. `GET api/runs/{id}/metrics` returns the same.
+connection checked out and requests waiting for one), **workers** (requests in progress across
+all the app's processes at or above `server_concurrency` for at least half of the step's
+seconds), **queue** (average queue time of at least 50 ms and at least five times the first
+step), **database** (sessions blocked in at least half of sampled seconds, or positive average
+database wait at least five times the first step),
+**cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
+else `unknown`. Memory that grew by 30% over the run is added as a note, never as the limit.
+`GET api/runs/{id}/metrics` returns the same.
+
+Metric sources can supply `queue_ms_avg`, `db_wait_ms`, and `db_blocked_sessions`. The queue
+and database wait comparisons require measurements in both the first and evaluated step.
+
+For a registered run, Redline also measures queue time from a reverse proxy's
+`X-Request-Start` header (`t=<epoch seconds>` or `t=<epoch milliseconds>`). Have the
+proxy overwrite client-supplied values and synchronize its clock with the application.
+This interval starts at the proxy timestamp and ends when the application starts recording
+the request, so it can include proxy-to-application transit time. In the absence of the
+proxy header, HTTP registration can estimate queue time from the worker's send timestamp
+and a clock offset measured during registration preflight. The estimate includes transit
+time and is available only when clock calibration succeeds.
+
+Set `server_concurrency` to the number of requests the server serves at once (workers x
+threads, summed over processes) so the workers check can run. Without it the verdict cannot
+name the workers, and an `unknown` verdict lists in `not_measured` the limits it could not
+judge (`workers`, `queue`, `database`):
+
+```python
+REDLINE = {"SERVER_CONCURRENCY": 8}  # 4 gunicorn workers x 2 threads
+```
+
+Requests counted in progress are the ones Redline records (web requests); a streaming
+response holds its worker for as long as it streams, so it counts as in progress.
 
 Numbers from outside the process (a database or host monitor, a cloud metrics API) come in
 through a **metric source**: a function you write that returns `{name: number}` for a time
@@ -710,11 +892,29 @@ def database(start_epoch: float, end_epoch: float) -> dict[str, float]:
     return {"db_cpu_pct": query_my_monitor(start_epoch, end_epoch)}
 ```
 
-They are stored beside the app's own samples and shown in `resources`. A source that raises
-is listed under `metric_source_errors`; it never fails the run. Sources are only read from a
+To sample while the load is running, use a live source. The same callback receives
+the start and end of each sampling window within the current step. The interval defaults
+to two seconds. The controller disables a live source after three consecutive failures.
+
+```toml
+[[metric_sources]]
+callable = "perf_monitors:database"
+mode = "live"
+interval_s = 2
+```
+
+They are stored beside the app's own samples and shown in `resources`. The controller reports step sources that raise or time out and live sources it disables under
+`metric_source_errors`. A callback has 30 seconds to return.
+A timed-out callback can keep running, so set timeouts on its network calls. Sources are only read from a
 scenario file (they run your code), and a remote generator posts them to the app with
-`POST api/runs/{id}/metrics`. Database-side counters (active sessions, waits, blocking) are
-not sampled by Redline itself: a metric source is the place for them.
+`POST api/runs/{id}/metrics`. To collect database counters, call `postgres_sessions(executor)`, `mysql_sessions(executor)`,
+or `mssql_sessions(executor)` from `redline_core.contrib.db_metrics` inside a metric callback.
+The executor takes `(sql, params)` and returns rows. These helpers return the active and
+blocked session counts and the mean age in milliseconds of the current lock waits they see.
+PostgreSQL 14+ requires `pg_read_all_stats`. MySQL uses instance-wide InnoDB transactions
+and requires `PROCESS`. SQL Server requires `VIEW SERVER PERFORMANCE STATE` on 2022+
+or `VIEW SERVER STATE` on earlier versions. If the monitor is unavailable, the helper
+returns an empty mapping.
 
 ### Bottlenecks
 
@@ -745,8 +945,11 @@ to open a sample trace, with its callsite.
 
 ## CI usage
 
-`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. The exit code is `1` on a
-breach, with the reason printed:
+`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. `--fail-flow-p95-ms checkout=1500`
+gates a flow's journey latency the same way; a flow's p95 is its whole journey, so it is the
+number to compare with a user's wait. Flow summaries also report active latency
+with think time removed. A step's p95 measures individual requests and drives the
+run’s knee verdict. A breached threshold exits `1` with the reason.
 
 ```yaml
 # .github/workflows/perf.yml (excerpt)

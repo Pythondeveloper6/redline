@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 from urllib.parse import parse_qsl
@@ -78,12 +79,47 @@ def is_error(status: int, error: bool = False) -> bool:
     return error and not 400 <= status < 500
 
 
+class RunBudget:
+    """A per-process token bucket for the requests tagged with a load run.
+
+    It holds up to ``per_second`` tokens and refills at the same rate, so a burst of
+    ``per_second`` requests is kept at once and then about ``per_second`` a second. ``0``
+    means no cap. ``clock`` is injectable for tests.
+    """
+
+    def __init__(self, per_second: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self.per_second = max(0, int(per_second))
+        self._clock = clock
+        self._tokens = float(self.per_second)
+        self._last = clock()
+
+    def take(self) -> bool:
+        """Spend one token; ``False`` when the budget for this moment is used up."""
+        if self.per_second == 0:
+            return True
+        now = self._clock()
+        self._tokens = min(
+            float(self.per_second), self._tokens + (now - self._last) * self.per_second
+        )
+        self._last = now
+        if self._tokens >= 1.0:
+            self._tokens -= 1.0
+            return True
+        return False
+
+
 class Sampler:
     """Applies the sampling and profiling rules of one :class:`Settings`."""
 
-    def __init__(self, settings: Settings | None = None, rng: Callable[[], float] = random.random):
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        rng: Callable[[], float] = random.random,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self.settings = settings or Settings()
         self._rng = rng
+        self._run_budget = RunBudget(self.settings.run_sample_max_per_s, clock)
         prefixes, patterns = [], []
         for entry in self.settings.ignore_paths:
             if entry.startswith("^"):
@@ -135,6 +171,8 @@ class Sampler:
         profiled: bool = False,
         check: bool = False,
         run: bool = False,
+        run_probe: bool = False,
+        run_mode: str = "sampled",
     ) -> str | None:
         """The ``sampled_by`` reason to store the trace, or ``None`` to drop it.
 
@@ -159,5 +197,15 @@ class Sampler:
         if check:
             return "check"
         if run:
-            return "run"
+            return self._run_keep(run_probe, run_mode)
         return None
+
+    def _run_keep(self, probe: bool, mode: str) -> str | None:
+        """The run branch: ``rec=full`` and the probe are always kept; otherwise the
+        ``run_sample_rate`` dice and then the per-second budget decide."""
+        if probe or mode == "full":
+            return "run"
+        rate = self.settings.run_sample_rate
+        if rate < 1.0 and not (rate > 0.0 and self._rng() < rate):
+            return None
+        return "run" if self._run_budget.take() else None

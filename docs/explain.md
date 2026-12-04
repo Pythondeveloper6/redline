@@ -25,10 +25,17 @@ The button is disabled when the query is not explainable (see below).
 | PostgreSQL | `EXPLAIN (FORMAT JSON) <sql>` | `ANALYZE` adds `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
 | MySQL, MariaDB | `EXPLAIN FORMAT=JSON <sql>` | `ANALYZE` is **not supported** (`analyze_unsupported`, 400) |
 | SQLite | `EXPLAIN QUERY PLAN <sql>` | no `ANALYZE` form; the flag is ignored |
+| SQL Server via SQLAlchemy and ODBC | `SET SHOWPLAN_XML ON` for estimated plans | `ANALYZE` uses `SET STATISTICS XML ON`; requires the corresponding permissions and Redline settings |
 | anything else | none | `unsupported_vendor` (400) |
 
 Vendor names come from the adapter: Django's `connection.vendor`, SQLAlchemy's
 `dialect.name` (with `mariadb` mapped to `mysql`).
+
+On SQL Server, estimated plans require `SHOWPLAN` on referenced databases. A configured
+plan login can supply that permission separately from the application's login. Missing
+catalog or index-usage permissions limit the evidence available to the index advisor
+and lower its confidence. The integration suite checks those cases and verifies that
+a pooled connection returns no XML on its next ordinary query.
 
 ## What can be explained
 
@@ -132,6 +139,28 @@ the rules are strict and layered.
 | `findings` | Things worth your attention, each with a severity (`info`, `warning`, `critical`) |
 | `suggested_indexes` | `CREATE INDEX` statements. **Redline never runs DDL** |
 
+## Track query-plan changes
+
+In the Query Plan drawer, choose **Download EXPLAIN JSON** before a release or database
+change. After capturing the new plan, choose **Compare with baseline** and select the
+earlier export or a baseline created with the CLI. The drawer compares the files in
+your browser and shows the changed operators and indexes next to the current plan.
+Keep one baseline per query. Use the same vendor, representative parameters and
+plan mode (estimated or ANALYZE) for repeat captures.
+
+```bash
+redline check plan before-explain.json --out checks/orders.plan.json
+redline check plan after-explain.json --baseline checks/orders.plan.json
+```
+
+The baseline stores operator order and nesting, table names and selected indexes. The
+original EXPLAIN response contains the full plan, including estimates, runtime measurements
+when available and vendor-specific details such as predicate text.
+
+The command exits `0` when the plan is unchanged, `1` when the plan changes and `2` for
+invalid input or a vendor mismatch. A change prints a diff to review alongside latency
+measurements.
+
 ## Findings and flags
 
 Each flag appears on the offending node and as a finding.
@@ -204,7 +233,7 @@ Columns used in different `OR` branches get an index each, not one compound inde
 | `not_explainable` | 400 | The span is not a single read-only `SELECT` |
 | `analyze_disabled` | 403 | `analyze` was requested but `explain_analyze` is off |
 | `analyze_unsupported` | 400 | `ANALYZE` on MySQL |
-| `unsupported_vendor` | 400 | The database is not PostgreSQL, MySQL or SQLite |
+| `unsupported_vendor` | 400 | The adapter does not support EXPLAIN for this database |
 | `trace_not_found`, `span_not_found` | 404 | The trace was pruned, or the id is wrong |
 | `explain_unavailable` | 501 | No connection or engine for that `db_alias` (a router-only alias, or an engine that was not passed to `install()`) |
 | `explain_failed` | 422 | The database rejected the statement. The message carries the driver's error, e.g. a table dropped since, or a type that cannot be bound from the recorded parameter |

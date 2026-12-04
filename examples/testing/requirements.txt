@@ -21,3 +21,5 @@ djangorestframework>=3.15,<4
 hatchling>=1.27,<2
 twine>=6,<7
 playwright>=1.55,<2
+# Motor's more recent PyMongo minimum applies to the live suite only.
+motor>=3.7.1,<4

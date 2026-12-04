@@ -43,6 +43,7 @@ def test_status_reports_installed_loaded_and_instrumented_without_importing_prov
         "anthropic",
         "openai",
         "pymongo",
+        "motor",
         "kafka",
         "pika",
         "google_cloud_storage",
@@ -54,6 +55,8 @@ def test_status_reports_installed_loaded_and_instrumented_without_importing_prov
         "installed": True,
         "module_loaded": True,
         "instrumented": True,
+        "partial": False,
+        "missing": [],
     }
     assert statuses[1]["installed"] and not statuses[1]["instrumented"]
     assert statuses[2]["installed"] and not statuses[2]["module_loaded"]
@@ -137,9 +140,30 @@ def test_loaded_raw_driver_is_listed_until_instrument_dbapi_and_is_never_a_warni
         return next(i for i in status_module.integration_status() if i["name"] == "dbapi:pymysql")
 
     assert entry()["installed"] and not entry()["instrumented"]
-    assert status_module.integration_warnings([entry()]) == []
+    assert "dbapi:pymysql" in status_module.integration_warnings([entry()])[0]
     instrument_dbapi(driver)
     try:
         assert entry()["instrumented"]
     finally:
         uninstrument_dbapi(driver)
+
+
+def test_partial_integration_is_reported(monkeypatch):
+    # an integration that lists a method the installed library does not have
+    providers = {"pymongo"}
+    monkeypatch.setattr(
+        status_module.importlib.util,
+        "find_spec",
+        lambda name: object() if name in providers else None,
+    )
+    monkeypatch.setitem(sys.modules, "pymongo", types.ModuleType("pymongo"))
+    contrib = types.ModuleType("redline_core.contrib.pymongo")
+    contrib._originals = {"collection.insert_one": object()}
+    contrib._missing = ["renamed_in_v9"]
+    monkeypatch.setitem(sys.modules, "redline_core.contrib.pymongo", contrib)
+
+    rows = {r["name"]: r for r in status_module.integration_status()}
+    assert rows["pymongo"]["instrumented"] is True
+    assert rows["pymongo"]["partial"] is True
+    assert rows["pymongo"]["missing"] == ["renamed_in_v9"]
+    assert rows["httpx"]["partial"] is False and rows["httpx"]["missing"] == []

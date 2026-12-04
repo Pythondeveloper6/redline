@@ -37,7 +37,7 @@ load test that shows which query broke.
   <img alt="Redline showing an N+1 on order items in the Django demo shop: 30 queries from one line, with a prefetch_related diff" src="docs/assets/screenshots/django-n-plus-one-light.png">
 </picture>
 
-> **Development release: `0.5.0b2` (beta).** This branch includes the next release's
+> **Development release: `0.5.0b3` (beta).** This branch includes the next release's
 > features; published packages can be an earlier version. Start with development or
 > staging. Production use requires validation of your actual framework, database driver,
 > traffic and process model: see the [deployment gate](docs/production.md).
@@ -183,7 +183,7 @@ apply code changes or database indexes automatically.
 | EXPLAIN | Eligible captured read queries, plan findings and index suggestions; executable/actual plans require a separate opt-in |
 | Database/workload view | Cross-recording SQL search, workload index advice with its evidence, catalog evidence and unused-index observations where the database supports them; a SQL Server permission probe that names the exact `GRANT`, an optional separate plan login (`explain_url`) and pasted-plan analysis; raw-SQL N+1 loops rewritten into one batched query |
 | Load testing | CLI scenarios and an opt-in UI builder; open-model offered load as constant, ramp, steps or custom **stages** (spike, soak) with recovery and drift analysis; many **identities**, skewed **data feeds** and **token refresh**; chained **flows** with value extraction, response checks, **think time** and sessions; first-byte timing, held streams and WebSockets; several generator hosts (`redline load agent`); resource metrics and a likely limiting resource; saturation/knee detection and query/endpoint bottlenecks per step; runs registered in a shared PostgreSQL store or over HTTP |
-| Refactor checks | Record a read-only baseline, replay against a changed app, compare response structure, latency/query/N+1 behavior, emit a verdict and CI reports |
+| Refactor checks | Compare read-only requests across releases or dataset sizes. Track latency, queries, response changes and query-plan regressions in CI |
 | Test and CI gates | Pytest query/issue/outbound budgets, SQL-error/session-leak/round-trip assertions; refactor-check JUnit and Markdown results |
 | Static N+1 scan | Template/DRF serializer checks that complement runtime evidence |
 | History and releases | Hourly retained-trace rollups, per-route percentiles and release comparisons with new/resolved issue groups |
@@ -296,8 +296,8 @@ production jobs need the production capture/access/storage policy and lifecycle 
 | Django + SQLite/PostgreSQL/MySQL | Native execute-wrapper SQL capture, handled errors, fetched-row evidence where supported | Existing Django plan paths; each deployed backend/driver/process combination still needs qualification |
 | Django + SQL Server backend | Native wrapper evidence with normalized vendor naming; depends on the selected third-party backend | **Django SQL Server EXPLAIN is unsupported**; live backend/driver validation pending |
 | FastAPI/Flask/Litestar + SQLAlchemy + SQLite/PostgreSQL/MySQL | Registered sync/async engine capture and optional engine discovery (`engines="auto"`) | Existing SQLAlchemy plan paths; live MySQL EXPLAIN, index advice and reconnect tests run in CI with pymysql, aiomysql and asyncmy; actual driver support differs by capability |
-| FastAPI/Flask/Litestar + SQLAlchemy + SQL Server | SQL failure/session/connection evidence and SQL Server parsing support | **Experimental** plan/catalog support, with a permission probe (`redline doctor`, `GET api/database/capabilities`), clear grant messages, an optional separate plan login (`explain_url`) and pasted-plan analysis; actual-plan mode requires a supported sync multi-result driver; per-request engine capture is tested in the Compose suite; live Azure SQL and deployment qualification remain pending |
-| Celery | Explicit worker recorder and signal integration; eager-mode coverage | Live broker, retries, prefork/restart and actual database driver behavior require deployment tests |
+| FastAPI/Flask/Litestar + SQLAlchemy + SQL Server | SQL failure/session/connection evidence and SQL Server parsing support | Compose-tested estimated and actual plans and unused-index advice, with a permission probe (`redline doctor`, `GET api/database/capabilities`), clear grant messages, an optional separate plan login (`explain_url`) and pasted-plan analysis; actual-plan mode requires a supported sync multi-result driver; per-request engine capture is tested in the Compose suite; live Azure SQL and deployment qualification remain pending |
+| Celery | Explicit worker recorder and signal integration; eager-mode coverage; live Redis broker with a pre-fork worker (linked jobs, retry SQL, worker-loss redelivery and restart) in the integration CI job | Other brokers, the Celery autoscaler and the actual database driver behavior in workers require deployment tests |
 
 An explicit engine registry is the default. Opting into `instrument_engines="all"`
 observes engines used by the active opted-in recorder; it does not establish that every
@@ -380,6 +380,9 @@ redline check record checks/orders.toml --label before
 redline check compare checks/orders.toml --markdown report.md --junit report.xml
 ```
 
+Use [`redline check growth`](docs/refactor-check.md#data-growth-checks) to run a suite at increasing dataset sizes.
+Use [`redline check plan`](docs/explain.md#track-query-plan-changes) to compare EXPLAIN plans across releases.
+
 Set the correct `--store` and target base URL for the application you are testing. When the
 generator runs on another host, write to the shared PostgreSQL store with `--store-url`, or
 register the run with the application over HTTP with `--register-url` (the application needs
@@ -393,8 +396,10 @@ span/log stream. [CLI reference](docs/cli.md) · [HTTP API](docs/http-api.md).
 
 The [Flask](examples/flask/README.md), [FastAPI](examples/fastapi/README.md),
 [Django](examples/django/README.md) and [Litestar](examples/litestar/README.md) demos include
-seeded data and deliberately problematic endpoints. The Flask playground adds caught SQL
-errors, job stages, mixed apps, privacy controls and guarded optional driver probes.
+seeded data and deliberately problematic endpoints. Try the examples for
+[mixed SQLAlchemy and DB-API capture](examples/dbapi_mixed.py),
+[load scenarios](examples/load), and
+[one load run across multiple application instances](examples/multi_application/README.md).
 
 ```bash
 # From a checkout with uv sync --all-packages completed:
@@ -450,8 +455,8 @@ release approvals. A local merge does not publish packages. See [RELEASING.md](R
 
 Redline is in beta. API/settings/schema changes are possible; production readiness is
 specific to a tested deployment. It has no distributed tracing, alerting or fleet-wide
-store. WebSockets are not recorded; RQ/Dramatiq integrations are not implemented. Index
-and source suggestions need review, and sampled history needs careful interpretation.
+store. WebSockets are not recorded. Index and source suggestions need review, and sampled
+history needs careful interpretation.
 
 ## ❤️ Support This Project
 

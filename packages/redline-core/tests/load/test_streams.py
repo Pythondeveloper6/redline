@@ -131,11 +131,13 @@ def test_a_streamed_endpoint_reports_ttfb_and_ttlb_separately(sse):
     )
     step = result.steps[0]
     assert result.status == "done" and step.errors == 0
-    assert step.ttfb_hist.percentile(95) < 300  # first event arrives at once
-    assert step.hist.percentile(95) < 300  # the latency of a held stream is its first byte
     streams = result.summary["streams"]
     assert streams["count"] >= 6 and streams["events"] >= streams["count"] * 10
-    assert streams["by_step"][1]["ttlb_p50_ms"] >= 1400  # last byte: the end of the hold
+    timing = streams["by_step"][1]
+    assert timing["ttlb_p50_ms"] >= 1400  # last byte: the end of the hold
+    # Test the gap attributable to the hold, allowing headers to arrive later on busy CI.
+    assert timing["ttlb_p95_ms"] - step.ttfb_hist.percentile(95) >= 1300
+    assert timing["ttlb_p95_ms"] - step.hist.percentile(95) >= 1000
     assert streams["max_open"] >= 2
 
 

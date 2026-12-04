@@ -105,7 +105,7 @@ which reads nothing from your tables and changes nothing) and reports four capab
 |---|---|---|
 | `estimated_plan` | `SHOWPLAN` | the **Plan** button (`SET SHOWPLAN_XML ON`) |
 | `actual_plan` | `SHOWPLAN` and the right to run the query | actual plans (`SET STATISTICS XML ON`) |
-| `index_usage` | `VIEW SERVER STATE` (`VIEW DATABASE STATE` on Azure SQL and SQL Server 2022+) | unused indexes (`sys.dm_db_index_usage_stats`) |
+| `index_usage` | `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022+, `VIEW SERVER STATE` on older SQL Server, or `VIEW DATABASE STATE` on Azure SQL Database | unused indexes (`sys.dm_db_index_usage_stats`) |
 | `object_definitions` | `VIEW DEFINITION` | seeing the existing indexes, so a suggestion is not for an index that exists |
 
 Each is `granted`, `missing` (with the exact `GRANT` for your administrator) or `unknown`
@@ -137,6 +137,12 @@ Index suggestions list the **evidence** they were built from (workload, whether 
 seen in a plan, whether the existing indexes could be read), and their confidence drops one
 level when the probe shows catalog visibility is partial, because a login that cannot see
 every object may be missing an index that already exists.
+
+The disposable SQL Server 2022 Compose suite covers ODBC estimated and actual plans,
+plan permission errors, a separate plan login, and unused indexes. For estimated ODBC
+plans with positional parameters, Redline substitutes typed local variables. SQL Server
+compiles a generic plan without the original bind values, so parameter-sensitive plans
+can differ. Actual plans use the original bound values.
 
 ### Managed SQL Server (Azure SQL and similar)
 

@@ -386,6 +386,13 @@ jobs:
   integration:
     name: jobs and nested frameworks
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-bookworm
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-retries 20
+    env:
+      REDLINE_TEST_LIVE_BROKER: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -394,8 +401,8 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --all-packages --frozen
-      - run: uv pip install --python .venv/bin/python 'celery>=5.3,<6'
-      - run: uv run --no-sync python -m pytest packages/redline-core/tests/test_release04.py packages/redline-core/tests/test_celery.py
+      - run: uv pip install --python .venv/bin/python 'celery>=5.3,<6' 'redis>=5'
+      - run: uv run --no-sync python -m pytest packages/redline-core/tests/test_release04.py packages/redline-core/tests/test_celery.py packages/redline-core/tests/test_celery_live.py
 
   compose:
     name: disposable database, worker and browser qualification

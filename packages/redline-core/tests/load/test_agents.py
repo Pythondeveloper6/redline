@@ -282,6 +282,27 @@ BASE_CFG = {
             },
             "credentials",
         ),
+        (  # an absolute token path would replace the checked base URL
+            {
+                "auth": {
+                    "provider": "request",
+                    "request": {
+                        "base_url": "http://app.internal",
+                        "path": "http://169.254.169.254/latest/meta-data/",
+                    },
+                }
+            },
+            "auth.request.path",
+        ),
+        (
+            {
+                "auth": {
+                    "provider": "request",
+                    "request": {"base_url": "http://app.internal", "path": "{identity:url}"},
+                }
+            },
+            "auth.request.path",
+        ),
         ({"base_url": "http://2852039166"}, "link-local"),  # decimal spelling of 169.254.169.254
         ({"base_url": "http://0xa9fea9fe"}, "link-local"),
         ({"base_url": "http://169.254.169.254."}, "link-local"),  # trailing dot
@@ -301,6 +322,48 @@ def test_the_agent_trusts_nothing_in_a_worker_config(patch, expected):
 def test_a_clean_inline_config_passes():
     cfg = {**BASE_CFG, "data": [{"name": "x", "file": "x.csv"}], "data_rows": {"x": [{"a": "1"}]}}
     assert validate_worker_cfg(cfg, ()) is None
+
+
+def test_agent_accepts_identity_fields_and_bounds_them():
+    user = {"name": "u1", "headers": {"X-Api-Key": "k1"}, "fields": {"user": "alice"}}
+    assert validate_worker_cfg({**BASE_CFG, "identities": [user]}, ()) is None
+    bad = [
+        ({"name": "u1", "fields": {"user": "x" * 5000}}, "fields"),  # value too long
+        ({"name": "u1", "fields": {f"f{i}": "v" for i in range(300)}}, "fields"),  # too many
+        ({"name": "u1", "fields": {"bad name": "v"}}, "fields"),  # not a field name
+        ({"name": "u1", "fields": {"user": "a\nb"}}, "fields"),  # line break
+        ({"name": "u1", "fields": "alice"}, "fields"),  # not a mapping
+        ({"name": "u1", "headers": {"X-Api-Key": "x" * 5000}}, "headers"),  # same bounds
+        ({"name": "u1", "headers": {"X-Api-Key": "a\rb"}}, "headers"),
+        ({"name": "bad name"}, "name"),
+        ({"name": "u1", "secrets": {}}, "unknown"),
+    ]
+    for identity, expected in bad:
+        problem = validate_worker_cfg({**BASE_CFG, "identities": [identity]}, ())
+        assert problem and expected in problem, (identity, problem)
+
+
+def test_remote_cfg_carries_identity_fields_to_the_agent(tmp_path):
+    from redline_core.load.engine import _Engine
+
+    sc = scenario(
+        "http://app.internal",
+        identities=[{"name": "u1", "fields": {"user": "alice"}, "headers": {"X-A": "1"}}],
+        auth={
+            "provider": "request",
+            "per_identity": True,
+            "request": {"path": "/login", "json": {"user": "{identity:user}"}},
+            "extract": "token",
+        },
+    )
+    engine_ = _Engine.__new__(_Engine)  # only the config builder is used
+    engine_.sc, engine_.plans, engine_.n = sc, [], 1
+    engine_.run_id, engine_.recording = "r1", "sampled"
+    cfg = engine_._remote_cfg(0)
+    assert cfg["identities"] == [
+        {"name": "u1", "headers": {"X-A": "1"}, "cookies": {}, "fields": {"user": "alice"}}
+    ]
+    assert validate_worker_cfg(cfg, ("http://app.internal",)) is None
 
 
 @pytest.mark.parametrize(
@@ -337,3 +400,26 @@ def test_agent_tokens_need_16_characters_and_garbage_gets_a_400(agents):
     for body in ('{"run_id": 1, "workers": [{"auth": 5, "worker": 0}]}', "not json", "[]"):
         r = httpx.post(agents[0] + "/v1/prepare", content=body, headers=headers)
         assert r.status_code == 400
+
+
+def test_an_agent_declares_protocol_2_and_an_older_one_cannot_run_flows(
+    http_server, agents, monkeypatch
+):
+    from redline_core.load.agent import protocol_problem
+
+    _, url = http_server
+    current = RemoteAgent(agents[0], TOKEN).info()
+    assert current["v"] == 2
+    assert protocol_problem(current, flows=True) is None
+    old = {"version": "1", "cpus": 2, "time": 0.0}  # no protocol number: per-arrival latency
+    assert protocol_problem(old, flows=False) is None  # plain requests are the same in both
+    assert "protocol 2" in (protocol_problem(old, flows=True) or "")
+    monkeypatch.setattr(RemoteAgent, "info", lambda self: dict(old))
+    sc = scenario(url, flows=[{"name": "f", "steps": [{"path": "/a"}, {"path": "/a"}]}])
+    with pytest.raises(ScenarioError, match="protocol 2"):
+        engine.run(
+            sc,
+            profile={"mode": "constant", "rps": 5, "duration_s": 1},
+            agents=agents,
+            agent_token=TOKEN,
+        )

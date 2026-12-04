@@ -24,6 +24,7 @@ import base64
 import hmac
 import ipaddress
 import json
+import math
 import multiprocessing as mp
 import os
 import queue as queue_mod
@@ -35,6 +36,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 __all__ = ["AgentError", "AgentServer", "RemoteAgent", "decode_event", "serve"]
+
+from .worker import PROTOCOL
 
 MAX_BODY = 64 * 1024 * 1024
 MAX_AGENT_WORKERS = 64
@@ -75,7 +78,8 @@ _ALLOWED_CFG_KEYS = frozenset(
     {
         "worker", "workers", "run_id", "parent_pid", "base_url", "headers", "timeout_s",
         "connections", "max_inflight", "poisson", "seed", "requests", "flows", "steps",
-        "identities", "identities_file", "identity_mode", "data", "data_rows", "auth", "base_dir",
+        "identities", "identities_file", "identity_mode", "cookies", "data", "data_rows", "auth",
+        "base_dir", "recording", "sticky_scope", "max_sessions", "user_steps", "agent_clock_offset",
     }
 )  # fmt: skip
 MAX_REQUESTS_PER_CFG = 2_000
@@ -159,6 +163,67 @@ def _check_target(url: str, allow_targets: tuple[str, ...], what: str) -> str | 
     return None
 
 
+def protocol_problem(info: Any, *, flows: bool) -> str | None:
+    """Why an agent cannot run a scenario, or ``None``. From protocol 2 on, a flow's step
+    latency is per request. An older agent sends per-arrival histograms, which must not be
+    mixed with request-level ones, so it cannot run a scenario with flows (plain requests
+    mean the same thing in both)."""
+    if not flows:
+        return None
+    version = info.get("v", 1) if isinstance(info, dict) else 1
+    if isinstance(version, int) and version >= PROTOCOL:
+        return None
+    return (
+        f"the agent runs an older build (protocol {version}); a scenario with flows needs "
+        "protocol 2 on every agent: upgrade the agent"
+    )
+
+
+MAX_IDENTITY_ENTRIES = 256  # headers, cookies or fields of one identity
+MAX_IDENTITY_VALUE = 4_096  # characters of one identity value
+
+
+def _bounded_map(value: Any, name_pattern: Any, key: str) -> str | None:
+    """Headers, cookies and fields of an identity get the same bounds: a mapping of
+    well-formed names to short single-line strings, at most ``MAX_IDENTITY_ENTRIES``."""
+    if not isinstance(value, dict):
+        return f"identity {key} must be a mapping"
+    if len(value) > MAX_IDENTITY_ENTRIES:
+        return f"identity {key} has too many entries"
+    for k, v in value.items():
+        if not isinstance(k, str) or not name_pattern.match(k):
+            return f"identity {key} has an invalid name"
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, (str, int, float))
+            or len(str(v)) > MAX_IDENTITY_VALUE
+            or "\r" in str(v)
+            or "\n" in str(v)
+        ):
+            return f"identity {key} value is too long, not a string or has a line break"
+    return None
+
+
+def _identity_problem(ident: Any) -> str | None:
+    """Why an identity sent to an agent is refused, or ``None``."""
+    from .variation import _COOKIE, _FIELD, _HEADER, _NAME
+
+    if not isinstance(ident, dict):
+        return "an identity must be an object"
+    extra = sorted(set(ident) - {"name", "headers", "cookies", "fields"})
+    if extra:
+        return f"unknown identity key {extra[0]}"
+    name = ident.get("name")
+    if not isinstance(name, str) or not _NAME.match(name):
+        return "identity names are 1-64 letters, digits, '_', '.', '@' or '-'"
+    if "${" in json.dumps(ident):
+        return "identities must be sent already resolved (no ${VAR})"
+    for key, pattern in (("headers", _HEADER), ("cookies", _COOKIE), ("fields", _FIELD)):
+        if problem := _bounded_map(ident.get(key) or {}, pattern, key):
+            return problem
+    return None
+
+
 def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
     """Why a worker config from a controller is refused, or ``None``.
 
@@ -169,9 +234,34 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
 
     if not isinstance(cfg, dict):
         return "a worker config must be an object"
+    offset = cfg.get("agent_clock_offset", 0)
+    if type(offset) not in (int, float) or not -86400 <= offset <= 86400:
+        return "invalid agent clock offset"
     extra = sorted(set(cfg) - _ALLOWED_CFG_KEYS)
     if extra:
         return f"unknown key {extra[0]}"
+    if cfg.get("cookies", "per_user") not in ("per_user", "none"):
+        return "cookies must be per_user or none"
+    if cfg.get("sticky_scope", "worker") not in ("worker", "session"):
+        return "sticky_scope must be worker or session"
+    for item in cfg.get("user_steps") or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            return "a user step needs index, users, start and duration"
+        index, users, start, duration = item
+        numbers = (index, users, start, duration)
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in numbers):
+            return "user steps must be numbers"
+        if not 0 <= users <= MAX_INFLIGHT:
+            return "user count is out of range"
+        if not (0 <= start <= 86_400 and 0 < duration <= 86_400):
+            return "user step timing is out of range"
+    sessions = cfg.get("max_sessions", 10_000)
+    if (
+        isinstance(sessions, bool)
+        or not isinstance(sessions, int)
+        or not 1 <= sessions <= MAX_INFLIGHT
+    ):
+        return "max_sessions is out of range"
     for key in ("worker", "workers", "connections", "max_inflight"):
         if isinstance(cfg.get(key), bool) or not isinstance(cfg.get(key), int) or cfg[key] < 0:
             return f"{key} must be a non-negative integer"
@@ -189,11 +279,14 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
         token_base = request.get("base_url") or cfg["base_url"]
         if problem := _check_target(token_base, allow_targets, "auth.request.base_url"):
             return problem
+        path = request.get("path")  # an absolute URL here would replace the checked base
+        if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+            return "auth.request.path must start with a single '/'"
     if cfg.get("identities_file"):
         return "identities must be sent inline, not as a file"
     for ident in cfg.get("identities") or ():
-        if not isinstance(ident, dict) or "${" in json.dumps(ident):
-            return "identities must be sent already resolved (no ${VAR})"
+        if problem := _identity_problem(ident):
+            return problem
     sources = cfg.get("data") or ()
     rows = cfg.get("data_rows")
     if sources and (not isinstance(rows, dict) or any(d.get("name") not in rows for d in sources)):
@@ -461,6 +554,8 @@ class _Handler(BaseHTTPRequestHandler):
                     200,
                     {
                         "version": "1",
+                        "v": PROTOCOL,
+                        "queue_clock": True,
                         "cpus": self.agent.max_workers,
                         "time": time.time(),
                         "busy": bool(self.agent.run and not self.agent.run.finished),
@@ -534,6 +629,7 @@ class RemoteAgent:
         self._client = httpx.Client(timeout=15.0, verify=verify)
         self._token = token
         self.cpus = 1
+        self.queue_clock = False
         self.clock_offset = 0.0  # agent clock minus controller clock, seconds
 
     def _call(self, method: str, path: str, body: Any = None, *, timeout: float = 15.0) -> Any:
@@ -570,9 +666,13 @@ class RemoteAgent:
         t1 = time.time()
         self.cpus = int(data.get("cpus") or 1)
         self.clock_offset = float(data["time"]) - (t0 + t1) / 2.0
+        self.queue_clock = data.get("queue_clock") is True and 0 <= t1 - t0 <= 0.1
+        self.queue_clock &= math.isfinite(self.clock_offset) and abs(self.clock_offset) <= 86400
         return data  # type: ignore[no-any-return]
 
     def prepare(self, run_id: str, cfgs: list[dict[str, Any]]) -> None:
+        if self.queue_clock:
+            cfgs = [dict(cfg, agent_clock_offset=self.clock_offset) for cfg in cfgs]
         self._call(
             "POST", "/v1/prepare", {"run_id": run_id, "workers": cfgs}, timeout=READY_TIMEOUT_S + 15
         )

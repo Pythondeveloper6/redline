@@ -206,6 +206,14 @@
       "type": "integer",
       "default": 1000
     },
+    "late_thread_job_max_s": {
+      "type": "number",
+      "default": 300.0
+    },
+    "late_thread_jobs": {
+      "type": "boolean",
+      "default": true
+    },
     "llm_duplicate_threshold": {
       "type": "integer",
       "default": 2
@@ -389,12 +397,25 @@
       "type": "boolean",
       "default": true
     },
+    "run_sample_max_per_s": {
+      "type": "integer",
+      "default": 50
+    },
+    "run_sample_rate": {
+      "type": "number",
+      "default": 1.0
+    },
     "sample_rate": {
       "type": "number",
       "default": 1.0
     },
     "secret_key": {
       "type": "string",
+      "nullable": true,
+      "default": null
+    },
+    "server_concurrency": {
+      "type": "integer",
       "nullable": true,
       "default": null
     },

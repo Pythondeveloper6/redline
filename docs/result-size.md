@@ -87,8 +87,9 @@ spellings; for SQLAlchemy the hint is the same idea (`select(func.count())`,
 
 `rows` is the cursor's `rowcount` when the driver reports one, otherwise the number of rows
 the ORM or driver has fetched so far (adapters update the span as rows are fetched, so a
-lazily iterated queryset shows the rows actually read). When neither is known the span has
-no `rows`, and these detectors skip it: they never guess.
+lazily iterated queryset shows the rows actually read). A raw DB-API cursor counts the rows
+its `fetch*` calls and iteration return, so a `SELECT` on a raw cursor has `rows` too. When
+neither is known the span has no `rows`, and these detectors skip it: they never guess.
 
 The **Database** page ([Database](database.md)) shows mean rows per fingerprint across all
 requests, which helps spot a query that returns a lot only occasionally.

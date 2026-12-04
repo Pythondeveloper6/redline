@@ -10,6 +10,7 @@ import type { Issue, Span, Trace } from '../types'
 import { useFeatures } from '../lib/meta'
 import { Callsite, CopyButton, Empty, ErrorBox, I, Icon, IssueBadge, Pill, Redacted, Sev, Spinner, Sql, Status, Tabs, useAsync } from '../components/ui'
 import Waterfall from '../components/Waterfall'
+import LateThreadWork from '../components/LateThreadWork'
 import SpanDrawer, { KV } from '../components/SpanDrawer'
 import { ExplainDrawer } from '../components/Plan'
 import RequestActions from '../components/RequestActions'
@@ -192,6 +193,7 @@ export default function RequestDetail({ snapshotId }: { snapshotId?: string } = 
         {!snap && has('snapshot') && <a className="btn" href={api.snapshotUrl(trace.id)} download={`redline-${trace.id}.html`} title="Download a standalone HTML copy of this request"><Icon d={I.down} size={12} />Snapshot</a>}
       </div>
       {trace.method === 'TASK' && <div className="card p-4 space-y-2"><h2 className="font-semibold">Job outcome: {trace.tags['job.outcome'] ?? 'unknown'}</h2><p>Task {trace.tags['job.id'] ?? 'unknown'} · queue {trace.tags['job.queue'] ?? 'unknown'} · attempt {trace.tags['job.attempt'] ?? 'unknown'}</p>{trace.tags['job.row_outcomes'] && <><p className="text-muted">Row outcome counts grouped by reason digest. Row identifiers and values are not retained.</p><pre className="overflow-x-auto">{trace.tags['job.row_outcomes']}</pre></>}{trace.tags.parent_trace_id && <Link className="text-info" to={`/requests/${trace.tags.parent_trace_id}`}>Open parent recording</Link>}</div>}
+      {trace.tags.late_thread_work && <LateThreadWork traceId={trace.id} count={Number(trace.tags.late_thread_work) || 1} />}
       {trace.tags.secondary_store && <p className="text-muted">This recording came from secondary store {trace.tags.secondary_store}. History, aggregates and mutations apply to the primary store. Database inspection requires the worker’s own binding.</p>}
       {trace.tags.commit_observed_before_failure && <div className="card p-4 border-warn/40"><strong>A commit was observed before this failure.</strong><p>Inspect transaction and stage spans before rerunning. This does not prove the whole job completed.</p></div>}
       {trace.error && (

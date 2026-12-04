@@ -389,6 +389,7 @@ class RedlineAPI:
                 "path": getattr(self.store, "path", None),
                 "dropped": getattr(self.store, "dropped", 0),
             },
+            "server_epoch": time.time(),
         }
 
     def metrics(self) -> RawResponse:

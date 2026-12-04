@@ -197,3 +197,133 @@ def test_http_sink_finds_a_tagged_trace_through_the_api(api):
     api.store.save(trace)
     api.store.flush()
     assert sink.has_run_trace("g9") is True
+
+
+# ------------------------------------------------- one run across several applications
+def _tagged_app(tmp_path, name):
+    store = SQLiteStore(tmp_path / f"{name}.db", background=False)
+    return store, RedlineAPI(store, Settings(accept_remote_runs=True))
+
+
+def _tag_trace(store, run_id, sql_text, *, step="1"):
+    from .conftest import make_trace, sql_span
+
+    trace = make_trace(
+        spans=[sql_span(sql_text, duration_ms=4.0)], tags={"run_id": run_id, "step": step}
+    )
+    store.save(trace)
+    store.flush()
+
+
+def test_two_applications_one_run_merged_bottlenecks(tmp_path):
+    from redline_core.load.analysis import StepResult
+    from redline_core.load.sinks import HttpSink, MultiSink, RunMeta
+
+    apps = [_tagged_app(tmp_path, name) for name in ("a", "b")]
+    sinks = [
+        HttpSink(f"http://{name}/_redline", "tok", client=_client(api)[0])
+        for name, (_, api) in zip("ab", apps, strict=True)
+    ]
+    multi = MultiSink(sinks)
+    try:
+        multi.start(RunMeta(id="g1", name="gen", created_at=50.0, config={"requests": []}))
+        h = Histogram()
+        h.record(5.0)
+        multi.step(
+            "g1",
+            StepResult(step=1, target_rps=5, started_at=50.0, ended_at=60.0, duration_s=10.0,
+                       sent=2, ok=2, hist=h),
+        )  # fmt: skip
+        # each application recorded the requests that reached it, in its own store
+        _tag_trace(apps[0][0], "g1", "SELECT * FROM items WHERE id = 1")
+        _tag_trace(apps[1][0], "g1", "SELECT * FROM items WHERE id = 1")
+        _tag_trace(apps[1][0], "g1", "SELECT * FROM orders WHERE id = 1")
+        merged = multi.bottlenecks("g1")  # before finish: finish closes the clients
+        assert merged is not None
+        by_label = {i["label"]: i for i in merged["items"] if i["kind"] == "sql"}
+        items_row = next(lbl for lbl in by_label if "items" in lbl)
+        orders_row = next(lbl for lbl in by_label if "orders" in lbl)
+        # one query from each application is summed: two executions of the items query
+        assert by_label[items_row]["per_step"][0]["count"] == 2
+        assert by_label[orders_row]["per_step"][0]["count"] == 1
+        assert [a["name"] for a in merged["applications"]] == [
+            "http://a/_redline",
+            "http://b/_redline",
+        ]
+    finally:
+        multi.finish("g1", "done", {})
+        for store, _ in apps:
+            store.close()
+
+
+def test_probe_names_the_application_that_did_not_record(tmp_path):
+    from redline_core.load.sinks import HttpSink, MultiSink, RunMeta
+
+    apps = [_tagged_app(tmp_path, name) for name in ("a", "b")]
+    multi = MultiSink(
+        [
+            HttpSink(f"http://{name}/_redline", "tok", client=_client(api)[0])
+            for name, (_, api) in zip("ab", apps, strict=True)
+        ]
+    )
+    try:
+        multi.start(RunMeta(id="g2", name="gen", created_at=50.0, config={"requests": []}))
+        _tag_trace(apps[0][0], "g2", "SELECT 1")  # application a recorded the run; b did not
+        assert multi.has_run_trace("g2") is False
+        assert multi.missing_applications("g2") == ["http://b/_redline"]
+        _tag_trace(apps[1][0], "g2", "SELECT 1")
+        assert multi.missing_applications("g2") == []
+        assert multi.has_run_trace("g2") is True
+    finally:
+        multi.finish("g2", "done", {})
+        for store, _ in apps:
+            store.close()
+
+
+def test_cli_pairs_direct_probe_targets_with_their_registered_stores(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from redline_core import cli
+    from redline_core.load import probe
+    from redline_core.load.scenario import parse_scenario
+    from redline_core.load.sinks import HttpSink, MultiSink, RunMeta
+
+    apps = [_tagged_app(tmp_path, name) for name in ("a", "b")]
+    sinks = [
+        HttpSink(f"http://admin-{name}/_redline", "tok", client=_client(api)[0])
+        for name, (_, api) in zip("ab", apps, strict=True)
+    ]
+    run = MultiSink(sinks)
+    urls = ["http://app-a", "http://app-b"]
+    args = Namespace(
+        no_probe=False,
+        probe=True,
+        require_recording=True,
+        probe_timeout=0.1,
+        probe_url=urls,
+        quiet=True,
+    )
+    scenario = parse_scenario(
+        {"name": "shop", "base_url": "http://balancer", "requests": [{"path": "/orders"}]}
+    )
+    calls = []
+
+    def request(target, run_id, find_trace, **_kwargs):
+        calls.append(target.base_url)
+        store = apps[urls.index(target.base_url)][0]
+        _tag_trace(store, run_id, "SELECT 1")
+        assert find_trace(run_id)
+        return SimpleNamespace(recorded=True)
+
+    monkeypatch.setattr(probe, "run_probe_result", request)
+    try:
+        run.start(RunMeta(id="g3", name="gen", created_at=50.0, config={"requests": []}))
+        cli._make_probe(args, scenario, "g3", sinks, StringIO())()
+        assert calls == urls
+        assert run.has_run_trace("g3")
+    finally:
+        run.finish("g3", "done", {})
+        for store, _ in apps:
+            store.close()

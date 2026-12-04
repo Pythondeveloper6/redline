@@ -221,3 +221,39 @@ def test_settings_defaults_validation_and_mapping():
             CoreSettings(**bad)
     with pytest.raises(SettingsError):
         CoreSettings(unattributed_time_ms=float("inf"))
+
+
+class FakeCommandCursor:
+    """A command cursor whose next batch is one 200 ms round trip."""
+
+    def _send_message(self, operation):
+        time.sleep(0.2)
+
+
+def test_aggregation_time_is_attributed():
+    recorder = Recorder(Settings.from_mapping({"project_root": ROOT, "sample_rate": 1.0}))
+
+    def request():
+        builder = recorder.start_trace(framework="fastapi", method="GET", path="/orders")
+        cursor = FakeCommandCursor()
+        cursor._redline_op = "aggregate"
+        cursor._send_message("getMore")
+        return recorder.finish_trace(builder, status=200)
+
+    before = request()
+    assert [i.kind for i in before.issues] == ["unattributed_time"]
+
+    restore = instrument_client_method(
+        FakeCommandCursor,
+        "_send_message",
+        client="mongodb",
+        operation=lambda self, args, kwargs: getattr(self, "_redline_op", "aggregate"),
+        target="shop.orders",
+    )
+    try:
+        after = request()
+    finally:
+        restore()
+    (span,) = after.spans
+    assert span.data["op"] == "aggregate" and span.duration_ms >= 150
+    assert [i for i in after.issues if i.kind == "unattributed_time"] == []

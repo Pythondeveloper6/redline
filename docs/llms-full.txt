@@ -1831,16 +1831,49 @@ grouped back by the key (`IN :_ids` with an expanding bind parameter, then
 `rows = _rows_by_key.get(order.id, [])` in the loop), as a diff at the callsite with
 **high** confidence. The summary states the limit for your database (about 32,766 bound
 parameters for SQLite, 32,767 for PostgreSQL, 65,535 for MySQL, 2,100 for SQL Server) and the
-chunk size used. If the key column was not in the `SELECT` list it is appended, so each row
-gains that column; the summary says so. When the parent query is in the same trace, the
-summary also names the join alternative.
+chunk size used. When batching needs a key that the original query did not select,
+Redline shows the proposed code and explains the result-shape change. An automatic diff
+requires the original result shape to be preserved. When the parent query is in the same
+trace, the summary also names the join alternative.
 
-The rewrite needs a plain `for` loop that directly assigns
-`x = <connection>.execute(text("<one string literal>"), {...}).all()` (or `.fetchall()`),
-iterating a name or attribute (not a call result), with one varying key and no per-parent
-`LIMIT`/`TOP`/`OFFSET`. Anything else (a statement built with an f-string, a result method
-other than `.all()`, several varying parameters) gets the same batched statement as a code
-block, with no diff and lower confidence. `redline check verify` then confirms the finding is
+The rewrite handles a plain loop with a single varying key and a chained `.all()` or
+`.fetchall()` call, or separate cursor execution and fetch. It collects the parent
+rows once so an iterable that can only be consumed once still works. The statement is one of:
+
+- `text("<one string literal>")` with a named bind, `{"oid": order.id}`;
+- a driver string literal with `?` or `%s` placeholders, `cursor.execute("... = ?", (order.id,))`.
+  The batched marks are built when the code runs. When the query already selects the
+  grouping key, the diff keeps the original driver row objects.
+
+The key may sit anywhere in a `WHERE` built from `AND` terms, and the statement may join other
+tables. SQLAlchemy statements may include additional named binds that are stable across
+iterations. A top-level `OR`, a reused varying bind, multiple varying binds, or multiple
+positional placeholders prevent an automatic diff. An aggregate without `GROUP BY` also needs a manual rewrite,
+since one batch would merge the parents; with a `GROUP BY` the key is added to it. A result read
+with `.first()` or `.fetchone()` gets a code block that keeps `rows_by_key.get(k, [None])[0]`.
+
+The batched query also runs before the loop, so a connection or cursor that is created or
+reassigned inside the loop (or comes from the loop item) gets the reason and no rewrite.
+
+The keys are read before the loop starts, so there is no rewrite when the loop body may assign or
+change a bound value or the iterable: an assignment, `+=`, `del`, `setattr` or a method call on
+it or on an object that holds it. This check is conservative (any subscript write on a dict counts
+for all its keys), but it does not follow other names for the same object or changes made inside
+a function the object is passed to, so review those before you apply a diff.
+
+Other ways of reading the result, such as `.one()`, `.one_or_none()`, `.scalar_one()`,
+`.mappings().all()`, `list(cursor)` or a fetch in a later step (apart from the adjacent
+`rows = cursor.fetchall()`), get the reason and no code.
+
+When the query sits in a helper function that one call per row invokes from a loop, Redline
+proposes a `<helper>_many(keys)` code block (medium confidence): one query over all the keys,
+called once before the loop, with the loop's lookup in place of the call.
+
+Where no rewrite exists, the hint names the reason instead of the generic advice. A stored
+procedure call (`EXEC`, `CALL`) cannot be batched from outside, so the hint points to a set-based
+procedure that takes a table-valued parameter. A per-parent `TOP`/`LIMIT` names a window function,
+`ROW_NUMBER() OVER (PARTITION BY key ORDER BY ...)`. Anything else gets the batched statement as a
+code block, with no diff and lower confidence. `redline check verify` then confirms the finding is
 gone after you apply it.
 
 ## Confidence
@@ -1918,10 +1951,17 @@ The button is disabled when the query is not explainable (see below).
 | PostgreSQL | `EXPLAIN (FORMAT JSON) <sql>` | `ANALYZE` adds `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
 | MySQL, MariaDB | `EXPLAIN FORMAT=JSON <sql>` | `ANALYZE` is **not supported** (`analyze_unsupported`, 400) |
 | SQLite | `EXPLAIN QUERY PLAN <sql>` | no `ANALYZE` form; the flag is ignored |
+| SQL Server via SQLAlchemy and ODBC | `SET SHOWPLAN_XML ON` for estimated plans | `ANALYZE` uses `SET STATISTICS XML ON`; requires the corresponding permissions and Redline settings |
 | anything else | none | `unsupported_vendor` (400) |
 
 Vendor names come from the adapter: Django's `connection.vendor`, SQLAlchemy's
 `dialect.name` (with `mariadb` mapped to `mysql`).
+
+On SQL Server, estimated plans require `SHOWPLAN` on referenced databases. A configured
+plan login can supply that permission separately from the application's login. Missing
+catalog or index-usage permissions limit the evidence available to the index advisor
+and lower its confidence. The integration suite checks those cases and verifies that
+a pooled connection returns no XML on its next ordinary query.
 
 ## What can be explained
 
@@ -2025,6 +2065,28 @@ the rules are strict and layered.
 | `findings` | Things worth your attention, each with a severity (`info`, `warning`, `critical`) |
 | `suggested_indexes` | `CREATE INDEX` statements. **Redline never runs DDL** |
 
+## Track query-plan changes
+
+In the Query Plan drawer, choose **Download EXPLAIN JSON** before a release or database
+change. After capturing the new plan, choose **Compare with baseline** and select the
+earlier export or a baseline created with the CLI. The drawer compares the files in
+your browser and shows the changed operators and indexes next to the current plan.
+Keep one baseline per query. Use the same vendor, representative parameters and
+plan mode (estimated or ANALYZE) for repeat captures.
+
+```bash
+redline check plan before-explain.json --out checks/orders.plan.json
+redline check plan after-explain.json --baseline checks/orders.plan.json
+```
+
+The baseline stores operator order and nesting, table names and selected indexes. The
+original EXPLAIN response contains the full plan, including estimates, runtime measurements
+when available and vendor-specific details such as predicate text.
+
+The command exits `0` when the plan is unchanged, `1` when the plan changes and `2` for
+invalid input or a vendor mismatch. A change prints a diff to review alongside latency
+measurements.
+
 ## Findings and flags
 
 Each flag appears on the offending node and as a finding.
@@ -2097,7 +2159,7 @@ Columns used in different `OR` branches get an index each, not one compound inde
 | `not_explainable` | 400 | The span is not a single read-only `SELECT` |
 | `analyze_disabled` | 403 | `analyze` was requested but `explain_analyze` is off |
 | `analyze_unsupported` | 400 | `ANALYZE` on MySQL |
-| `unsupported_vendor` | 400 | The database is not PostgreSQL, MySQL or SQLite |
+| `unsupported_vendor` | 400 | The adapter does not support EXPLAIN for this database |
 | `trace_not_found`, `span_not_found` | 404 | The trace was pruned, or the id is wrong |
 | `explain_unavailable` | 501 | No connection or engine for that `db_alias` (a router-only alias, or an engine that was not passed to `install()`) |
 | `explain_failed` | 422 | The database rejected the statement. The message carries the driver's error, e.g. a table dropped since, or a type that cannot be bound from the recorded parameter |
@@ -2890,6 +2952,43 @@ slower,changed,broken` the run fails on `customer export` (slower) and `order de
 (changed), and the overall speed change is the geometric mean of the three time ratios
 (0.635, 1.075 and 1.020), about **−11%**: ratios multiply, so a 2× speed-up and a 2× slow-down
 cancel out, which an arithmetic mean of percentages would get wrong.
+
+## Data-growth checks
+
+Run the same read-only suite against app instances you have seeded with increasing
+dataset sizes. Give each size and its base URL in increasing order.
+
+```bash
+redline check growth checks/orders.toml \
+  --dataset 100 http://localhost:8001 \
+  --dataset 1000 http://localhost:8002 \
+  --dataset 10000 http://localhost:8003
+```
+
+Redline runs the suite once per dataset and compares each consecutive pair using the
+suite's [performance thresholds](#the-suite-file). Each `--dataset` URL overrides the
+suite's `base_url` for that run. Requests with `perf = false` are skipped. Response bodies
+can differ as data grows. Timed calls must return a 2xx status.
+
+By default, thresholds apply to the observed latency increase. For an endpoint whose
+work is expected to grow with the row count, add `--allow-linear-latency`. Redline
+divides the larger dataset's latency samples by the row-count ratio before applying
+the suite's latency thresholds. The report still shows raw medians. A comparison
+starting at zero rows uses raw latency. The query-count threshold always applies to
+the raw counts, so it can flag an N+1 pattern even when latency grows linearly.
+
+Latency is measured over HTTP. For median queries per captured call, point the app instances
+and `--store PATH` at the same Redline SQLite store. The configured `storage_path` is used
+when `--store` is omitted and the file exists. Query counts are `n/a` when traces are missing.
+The SQLite store retains labeled dataset runs in a separate retention group from regular check baselines.
+Use `--no-store` to measure latency alone or `--json` to emit comparisons to stdout.
+Save the JSON to a file and choose **Open growth report** on the **Checks** page to
+review latency, sampled query counts and verdicts for each dataset pair. The viewer
+reads the file in your browser.
+
+The command exits `1` when a pair exceeds the suite's performance thresholds or a request
+fails, `2` for invalid input, and `3` when an app is unreachable. Use the same application
+configuration and comparable hardware for every dataset.
 
 ## Server-side metrics
 
@@ -4013,9 +4112,9 @@ Actual XML plans are opt-in through `explain_analyze = true`, require a synchron
 with `nextset()`, execute the read query and roll back the transaction. Result consumption
 is bounded to 100,000 rows and 5 MB of XML. STATISTICS IO summaries recognize English
 messages only. Rollback cannot undo external side effects of database functions. Async
-SQL Server actual-plan collection is not implemented. Estimated/actual driver behavior
-still requires validation against a live SQL Server before claiming production support;
-XML fixtures and fake executors are not that validation.
+SQL Server actual-plan collection is not implemented. Estimated and actual plans are tested
+against a live SQL Server in the [Compose suite](https://github.com/Pythondeveloper6/redline/tree/main/examples/testing);
+managed services such as Azure SQL, and your own driver and deployment, remain unqualified.
 
 ## SQL checks without importing an application
 
@@ -4290,8 +4389,10 @@ shared detector or SQLite demo.
 
 The in-process demos exercise the common logic on disposable SQLite databases. Showplan
 XML fixtures and fake cursor cleanup tests exercise parser/protocol behavior. Neither is
-live SQL Server validation. Similarly, eager Celery execution does not prove broker or
-prefork behavior. Keep those distinctions in the release validation report.
+live SQL Server validation; that comes from the Compose suite. Similarly, eager Celery
+execution does not prove broker or prefork behavior, which has its own live Redis and
+pre-fork worker tests. None of these qualifies your deployment or a managed service.
+Keep those distinctions in the release validation report.
 
 For production, record and inspect stored traffic with active tooling disabled. Do not
 copy a demo's debug access, full sampling or active-job routes into a production codebase.
@@ -4448,7 +4549,7 @@ which reads nothing from your tables and changes nothing) and reports four capab
 |---|---|---|
 | `estimated_plan` | `SHOWPLAN` | the **Plan** button (`SET SHOWPLAN_XML ON`) |
 | `actual_plan` | `SHOWPLAN` and the right to run the query | actual plans (`SET STATISTICS XML ON`) |
-| `index_usage` | `VIEW SERVER STATE` (`VIEW DATABASE STATE` on Azure SQL and SQL Server 2022+) | unused indexes (`sys.dm_db_index_usage_stats`) |
+| `index_usage` | `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022+, `VIEW SERVER STATE` on older SQL Server, or `VIEW DATABASE STATE` on Azure SQL Database | unused indexes (`sys.dm_db_index_usage_stats`) |
 | `object_definitions` | `VIEW DEFINITION` | seeing the existing indexes, so a suggestion is not for an index that exists |
 
 Each is `granted`, `missing` (with the exact `GRANT` for your administrator) or `unknown`
@@ -4480,6 +4581,12 @@ Index suggestions list the **evidence** they were built from (workload, whether 
 seen in a plan, whether the existing indexes could be read), and their confidence drops one
 level when the probe shows catalog visibility is partial, because a login that cannot see
 every object may be missing an index that already exists.
+
+The disposable SQL Server 2022 Compose suite covers ODBC estimated and actual plans,
+plan permission errors, a separate plan login, and unused indexes. For estimated ODBC
+plans with positional parameters, Redline substitutes typed local variables. SQL Server
+compiles a generic plan without the original bind values, so parameter-sensitive plans
+can differ. Actual plans use the original bound values.
 
 ### Managed SQL Server (Azure SQL and similar)
 
@@ -4841,8 +4948,9 @@ spellings; for SQLAlchemy the hint is the same idea (`select(func.count())`,
 
 `rows` is the cursor's `rowcount` when the driver reports one, otherwise the number of rows
 the ORM or driver has fetched so far (adapters update the span as rows are fetched, so a
-lazily iterated queryset shows the rows actually read). When neither is known the span has
-no `rows`, and these detectors skip it: they never guess.
+lazily iterated queryset shows the rows actually read). A raw DB-API cursor counts the rows
+its `fetch*` calls and iteration return, so a `SELECT` on a raw cursor has `rows` too. When
+neither is known the span has no `rows`, and these detectors skip it: they never guess.
 
 The **Database** page ([Database](database.md)) shows mean rows per fingerprint across all
 requests, which helps spot a query that returns a lot only occasionally.
@@ -5182,12 +5290,32 @@ harmless. Outside a recorded request the wrappers do nothing. It is not enabled 
 
 Limits:
 
-- Work still running when the request finishes is **not** recorded. The trace is closed, so
-  later spans are dropped; they are not attached to a finished request and are not turned
-  into a separate job the way [background tasks](fastapi.md#in-process-background-tasks)
-  are. Wait for the futures before returning if you want them counted.
+- Work still running when the request finishes is recorded as a **job trace** of its own. The
+  first span it records after the response becomes a trace with method `TASK`, route
+  `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
+  `late_thread_work` with the number of thread tasks still running when it ended, so the
+  request page shows a "Work continued after the response" notice that links to the job
+  traces tagged with the request's id. Redline keeps these jobs when it kept the request.
+  At `late_thread_job_max_s` (300 s) after the response, Redline stores any active job with
+  `late_thread_truncated=1`. Set `late_thread_jobs = false` to disable this. Cancelled
+  futures are excluded from the count. Wait for the futures before returning to keep their
+  work in the request's trace.
+
+The timeline groups the spans of a request into one **lane per thread** when work ran on more
+than one thread, the main thread first. A late job is not drawn in the request's timeline; it
+is its own trace, reached from the notice above. Time that only pool threads covered does not count
+as covered for the [unattributed-time](detectors.md#unattributed-time) check, so a parallel
+pool cannot hide a gap on the request thread; the finding reports `thread_ms`, the time only
+other threads covered.
 - Only threads started *inside* a recorded request get its context. Long-lived pool workers
   created earlier keep a clean context between tasks; each task gets its own copy.
+- The threads of a `multiprocessing.pool.ThreadPool` created inside a request are long-lived
+  workers: their spans are recorded on the request while it runs, but they are not counted in
+  `late_thread_work` and get no job trace.
+- A hand-rolled worker thread started inside a request cannot be told apart from
+  fire-and-forget work. It keeps that request's context, so the request is tagged
+  `late_thread_work` and later spans, including work a later request hands over through a
+  queue, land in the first request's late job. Start such workers at import or startup time.
 - Threads whose name starts with `redline` (the store's writer, the loop watchdog) are never
   touched. `ProcessPoolExecutor` and `multiprocessing` are not covered: a child process has no
   recorder.
@@ -5906,7 +6034,8 @@ the session waits `think_s` between its steps like a person reading a page, and 
 law the number of sessions in flight is the arrival rate times the session length. 20 arrivals
 per second with 5 s of think time holds about 100 sessions at once, and the run reports the
 peak per step ([Sessions and think time](#sessions-and-think-time)). The offered load still
-does not fall when the server slows.
+does not fall when the server slows. To ask the question directly, with N users held open
+whatever the server does, use the [users mode](#users-closed-model) (a closed model).
 
 ### Coordinated omission
 
@@ -5994,7 +6123,8 @@ verdict: saturated (knee at step 8 (80 rps): error rate 3.1% > 1%)
 
 ### Correlating with the app
 
-Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. A Redline-instrumented
+Every request carries a header `X-Redline-Run: <run_id>;step=<n>`. Calibrated generators
+also send `sent=<epoch milliseconds>` for queue timing. A Redline-instrumented
 app turns it into the trace tags `run_id` and `step`, as long as that run is in the app's
 store and running (or ended less than a minute ago): a made-up header tags nothing, and a
 run with `--no-store`, or written to another store, does not tag the app's traces. The
@@ -6002,8 +6132,35 @@ run with `--no-store`, or written to another store, does not tag the app's trace
 those tags with the per-query summaries, so the app must be recording the load. Remember
 [sampling](production.md#sampling): in a profile that keeps 5% of requests you still get
 enough traces at high rps, but at 5 rps you may get none. Requests tagged with a run that
-is registered in the app's store and running are always kept (`sampled_by` is `run`), so a
-low-rate step still produces traces without changing `sample_rate`.
+is registered in the app's store and running are kept (`sampled_by` is `run`), so a low-rate
+step still produces traces without changing `sample_rate`. They are kept at `run_sample_rate`
+(default 1.0) and at most `run_sample_max_per_s` a second (default 50) in each app process,
+so a high-rps run does not make the recorder the bottleneck. Each process has its own budget.
+Slow and failed requests and the probe are kept whatever the budget says.
+
+The header takes a `rec=` part as well, set by `redline load --recording`: `sampled` (the
+default, the budget above), `full` (every request is kept, no cap: measures the recorder at
+full load) or `off` (the app captures nothing for that run: the application's own latency
+without Redline). The bottleneck table scales each step's counts by the sampling ratio
+(requests seen over requests kept), so counts stay comparable to the generator's; the
+means are not scaled, and a step with nothing kept shows no sample.
+
+The run summary includes a `recording` block with the mode, the number of steps with
+recorder data, and totals from those measured samples. Counts are null when recorder
+data is unavailable. The built-in stores attribute queue drops to the run and step that
+produced each trace, even when runs overlap. The application writes its counters once a
+second, so the generator waits about a second after the last step before it reads them.
+
+To estimate the latency cost of recording, compare the same step with both modes:
+
+```sh
+redline load scenario.toml --rps 100 --duration 30s --recording sampled
+redline load scenario.toml --rps 100 --duration 30s --recording off --no-probe
+```
+
+Subtract the recording-off p50 from the sampled p50 to estimate the median latency
+difference under the same offered load. The per-step recorder time reports measured
+recorder work per request and can help explain that difference.
 
 The run itself (its steps and latency histograms) is written to the same store the app
 uses. The default is `.redline/redline.db` in the working directory, and `--store` points
@@ -6013,9 +6170,18 @@ it under **Load**.
 ### Checking that the app records the run
 
 Before the first step, `redline load` can send one harmless request (the scenario's first
-enabled `GET`, tagged `step=probe`, which the bottleneck analysis ignores) and look for the
-trace it should have produced. If none appears it says why it usually happens: the app uses
-a different store than the run, sampling dropped the request, or recording is disabled.
+enabled `GET`, or, when there is none, the first step of the first flow if that step is a
+`GET` without extracted values; tagged `step=probe`, which the bottleneck analysis ignores)
+and look for the trace it should have produced. The probe is built the way a worker builds a
+request: it sends the scenario and request headers, an identity selected by the scenario,
+that identity’s token when `per_identity = true`, and one data row, so a scenario that needs a login reaches the application as a logged-in
+user. If none appears it says why it usually happens: the app uses a different store than
+the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer is reported as a rejected credential even when the app recorded
+the failed request. A request that cannot be built (a missing
+data column, a token that cannot be fetched) is a probe failure. The probe reports the HTTP
+status when available. The response’s Date header provides a coarse clock offset for the
+console. Remote queue estimates use the separately calibrated application clock. When the
+scenario has no safe request, the probe is skipped with a note.
 
 - With `--store-url` or `--register-url` the probe is on by default and only warns.
 - With a file store it is off, so existing runs send no extra request; add `--probe` to turn
@@ -6039,6 +6205,21 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   `--token-file`, never from the command line. The generator checks the application is
   reachable and accepts the token before the first request, and only runs registered this
   way can be changed over HTTP, never runs written by a local process.
+- **Several application instances, no PostgreSQL.** Repeat the flag, one URL per instance,
+  each instance with its own store file:
+  `redline load scenario.toml --register-url https://app-1/_redline --register-url https://app-2/_redline`.
+  The run is registered with every instance, and the bottleneck tables are merged when it
+  ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
+  of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
+  step. A worker-saturation verdict uses the measured capacity and in-flight samples from
+  the same instance. The recording probe passes when every instance records the run and
+  names any instance with missing traces. Behind a load balancer, pass a direct application
+  base URL in `--probe-url` for each `--register-url`, in the same order. Probe targets receive
+  the scenario’s request headers and credentials. Use only trusted application URLs.
+  The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
+  it later, from the instances' stores, run
+  `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
+  (optionally `--json OUT`, which writes `{run_id, bottlenecks}`).
 
 ## Profiles
 
@@ -6055,6 +6236,24 @@ Results are reported **per step**. A ramp is reported in steps too (each at the 
 rate at the step's midpoint), so the knee finder works on it. Prefer `steps` when looking
 for a knee: each step is long enough for a stable p95, and "the server held 70 rps and
 broke at 80" is a sentence you can act on.
+
+### Users (closed model)
+
+When the question is "how does it behave with N people logged in", set the users, not a rate:
+
+```toml
+[profile]
+mode = "users"
+stages = [{ users = 50, duration_s = 120 }, { users = 100, duration_s = 120 }]
+```
+
+On the command line: `--users 100 --duration 2m` or `--user-stages 50:2m,100:2m`. Each user runs
+its sessions one after another (a request, or a flow with its think time), so the number open
+stays at the stage's count whatever the server's speed: a slow app gets fewer requests per second,
+not more users. Users are split over the workers (and agents) and each stage reports its users,
+request rate and latency. The verdict is `closed model`: there is no rate to find a knee for. A
+zero-think plain request is a loop at full speed, so cap it with `connections`. `poisson`, `rps`
+and the ramp keys do not apply to this mode.
 
 ### Spikes, soaks and custom shapes
 
@@ -6149,10 +6348,13 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `profile` | constant 10 rps for 30 s | See [Profiles](#profiles) |
 | `workers` | min(CPUs, 8) | Worker **processes** |
 | `connections` | `64` | Keep-alive connections per worker |
-| `max_inflight` | `1000` | In-flight cap per worker; arrivals beyond it are counted `dropped` |
+| `max_inflight` | `1000` | In-flight HTTP cap per worker, including active flow requests. Plain arrivals beyond the cap count as `dropped` |
+| `max_sessions` | `10000` | Flows (sessions) open at once per worker. A thinking session holds a session, not a request slot |
+| `sticky_scope` | `"worker"` | With `identity_mode = "sticky"`: `"worker"` gives each worker process one identity; `"session"` gives each arrival the next identity in turn |
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
 | `ui_url` | config `mount_path`, else `/_redline` | Where the Redline UI is mounted (path on `base_url`'s host, or a full URL); only used for the printed link |
 | `identities`, `identities_file`, `identity_mode` | none | Many users instead of one: see [Identities](#identities) |
+| `cookies` | `"per_user"` | `"per_user"`: each virtual user (flow or request) keeps the cookies its own responses set. `"none"`: only the cookies a scenario declares are sent. See [Cookies](#cookies) |
 | `data` | none | CSV / JSON Lines files that fill `{data:source.column}`: see [Data feeds](#data-feeds) |
 | `auth` | none | A token provider refreshed during the run: see [Token refresh](#token-refresh) |
 | `flows` | none | Weighted journeys of chained requests: see [Flows](#flows). `requests` may then be empty |
@@ -6184,8 +6386,16 @@ Rendered separately for every request:
 | `{random_int:A:B}` | a random integer from A to B, inclusive |
 | `{random_choice:a\|b\|c}` | one of the listed values |
 | `{uuid}` | a fresh random UUID (32 hex digits, no dashes) |
-
 | `{data:source.column}` | a value from a [data feed](#data-feeds); also works in headers, JSON and raw bodies |
+| `{var:name}` | a value extracted by an earlier step of a [flow](#flows) |
+
+Values from `{var:...}` and `{data:...}` are **URL-encoded** in the path and in the query
+string: `a b/c` arrives as one path segment (`a%20b%2Fc`) and `a&b` as one query value. Write
+`{raw:var:name}` or `{raw:data:source.column}` to insert the value unchanged, for example
+`/files/{raw:var:path}` when the value is a path of its own. A path that is exactly one
+`{data:source.path}` placeholder, or one after a single `/` (the form `load init --from-traces`
+wrote), is never encoded.
+Random placeholders are not encoded. Headers, JSON and raw bodies are never encoded.
 
 Any other `{...}` in a path is an **error**, so an OpenAPI path such as `/orders/{id}` can
 never be sent by accident.
@@ -6205,21 +6415,43 @@ weight = 3
 path = "/items"
 extract = { id = "$.items[0].id" }          # a JSON path (shorthand), or ...
 # extract = { tok = { header = "X-Next" }, n = { regex = "id=(\\d+)", group = 1 } }
+# extract = { id = { json = "$.items[*].id", pick = "random" } }   # one of many; see below
 
 [[flows.steps]]
 path = "/items/{var:id}"                    # {var:name} works in the path, headers, JSON and body
 expect = [{ json = "$.name" }]
 ```
 
+A JSON path with `[*]` reads every item of a list, and `pick` chooses one: `first` (the
+default), `last` or `random`. `random` draws from the worker's seeded generator, so a `seed`
+reproduces the run. Use it so that sessions open different items instead of all the same
+one: the list step extracts `$.items[*].id` with `pick = "random"` and the detail step
+requests `/items/{var:id}`. An empty list ends the flow with error class `empty`.
+
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
-measured from its scheduled start to the end of its last step, and each step has its own
-numbers. A failed step ends the flow and is counted **once** as a flow error, with the class
+measured from its scheduled start to the end of its last step (`summary.flows`). The step
+numbers are **per request**: each request of a flow adds one latency sample to its step, measured
+from its own start (the first step from the arrival's schedule), so think time never counts. A
+request counts in the step it is sent in: after a pause the next request of a flow may belong to
+a later step, and its `X-Redline-Run` header says so. An arrival is counted once as `arrivals`
+in the step it was scheduled in, and each of its requests in `sent`, `ok` and `err`; the
+`achieved` rate counts arrivals, `request_rps` counts requests. A failed step ends the flow and is counted **once** as a flow error, with the class
 of the failing step (a status code, an exception, `assertion`, or `extract` when a value the
 next step needs was not in the response). The identity and data row stay the same for the
 whole flow. The run summary has a `flows` entry (runs, errors, p50/p95/p99, per-step counts and
 percentiles) that the CLI prints, and the app's traces carry `flow` and `fstep` tags next to
 `run_id` and `step`, so the bottleneck table gets rows for every step of the journey. Plain
 requests and flows can be mixed; each arrival picks one by weight.
+
+### Cookies
+
+By default each arrival has its own cookie jar. A `Set-Cookie` from a response is sent back
+on that arrival's later requests (a login cookie reaches the steps after the login step), and
+never on another virtual user's requests, even when both run on the same worker. Cookie
+`Path` and `Domain` are ignored because a run has one base URL; `Max-Age=0` deletes a
+cookie. A jar holds at most 50 cookies of up to 4 KB each. A `Cookie` header from an identity
+seeds the jar. Set `cookies = "none"` to send only what the scenario declares. In both modes
+the shared connection pool keeps no cookies of its own.
 
 ### Sessions and think time
 
@@ -6239,12 +6471,17 @@ path = "/products/{var:id}"
 ```
 
 `think_s` is picked at random per pause (seeded by the scenario `seed`) and a stop cuts it
-short. The flow's latency includes the pauses, a step's own latency does not. With
+short. The flow's journey latency includes the pauses. The flow’s active latency and
+each request’s latency exclude them. With
 `own_connection` the session does not share the worker's keep-alive pool: it connects, sends
 its steps and closes, so the server sees as many connections as there are sessions. Every
 step of the run table reports the **peak sessions in flight** (summed over the workers' own
-peaks), printed by the CLI and in `summary.sessions`. To hold N sessions of length L seconds,
-use `rps = N / L`.
+peaks), printed by the CLI and in `summary.sessions`. Use [users mode](#users-closed-model)
+to hold a fixed number of sessions as server response times change.
+
+A thinking session holds one of `max_sessions` slots per worker (default 10,000), not a request
+slot: `max_inflight` counts only requests on the wire, so a long think time never drops arrivals
+at the request cap.
 
 ### Response checks
 
@@ -6255,6 +6492,7 @@ by default those count as successes. Add `expect` to a request (one rule or a li
 |---|---|
 | `{ json = "$.items[0].id" }` | the JSON path exists (`exists = false` to require it absent) |
 | `{ json = "$.status", equals = "ok" }` | the value equals this |
+| `{ json_count = "$.items[*]", min = 1 }` | the list has at least `min` items (`max` sets an upper bound; either or both) |
 | `{ contains = "text" }` / `{ not_contains = "text" }` | the body does / does not contain it |
 | `{ min_bytes = 200 }` | the body is at least this large |
 | `{ header = "Content-Type", contains = "json" }` | the header exists (and `equals` / `contains` match) |
@@ -6298,6 +6536,10 @@ Each worker also reports its own CPU use. A step where a generator worker was ab
 core is marked `generator_limited` (and listed in `summary.generator.limited_steps`): the
 generator, not the app, may have capped the rate there, so add agents before believing the
 knee.
+
+An agent declares its message protocol (`v`, 2 in this build). A scenario with flows needs
+protocol 2 on every agent: an older agent's step histograms count whole journeys, so the
+controller refuses it before the run starts. Plain-request scenarios run on any agent.
 
 ### Streams and WebSockets
 
@@ -6371,7 +6613,9 @@ scenario `headers`, then the identity's, then the request's own.
 
 `round_robin` cycles through every identity (all workers together visit them in order),
 `random` picks with the scenario `seed`, and `sticky` gives each worker process one fixed
-identity (one virtual user per process).
+identity (one virtual user per process). With `sticky_scope = "session"` each arrival takes
+the next identity in turn instead, so a flow keeps one identity for all its steps and the
+identities are spread over the sessions.
 
 Only the identity **name** is ever recorded: as the `identity` tag on the app's traces
 (filter with `tag=identity:alice`), and as per-identity request counts in the run summary.
@@ -6426,6 +6670,34 @@ errors. The stored config masks command arguments and request credentials.
 `auth`, `identities`, `identities_file` and `data` can run a program or read a file, so they
 are accepted only from a scenario file, never from the UI or `POST api/runs`.
 
+A JWT is refreshed when its `exp` claim says so, even without `expires_extract`. A lifetime
+shorter than `refresh_before_s` is refreshed at half its length (at most once a second). The
+token is read when each request is sent, so a flow with long think time sends the current
+token at every step. A configured lifetime starts when the refresh request begins.
+
+**One token per identity.** With `identities` and `per_identity = true`, each identity fetches
+its own token the first time it sends, and refreshes it before it expires. An identity's
+values are its `fields` (from extra CSV columns or a JSON Lines `fields` object) and they can
+go into the token request as `{identity:field}`, in the path, headers and JSON body. A
+`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment. A
+Python provider may accept one dictionary with the identity fields and `name`.
+
+```toml
+identities_file = "users.csv"        # columns: name, username, password
+[auth]
+provider = "request"
+per_identity = true
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+expires_extract = "expires_in"
+max_concurrent_refresh = 4           # token requests in flight at once (1 to 64)
+fail_on_401_ratio = 0.5              # stop when this share of responses is 401 for 3 s; 0 turns it off
+```
+
+An identity must not set the token header itself (`Authorization` here): it is refused when
+the scenario is read. The guard counts only responses that the scenario did not expect to be
+401 (`expect_status`). The fields are masked in the stored config.
+
 ### Authentication
 
 Put credentials in `headers`. Do not commit tokens: read them from the environment in a
@@ -6453,6 +6725,8 @@ SCENARIO = {
 | `--rps N` | constant rate |
 | `--ramp A:B` | ramp from A to B rps over `--duration` |
 | `--stages RPS:DURATION,...` | ordered stages, for example `10:1m,200:30s,10:3m` (spike) or `40:30m` (soak) |
+| `--users N` | hold N virtual users for `--duration`: a closed model ([Users](#users-closed-model)) |
+| `--user-stages USERS:DURATION,...` | stages of virtual users, for example `50:2m,100:2m` |
 | `--agents URL,URL` | run workers on remote `redline load agent` hosts; the controller runs none unless `--workers` is given |
 | `--agent-token-file PATH`, `--agent-ca PATH` | the agents' token (else `REDLINE_AGENT_TOKEN`) and the CA bundle that verifies their TLS certificates |
 | `--steps A:B:STEP` | steps from A to B rps, STEP apart, each `--step-duration` |
@@ -6469,15 +6743,17 @@ SCENARIO = {
 | `--token-file PATH` | file holding the Redline access token for `--register-url` (else `REDLINE_TOKEN`) |
 | `--no-store` | do not write to a store |
 | `--probe`, `--no-probe` | send (or skip) one tagged `GET` before the run to check the app records it. On by default with `--store-url` / `--register-url`, off with a file store |
+| `--probe-url URL` | send a safe probe directly to each application (one URL per `--register-url`) |
 | `--require-recording` | stop the run when the probe request is not recorded (default: warn) |
 | `--probe-timeout 5s` | how long to wait for the probe trace |
 | `--json OUT` | also write the results as JSON |
 | `--fail-p95-ms X` | exit 1 if the run-wide p95 exceeds X ms |
 | `--fail-error-rate Y` | exit 1 if the error rate exceeds Y (`0.01` or `1%`) |
+| `--fail-flow-p95-ms NAME=X` | exit 1 if flow NAME's p95 journey latency (think time included) exceeds X ms; repeatable |
 | `--quiet`, `-q` | only print the final table |
 | `--ui-url URL` | the Redline UI address printed in the "See bottlenecks in the Redline UI at ..." line after the run. Default: the scenario's host plus the `mount_path` setting (from `redline.toml` or `REDLINE_MOUNT_PATH`), else `/_redline` |
 
-`--rps`, `--ramp`, `--steps` and `--stages` are mutually exclusive. `redline load init` writes
+`--rps`, `--ramp`, `--steps`, `--stages`, `--users` and `--user-stages` are mutually exclusive. `redline load init` writes
 scenarios; see [Generating scenarios](#generating-scenarios). A TOML scenario it writes ends
 with a commented-out example of the optional keys (`[auth]`, `[[flows]]` with `extract`,
 `expect`, `max_ms`, `think_s` and `own_connection`): uncomment the lines you need and edit them.
@@ -6504,10 +6780,15 @@ for numbers you trust, run it from another host.
 
 ### The step table
 
+Latency and `sent`/`ok`/`errors` count requests (`summary.latency_unit` is `"request"`). A flow
+is one arrival: `arrivals` and `achieved` count arrivals, `request_rps` counts requests, and the
+flow's whole-journey numbers are in `summary.flows`. Runs recorded before this build have no
+`latency_unit`; their flow steps' latency includes think time.
+
 | Column | Meaning |
 |---|---|
 | `target`, `achieved` | the offered rate, and what was actually completed per second |
-| `sent`, `ok`, `err` | requests started, successful, failed |
+| `sent`, `ok`, `err` | requests started, successful, failed (a flow adds one per request) |
 | `drop` | arrivals that could not start because the in-flight cap was reached. Non-zero means the **generator** or the server's queue was saturated |
 | `p50`, `p95`, `p99`, `max` | latency, from the *scheduled* time |
 | `err%` | errors divided by completed requests |
@@ -6540,9 +6821,38 @@ limiting resource: step 8: connection pool exhausted (5/5 checked out), wait tim
 ```
 
 The verdict looks at the knee step (else the last one) in this order: **pool** (every
-connection checked out and requests waiting for one), **cpu** (a worker above 85% of a core),
-**gc** (pauses of 10% of the time or more), else `unknown`. Memory that grew by 30% over the
-run is added as a note, never as the limit. `GET api/runs/{id}/metrics` returns the same.
+connection checked out and requests waiting for one), **workers** (requests in progress across
+all the app's processes at or above `server_concurrency` for at least half of the step's
+seconds), **queue** (average queue time of at least 50 ms and at least five times the first
+step), **database** (sessions blocked in at least half of sampled seconds, or positive average
+database wait at least five times the first step),
+**cpu** (a worker above 85% of a core), **gc** (pauses of 10% of the time or more),
+else `unknown`. Memory that grew by 30% over the run is added as a note, never as the limit.
+`GET api/runs/{id}/metrics` returns the same.
+
+Metric sources can supply `queue_ms_avg`, `db_wait_ms`, and `db_blocked_sessions`. The queue
+and database wait comparisons require measurements in both the first and evaluated step.
+
+For a registered run, Redline also measures queue time from a reverse proxy's
+`X-Request-Start` header (`t=<epoch seconds>` or `t=<epoch milliseconds>`). Have the
+proxy overwrite client-supplied values and synchronize its clock with the application.
+This interval starts at the proxy timestamp and ends when the application starts recording
+the request, so it can include proxy-to-application transit time. In the absence of the
+proxy header, HTTP registration can estimate queue time from the worker's send timestamp
+and a clock offset measured during registration preflight. The estimate includes transit
+time and is available only when clock calibration succeeds.
+
+Set `server_concurrency` to the number of requests the server serves at once (workers x
+threads, summed over processes) so the workers check can run. Without it the verdict cannot
+name the workers, and an `unknown` verdict lists in `not_measured` the limits it could not
+judge (`workers`, `queue`, `database`):
+
+```python
+REDLINE = {"SERVER_CONCURRENCY": 8}  # 4 gunicorn workers x 2 threads
+```
+
+Requests counted in progress are the ones Redline records (web requests); a streaming
+response holds its worker for as long as it streams, so it counts as in progress.
 
 Numbers from outside the process (a database or host monitor, a cloud metrics API) come in
 through a **metric source**: a function you write that returns `{name: number}` for a time
@@ -6557,11 +6867,29 @@ def database(start_epoch: float, end_epoch: float) -> dict[str, float]:
     return {"db_cpu_pct": query_my_monitor(start_epoch, end_epoch)}
 ```
 
-They are stored beside the app's own samples and shown in `resources`. A source that raises
-is listed under `metric_source_errors`; it never fails the run. Sources are only read from a
+To sample while the load is running, use a live source. The same callback receives
+the start and end of each sampling window within the current step. The interval defaults
+to two seconds. The controller disables a live source after three consecutive failures.
+
+```toml
+[[metric_sources]]
+callable = "perf_monitors:database"
+mode = "live"
+interval_s = 2
+```
+
+They are stored beside the app's own samples and shown in `resources`. The controller reports step sources that raise or time out and live sources it disables under
+`metric_source_errors`. A callback has 30 seconds to return.
+A timed-out callback can keep running, so set timeouts on its network calls. Sources are only read from a
 scenario file (they run your code), and a remote generator posts them to the app with
-`POST api/runs/{id}/metrics`. Database-side counters (active sessions, waits, blocking) are
-not sampled by Redline itself: a metric source is the place for them.
+`POST api/runs/{id}/metrics`. To collect database counters, call `postgres_sessions(executor)`, `mysql_sessions(executor)`,
+or `mssql_sessions(executor)` from `redline_core.contrib.db_metrics` inside a metric callback.
+The executor takes `(sql, params)` and returns rows. These helpers return the active and
+blocked session counts and the mean age in milliseconds of the current lock waits they see.
+PostgreSQL 14+ requires `pg_read_all_stats`. MySQL uses instance-wide InnoDB transactions
+and requires `PROCESS`. SQL Server requires `VIEW SERVER PERFORMANCE STATE` on 2022+
+or `VIEW SERVER STATE` on earlier versions. If the monitor is unavailable, the helper
+returns an empty mapping.
 
 ### Bottlenecks
 
@@ -6592,8 +6920,11 @@ to open a sample trace, with its callsite.
 
 ## CI usage
 
-`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. The exit code is `1` on a
-breach, with the reason printed:
+`--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. `--fail-flow-p95-ms checkout=1500`
+gates a flow's journey latency the same way; a flow's p95 is its whole journey, so it is the
+number to compare with a user's wait. Flow summaries also report active latency
+with think time removed. A step's p95 measures individual requests and drives the
+run’s knee verdict. A breached threshold exits `1` with the reason.
 
 ```yaml
 # .github/workflows/perf.yml (excerpt)
@@ -6746,6 +7077,29 @@ needs the run to exist in the app's store.
 
 `redline load init --from-traces --data-dir data/ --identities-file users.csv` writes a starting
 scenario with several of these.
+
+### Log each user in as itself
+
+When the app scopes data by user, one shared token is the wrong load. Give every row of
+`users.csv` its own login (the extra columns become identity fields) and ask for one token per
+identity:
+
+```toml
+identities_file = "users.csv"    # columns: name, username, password
+identity_mode = "round_robin"
+
+[auth]
+provider = "request"
+per_identity = true             # one token per user, fetched on first use, refreshed before expiry
+request = { method = "POST", path = "/login", json = { user = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"
+fail_on_401_ratio = 0.5         # stop with "credentials rejected" if most responses are 401
+```
+
+A run longer than the token lifetime then keeps every user logged in, with no 401s from expiry.
+A JWT's `exp` sets the lifetime when no `expires_extract` or `ttl_s` does. The password column is
+masked in the stored run, and the token never is. For agents (`redline load agent`), identity
+fields travel with the identities, and the token request is the only auth provider they run.
 
 ## 3. Choose the shape
 
@@ -8659,9 +9013,11 @@ patching both would record each query twice.
 
 !!! warning "One path per query"
 
-    Use exactly one capture path per database driver: the ORM's (Django, SQLAlchemy) *or*
-    the driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
-    use SQLAlchemy's asyncpg dialect, every query is recorded twice.
+    Use exactly one capture path per query: the ORM's (Django, SQLAlchemy) *or* the
+    driver-level one (asyncpg, psycopg). If you instrument SQLAlchemy and asyncpg and
+    use SQLAlchemy's asyncpg dialect, every query is recorded twice. (Raw DB-API cursors on
+    a driver that an instrumented engine also uses are the exception: see
+    [Raw DB-API cursors](#raw-db-api-cursors).)
 
 ## Raw DB-API cursors
 
@@ -8669,6 +9025,12 @@ SQL that bypasses the engine is recorded too. With an instrumented SQLAlchemy en
 `engine.raw_connection()` called from your code returns a thin proxy: `cursor().execute`,
 `executemany` and `callproc` become `sql` spans with `source="raw_cursor"`. An `executemany`
 is one span with a `batch_size`, not one span per row.
+
+Fetching is counted too. `fetchone`, `fetchmany`, `fetchall`, `fetchval` and iteration add the rows read
+to the statement's span as `rows`, and the time spent in the driver's fetch calls as `fetch_s`.
+Once that fetch time reaches 5 ms, a `custom` child span named `fetch` is recorded, so a slow
+read of a large result is attributed instead of appearing as unattributed time.
+For `fetchval`, a null result is ambiguous, so only non-null values add to the row count.
 
 For a driver used with no engine at all, opt in once at startup:
 
@@ -8679,13 +9041,41 @@ from redline_core.contrib.dbapi import instrument_dbapi
 instrument_dbapi(sqlite3)  # patches sqlite3.connect; undo with uninstrument_dbapi(sqlite3)
 ```
 
+An application can use an engine and direct driver connections on the same driver. Each
+statement is recorded once: SQL that SQLAlchemy runs is recorded by the engine events, and
+SQL your code sends through a direct connection is recorded by the proxy.
+
+```python
+instrument_dbapi(sqlite3)                              # default: engine_connections="skip"
+instrument_dbapi(sqlite3, engine_connections="record") # wrap engine connections too
+```
+
+With `"skip"` (default), connections that SQLAlchemy opens on the driver stay unwrapped while
+an engine is instrumented; with `"record"` they are wrapped, and the proxy stays quiet during
+engine statements so nothing is counted twice.
+
 Limits: statements run through `connection.connection.cursor()` of a SQLAlchemy
 `Connection` and connections opened before `instrument_dbapi` was called are not recorded.
+An engine that is not instrumented, on a driver where another engine is instrumented, is
+treated the same as the instrumented one under `"skip"`: its statements are not recorded.
+Use `"record"` for that mix.
 
 `redline instrumentation` lists every loaded raw driver (psycopg2, pymysql, MySQLdb, pyodbc,
 pymssql, oracledb, cx_Oracle) as `dbapi:<driver>: active` or `inactive`. Inactive means SQL
-sent through that driver's own `connect()` is not recorded. `auto_instrument` never wraps a
-driver, because SQLAlchemy calls the same `connect()` and the SQL would be recorded twice.
+sent through that driver's own `connect()` is not recorded. Set `auto_instrument="on"`
+to wrap drivers already loaded when Redline installs. Or call `instrument_dbapi(module)`
+after importing a driver. Django connections use Django’s execute wrapper. Automatic
+instrumentation also leaves SQLAlchemy’s psycopg2 connections native for driver setup.
+Direct DB-API connections are still wrapped.
+
+psycopg2 is not given a proxy: its C functions (`extras.register_default_jsonb(conn)`,
+`sql.Identifier(...).as_string(conn)`, `register_type`) accept only real driver objects. Its
+connections and cursors are instead subclasses of the driver's own classes, created through
+`connection_factory` and `cursor_factory`; a factory you pass (`DictConnection`,
+`RealDictCursor`) is kept and extended. `execute`, `executemany` and `callproc` are recorded
+and fetches set `rows` and `fetch_s` as on other drivers, except iteration over a named
+(server-side) cursor, which is not counted. A `connection_factory` passed positionally leaves
+that connection unrecorded.
 
 ## Marshmallow
 
@@ -8716,18 +9106,29 @@ imports its library only when called and returns `False` if it is not installed,
 without the library is unaffected. Filters, documents, message keys and bodies, object names,
 URLs and credentials are never captured, and an error is recorded as its class name.
 
-| Integration | What a span covers | Target | Size |
-|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, and each network batch of a `find()` cursor (`op="find"`) | `database.collection` | none |
-| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes |
-| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body |
-| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text |
-| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data |
+| Integration | What a span covers | Target | Size | Tested with |
+|---|---|---|---|---|
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, index creation and deletion, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); database-level `aggregate` and `command`, with `command` named by its first key (`op="dbStats"`); and `Collection.watch` and `Database.watch` (`op="watch"`) when the change stream opens, with its further batches also named `watch`. Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
+| kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.0.2 to <3 |
+| pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.3.0 to <2 |
+| Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 2.10.0 to <4 |
+| Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.19.0 to <13 |
+
+The contract matrix tests supported minimum and latest versions against installed client
+libraries. It runs on pull requests and weekly. When an expected method is missing,
+`integration_status()` and `redline instrumentation` report `partial` and list the missing targets.
+The Motor, OpenAI and Anthropic integrations report a missing class or method the same way.
 
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
-Asynchronous drivers (motor, aiokafka) are not covered; wrap their coroutine methods with the helper.
+Call `instrument_motor()` for Motor. It records awaited operations, fetches from find,
+aggregate, raw aggregation and index-list cursors, database-level aggregate calls, and
+`AsyncIOMotorDatabase.command` (named by its first key). Motor change streams (`watch`) run
+in Motor's worker thread and are not recorded by `instrument_motor()`.
+The latest-version contract checks include Motor. Use Motor instrumentation alone for
+a Motor application to keep its internal PyMongo calls from producing duplicate spans.
+aiokafka is not covered; wrap its coroutine methods with the helper.
 
 ## Threads and pools
 
@@ -8743,7 +9144,10 @@ threads do not inherit `contextvars`. `instrument_threads()` patches `ThreadPool
 and `Thread.start` so the work runs in a copy of the request's context. The spans appear under
 the request, each with the thread's name in `data["thread"]`. It is process-wide, reversible
 with `uninstrument_threads()`, and never enabled by `auto_instrument`. Work that outlives the
-request is not recorded. Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
+request is recorded as a linked job trace (`thread:<name>`). The threads of a
+`multiprocessing.pool.ThreadPool` are treated as long-lived: they record while the request
+runs but do not tag the request or start a job.
+Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
 
 ## GraphQL
 
@@ -9015,9 +9419,14 @@ restore = instrument_client_method(
     target=lambda self, args, kwargs: args[0],                      # e.g. the table name
     payload_bytes=lambda self, args, kwargs: payload_size(args[1]),  # request size
     result_bytes=payload_size,           # response size, from the return value
+    after=None,                          # (self, args, kwargs, result) -> None, after a successful call
 )
 # restore() puts the original method back
 ```
+
+`after` runs after each successful call, traced or not, and receives the return value. Use it
+to tag a returned cursor, so the batches it fetches later are named after the call that
+created it. A failing `after` is ignored and the call still returns its result.
 
 | Property | Behaviour |
 |---|---|
@@ -9025,7 +9434,7 @@ restore = instrument_client_method(
 | Sizes | `payload_size(value)` measures only bytes-like and text values; anything else is `None` rather than serialized to be measured |
 | Errors | the exception class name only, never its message; the exception is re-raised unchanged |
 | Safety | a hook that raises is ignored (the call still runs and is recorded); the target is redacted and capped at 200 characters |
-| Async | coroutine functions are wrapped as coroutines |
+| Async | coroutine functions are wrapped as coroutines; a plain method that returns an awaitable (a future) is timed until that awaitable completes |
 | Idempotent | wrapping an already wrapped method does nothing; the undo function restores the original and does nothing if another patch replaced yours |
 | Cost | outside a traced request, one `ContextVar` read per call |
 
@@ -10026,7 +10435,9 @@ Multiple applications in one interpreter need explicit per-application recorders
 integration tests. The default recorder and some integration hooks are process-wide; do not
 assume that repeatedly calling `configure()` provides application isolation. Queue-independent
 `job()` accepts an explicit recorder. Initialize Celery instrumentation in the intended worker
-lifecycle and confirm actual broker delivery, retries and prefork behavior.
+lifecycle and confirm actual broker delivery, retries and prefork behavior. Redline's own
+test suite runs a real Redis broker and a two-process pre-fork Celery worker
+(`test_celery_live.py`); your broker and worker model still need their own check.
 
 `extra_stores` provides read-only request/job/profile browsing from existing worker files.
 It does not combine history, aggregates, live-tail events or mutations. Independent files
@@ -10652,7 +11063,8 @@ could make you profile and store their requests at will. The login cookie is sco
 the mount, so the browser never sends it to application URLs. With `access = "framework"` (a
 hook that only runs inside Redline's own routes) only debug mode honours them. The
 `production` preset turns profiling off. `X-Redline-Run` (the load tester's header) and `X-Redline-Check` (the refactor check's) tag a
-trace only when that run exists in the store and is running (a check also for a minute after it ends).
+trace only when that run exists in the store and is running (a check also for a minute after it ends);
+for any other run id every tag the header carries (`step`, `rec`, `identity`, `flow`, `page`, `fstep`) is dropped.
 
 ### DNS rebinding
 
@@ -10745,7 +11157,8 @@ only the identity name reaches the app (as the `identity` trace tag) and the run
 `redline load agent` is a service that generates load for whoever holds its token, so treat
 the token like a deploy key. It refuses to start without one, listens on `127.0.0.1` by
 default, supports TLS (`--cert`/`--key`) and target allow-lists (`--allow-target`), blocks
-link-local and cloud-metadata targets, never runs a token command or Python callable, and
+link-local and cloud-metadata targets, accepts only paths that start with a single `/` (for
+requests, flow steps and the token request), never runs a token command or Python callable, and
 reads no files (identities and data rows are sent inline). The scenario it receives includes
 credentials, so use TLS or a private network between controller and agents.
 
@@ -10978,7 +11391,10 @@ security review yet.
 | A UI or API caller makes the generator run a command or read a file | Elevation of privilege | scenario keys `auth`, `identities`, `identities_file` and `data` are refused from `POST api/runs` (400) and only read from a scenario file; the token command runs without a shell | a scenario file is trusted like any script you run |
 | Identity or token secrets stored or logged | Information disclosure | only the identity name is recorded; header, cookie, token-command and token-request credentials are masked in the stored config; the token is never put in a log, message or error | the secret still lives in the generator process |
 | The plan login's credentials leak, or a plan upload attacks the parser | Information disclosure / DoS | `explain_url` is masked in config and API output; plan upload rejects DTDs and entities (`<!`), caps size (5 MB), elements (20,000) and depth, and never executes anything; the probe only calls `HAS_PERMS_BY_NAME` | the plan login is a second credential to protect |
-| A caller drives a remote generator against internal targets or runs code on it | Elevation of privilege / SSRF | an agent needs a token (constant-time compare, 16+ characters), listens on loopback by default, can be limited with `--allow-target` (exact scheme/host/port), resolves target names and blocks link-local and metadata addresses, refuses token commands and callables, files, `${VAR}` expansion and unknown keys, bounds every worker config; the token endpoint is checked like the target | whoever holds the agent token can aim load at any other allowed host; protect the token and use TLS |
+| A caller drives a remote generator against internal targets or runs code on it | Elevation of privilege / SSRF | an agent needs a token (constant-time compare, 16+ characters), listens on loopback by default, can be limited with `--allow-target` (exact scheme/host/port), resolves target names and blocks link-local and metadata addresses, refuses token commands and callables, files, `${VAR}` expansion and unknown keys, bounds every worker config; the token endpoint is checked like the target, and request, flow-step and token-request paths must start with a single `/` so they cannot name another host | whoever holds the agent token can aim load at any other allowed host; protect the token and use TLS |
+| A client forges load-run tags or timing (`X-Redline-Run` parts `step`, `rec`, `sent`, `identity`, `flow`, `page`, `fstep`; `X-Request-Start`) | Tampering | parts are pattern- and length-checked; every run tag is dropped unless the run is registered and running; `rec=off` and the queue-time inputs count only for a known run, and queue time is clamped to 0-600 s | whoever knows a live run id (a random 32-hex id) can add or hide requests of that run and skew its queue time |
+| Several `--register-url` / `--probe-url` targets get the wrong credentials | Information disclosure | the Redline token goes only in the `Authorization` header of the register URLs, without following redirects, with a warning for plain http to a non-loopback host; probes and load requests never follow redirects | every `--register-url` receives the same `REDLINE_TOKEN`; a `--probe-url` receives the scenario's credentials like the target does |
+| A store plugin or plan/growth file attacks the process | Tampering / DoS | store backends load only from installed `redline.stores` entry points; plan and growth files are parsed as JSON, size-capped in the browser (10 MiB), depth-limited, and a saved plan baseline keeps only operator labels, table and index names (no predicates or values) | an installed package is trusted like any other dependency |
 | Arbitrary SQL through EXPLAIN | Elevation of privilege | EXPLAIN takes trace/span ids, never SQL; `is_explainable` on stored text; rolled back | under `explain_analyze` a planted `SELECT` calling a side-effecting function would run (in a rolled-back transaction) |
 | Store file stolen from disk or backups | Information disclosure | redaction, retention, file permissions | no at-rest encryption |
 | Crafted request data makes redaction slow | Denial of service | redaction patterns are linear-time; error, header and identifier texts are cut before they are scanned | free-text capture still costs CPU proportional to the capture budgets |
@@ -11336,6 +11752,26 @@ checks the driver and that the database answers.
 The `Store` protocol is public. To plug in your own, pass `install(store=...)` (FastAPI),
 `Redline(store=...)` (Flask), `RedlinePlugin(store=...)` (Litestar) or set `REDLINE["STORE"]`
 (Django); see [Extending](extending.md#the-store-protocol).
+
+A store can also be a third-party backend chosen by URL scheme. A package registers an entry
+point in the `redline.stores` group, and `storage_url` (or `redline load --store-url`) then
+accepts `mydb://...`:
+
+```toml
+# pyproject.toml of the backend package
+[project.entry-points."redline.stores"]
+mydb = "redline_mydb:open_store"   # open_store(url, settings) returns a Store
+```
+
+Built-in schemes are a file path (SQLite) and `postgresql://`; they are resolved first. An
+unknown scheme fails with the list of installed backends. The registry lives in
+`redline_core.storage.registry`.
+
+A backend author can run the run checks of the store contract against a new backend:
+subclass `redline_core.testing.store_contract.StoreRunContract` in a test module and give it a
+`store` fixture that returns a fresh, empty store. The checks cover saving and listing runs,
+deleting them, the per-step bottleneck counts of tagged traces, and that other runs' traces are
+not counted. The kit does not import pytest.
 
 The 0.1 `Store` surface is unchanged, so a 0.1 custom store keeps working. The 0.2
 features (history, the Database, Cache and External pages, load runs, live tail) live on an
@@ -11758,6 +12194,11 @@ See [Flamegraphs](flamegraphs.md). Needs `redline-core[profile]`.
 | `badge` | `"auto"` or `bool` | `"auto"` | Inject the floating badge into HTML responses. `auto` means on when the framework is in debug mode (FastAPI, Flask and Litestar: the app's `debug` flag) |
 | `explain_url` | `str` | `None` | A SQLAlchemy URL for a separate plan-capable login (synchronous driver). EXPLAIN, plan and catalog requests for that database type use it so the application's own login stays least-privilege. The password is masked in `redline config` and the API |
 | `run_metrics` | `bool` | `True` | While a registered load run sends this process traffic, sample its CPU, memory, GC pauses and connection pool once a second into the store. Off in the `production` preset |
+| `server_concurrency` | `int` or `None` | `None` | Requests this application serves at once across all its processes (workers x threads). A load run's verdict can name the workers only when it is set; `None` means unknown. Must be at least 1 |
+| `run_sample_rate` | `float` | `1.0` | Share (0 to 1) of the requests tagged with a registered, running load run that is kept. Slow and failed requests are kept whatever this says |
+| `run_sample_max_per_s` | `int` | `50` | Most tagged load-run requests kept per second in each process (`0` = no cap). Each worker process has its own budget; slow and failed requests and the probe are never capped |
+| `late_thread_jobs` | `bool` | `True` | With `instrument_threads()`: work still running after its request ended is recorded as a job trace (`thread:<name>`) linked to the request by `parent_trace_id`. Off drops that work |
+| `late_thread_job_max_s` | `float` | `300.0` | Seconds after the request ended during which late thread work is still recorded (`0` drops it) |
 | `accept_remote_runs` | `bool` | `False` | Accept load runs registered over HTTP by a generator on another host (`POST api/runs/register`, `.../steps`, `.../finish`). Refused while `read_only` is on |
 | `load_from_ui` | `bool` | `False` | Allow starting a [load run](load-testing.md#starting-a-run-from-the-ui) from the UI (`POST api/runs`). Needs `redline-core[load]`. Off whenever `read_only` is on or the `load` feature is off |
 | `checks_from_ui` | `"auto"` or `bool` | `"auto"` | Allow starting [refactor-check](refactor-check.md) baseline and compare runs from the UI (`POST api/checks/runs`). `auto` means on only while the framework is in debug mode; `true` and `false` force it. Needs `redline-core[load]` (httpx). Off whenever `read_only` is on or the `checks` feature is off; the `production` preset sets it to `false`. Reading suites and reports is not affected |
@@ -12913,7 +13354,7 @@ setting and the feature and not `read_only`) and `access: {policy, login, read_o
 
 ## Things to know
 
-- **The API is not versioned.** The development release is `0.5.0b2`: the shape may change between beta
+- **The API is not versioned.** The development release is `0.5.0b3`: the shape may change between beta
   releases. The frontend and the core ship together, so they never disagree.
 - **Redacted values are redacted in the API too.** There is no way to ask for the
   original.
@@ -13141,6 +13582,7 @@ redline export --store DB [ID --html OUT]   OTLP preview/send, or one HTML summa
 redline digest --store DB --webhook URL    post newly seen issues to a chat webhook
 redline init                          write a starter redline.toml and update .gitignore
 redline load init ...                 write a scenario file
+redline load report RUN_ID --register-url URL ...   rebuild a run's merged bottleneck table
 redline check record|compare|run|init|show|ratchet|comment|verify|findings|compare-live   refactor check: prove a refactor is safe
 redline instrumentation --store DB    what redline cannot see (inactive integrations, truncated traces, drops)
 redline mcp --store DB                serve read-only tools to an AI agent over MCP (stdio)
@@ -13252,7 +13694,12 @@ redline check comment REPORT            post a report as the sticky PR comment (
 redline check verify  REPORT --kind K   is a finding gone, still_present or inconclusive? (exit 0 only when gone)
 redline check findings REPORT [--new-only]  list findings, with an agent brief each (exit 1 when any are new)
 redline check compare-live SUITE --old URL --new URL  alternate requests between two running versions
+redline check growth SUITE --dataset ROWS URL --dataset ROWS URL  compare across data sizes
+redline check plan EXPLAIN.json --out FILE  save a query-plan baseline
+redline check plan EXPLAIN.json --baseline FILE  compare against a query-plan baseline
 ```
+
+See [data-growth checks](refactor-check.md#data-growth-checks) and [query-plan baselines](explain.md#track-query-plan-changes) for examples.
 
 `SUITE` is a `.toml` or `.json` [suite file](refactor-check.md#the-suite-file).
 
@@ -13460,6 +13907,7 @@ promise; production readiness still depends on the [deployment validation gate](
 | **0.4** | Real-world SQL failures, jobs, privacy and bounded capture | Development; Compose qualification green, main CI and live deployment pending |
 | 0.5 | Jobs, schema and the remaining report items | Planned; several items already landed in 0.4 |
 | **0.5.0b2** | Full performance testing of a multi-user application: realistic offered load (identities, data feeds, token refresh, flows, think time), spike/soak profiles, resource metrics, raw-SQL capture and fixes, SQL Server permissions, shared-store and remote runs, remote generator agents, streams and WebSockets, full MCP tool set | **Built** on the release branch; live managed-SQL-Server and shared-PostgreSQL qualification pending |
+| **0.5.0b3** | Load and recording fixes, data-growth checks, and query-plan baselines | Released |
 | 0.6 | OpenTelemetry, more workers, Postgres store and AI policy | Planned; several items already landed in 0.4 |
 | 1.0 | Hardened production mode and the long tail | Planned |
 
@@ -13692,7 +14140,7 @@ a breaking store change would be announced one minor release ahead.
 
 ## How finished is this?
 
-**Beta, and open source.** This checkout develops `0.5.0b2` under the
+**Beta, and open source.** This checkout develops `0.5.0b3` under the
 `Development Status :: 4 - Beta` classifier and MIT licence. Published prereleases are
 available on PyPI; they may lag this branch. [Getting started](getting-started.md#install)
 covers both published and local workspace installs. Profile, Analyze, Stress and Compare/CI
@@ -13725,9 +14173,11 @@ What that means in practice:
   [production preset](production.md#the-production-preset), but multi-process behaviour in
   particular has had little real-world exercise.
 - **Development additions.** Pytest budgets, refactor-check CI reports and explicit summary export
-  exist; 0.4 adds job/Celery recording and database/privacy workflows. Live MySQL/SQL Server,
-  broker/prefork and deployment load qualification remain pending. A shared Postgres store,
-  distributed tracing and RQ/Dramatiq integrations are not implemented.
+  exist; 0.4 adds job/Celery recording and database/privacy workflows; 0.5 adds a shared
+  PostgreSQL store and RQ/Dramatiq job recording. CI runs live MySQL tests and a live Redis broker
+  with a pre-fork Celery worker, and SQL Server plans are tested in the Compose suite. Managed
+  services such as Azure SQL, other brokers and deployment load remain unqualified. Distributed
+  tracing is not implemented.
 
 Use it in development and staging first, and on an internal service second.
 

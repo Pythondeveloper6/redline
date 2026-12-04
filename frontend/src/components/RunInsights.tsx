@@ -1,5 +1,6 @@
 import { Fragment, useRef } from 'react'
 import { ms, pct } from '../lib/format'
+import { recordingRow, recordingWarnings } from '../lib/recording'
 import type { RunMetrics, RunStep, RunSummary, StepMetrics } from '../types'
 import { Pill } from './ui'
 import { useWidth } from './TimeChart'
@@ -9,6 +10,10 @@ const PAD_L = 48, PAD_R = 52 // the same plot margins as RunChart, so steps line
 const LABELS: Record<string, string> = {
   cpu_pct: 'App CPU %', rss_mb: 'Memory MB', gc_pause_ms: 'GC pause ms/s', pool_checked_out: 'Pool checked out',
   pool_wait_ms: 'Pool wait ms/s', threads: 'Threads',
+  inflight: 'In flight', inflight_max: 'Peak in flight', server_concurrency: 'Server capacity',
+  queue_ms_avg: 'Queue avg ms', queue_ms_max: 'Queue peak ms',
+  db_active_sessions: 'Active DB sessions', db_blocked_sessions: 'Blocked DB sessions',
+  db_wait_ms: 'DB wait ms',
 }
 const ORDER = ['cpu_pct', 'rss_mb', 'pool_checked_out', 'pool_wait_ms', 'gc_pause_ms', 'threads']
 
@@ -50,16 +55,53 @@ const fmt = (v: number) => (Math.abs(v) >= 100 ? Math.round(v).toLocaleString() 
 
 const tone = (r: string) => (r === 'unknown' ? 'warn' : 'bad')
 
+/** How the recorder treated the run's tagged requests, per step: kept, dropped, its cost, the ratio. */
+export function RecorderTable({ steps, metrics }: { steps: RunStep[]; metrics: StepMetrics[] }) {
+  const rows = steps.flatMap(st => {
+    const rec = metrics.find(m => m.step === st.step)?.recording
+    return rec ? [{ step: st.step, rec, median: st.p50_ms }] : []
+  })
+  if (!rows.length) return null
+  return (
+    <div className="card overflow-x-auto" aria-label="Recorder by step">
+      <table className="w-full border-collapse text-[12.5px]">
+        <thead className="border-b border-line bg-raised/50"><tr>
+          <th className="th">Step</th><th className="th text-right">Kept</th><th className="th text-right">Dropped</th>
+          <th className="th text-right">Recorder time</th><th className="th text-right">Scale</th>
+        </tr></thead>
+        <tbody>{rows.map(({ step, rec, median }) => {
+          const row = recordingRow(rec)
+          const warn = recordingWarnings(rec, median)
+          return (
+            <tr key={step} className="border-b border-line last:border-0">
+              <td className="td num">{step}</td>
+              <td className="td text-right num">{row.kept}</td>
+              <td className={`td text-right num ${rec.dropped ? 'text-warn' : 'text-muted'}`}>{row.dropped}</td>
+              <td className="td text-right num">{row.ms}</td>
+              <td className="td text-right num" title={warn.join('; ') || undefined}>
+                {row.ratio}{warn.length > 0 && <span className="text-warn"> ⚠</span>}
+              </td>
+            </tr>
+          )
+        })}</tbody>
+      </table>
+      <div className="px-3 py-2 text-[11.5px] text-muted">Sampled: counts are scaled by the ratio, and the table does not add them up.</div>
+    </div>
+  )
+}
+
 /** The verdict, recovery, drift, flows and the other run-wide results the CLI prints. */
-export default function RunInsights({ summary, metrics }: { summary: RunSummary | null | undefined; metrics?: RunMetrics | null }) {
+export default function RunInsights({ summary, metrics, steps = [] }: { summary: RunSummary | null | undefined; metrics?: RunMetrics | null; steps?: RunStep[] }) {
   const s = summary
   if (!s) return null
   const limit = metrics?.limiting_resource ?? s.limiting_resource
   const flows = Object.entries(s.flows ?? {})
-  const blocks = [limit, s.recovery?.length, s.drift?.length, flows.length, s.identities, s.streams, s.websockets, s.sessions, s.generator?.limited_steps.length, s.ttfb_p95_ms].some(Boolean)
+  const recorded = (metrics?.steps ?? []).some(m => m.recording)
+  const blocks = [limit, recorded, s.recovery?.length, s.drift?.length, flows.length, s.identities, s.streams, s.websockets, s.sessions, s.generator?.limited_steps.length, s.ttfb_p95_ms].some(Boolean)
   if (!blocks) return null
   return (
     <section className="space-y-3" aria-label="Run insights">
+      {recorded && <RecorderTable steps={steps} metrics={metrics?.steps ?? []} />}
       {limit && (
         <div className="card px-3 py-2 flex flex-wrap items-center gap-2" role="status">
           <span className="text-muted text-[12px]">Likely limiting resource</span>

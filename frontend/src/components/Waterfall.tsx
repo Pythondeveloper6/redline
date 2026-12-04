@@ -1,26 +1,34 @@
 import { useMemo, useState } from 'react'
 import { KIND_COLOR, ms } from '../lib/format'
+import { groupLanes } from '../lib/lanes'
 import type { Span, SpanKind } from '../types'
 
-interface Row { span: Span; depth: number; hasKids: boolean }
+/** A span row, or (when the request ran on several threads) a lane header. */
+interface Row { span?: Span; lane?: string; depth: number; hasKids: boolean }
 
+/** Rows in tree order. Each thread is a lane of its own when there is more than one; a span
+ *  whose parent ran on another thread starts a new tree at the top of its lane. */
 function flatten(spans: Span[], collapsed: Set<string>): Row[] {
-  const kids = new Map<string | null, Span[]>()
-  const ids = new Set(spans.map(s => s.id))
-  for (const s of spans) {
-    const p = s.parent_id && ids.has(s.parent_id) ? s.parent_id : null
-    kids.set(p, [...(kids.get(p) ?? []), s])
-  }
-  for (const l of kids.values()) l.sort((a, b) => a.start_ms - b.start_ms)
+  const lanes = groupLanes(spans)
   const out: Row[] = []
-  const walk = (p: string | null, depth: number) => {
-    for (const s of kids.get(p) ?? []) {
-      const has = (kids.get(s.id)?.length ?? 0) > 0
-      out.push({ span: s, depth, hasKids: has })
-      if (has && !collapsed.has(s.id)) walk(s.id, depth + 1)
+  for (const { lane, spans: list } of lanes) {
+    if (lanes.length > 1) out.push({ lane: lane || 'Main thread', depth: 0, hasKids: false })
+    const kids = new Map<string | null, Span[]>()
+    const ids = new Set(list.map(s => s.id))
+    for (const s of list) {
+      const p = s.parent_id && ids.has(s.parent_id) ? s.parent_id : null
+      kids.set(p, [...(kids.get(p) ?? []), s])
     }
+    for (const l of kids.values()) l.sort((a, b) => a.start_ms - b.start_ms)
+    const walk = (p: string | null, depth: number) => {
+      for (const s of kids.get(p) ?? []) {
+        const has = (kids.get(s.id)?.length ?? 0) > 0
+        out.push({ span: s, depth, hasKids: has })
+        if (has && !collapsed.has(s.id)) walk(s.id, depth + 1)
+      }
+    }
+    walk(null, 0)
   }
-  walk(null, 0)
   return out
 }
 
@@ -56,7 +64,15 @@ export default function Waterfall({ spans, total, issueSpanIds, onSelect, select
             </div>
           </div>
           <div className="relative">
-            {rows.map(({ span: s, depth, hasKids }) => {
+            {rows.map((row, i) => {
+              if (!row.span) {
+                return (
+                  <div key={`lane-${i}`} className="flex items-center h-6 px-3 text-[11px] font-medium text-muted bg-raised/40 border-b border-line/50" aria-label={`Thread lane ${row.lane}`}>
+                    {row.lane}
+                  </div>
+                )
+              }
+              const { span: s, depth, hasKids } = row
               const left = (s.start_ms / end) * 100
               const width = Math.max(0.35, (s.duration_ms / end) * 100)
               const flagged = issueSpanIds.has(s.id)

@@ -26,6 +26,7 @@ class name, never its message.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import time
@@ -153,6 +154,42 @@ def client_span(
         )
 
 
+def _run_after(
+    after: Callable[[Any, tuple[Any, ...], dict[str, Any], Any], None] | None,
+    self_obj: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    result: Any,
+) -> None:
+    if after is None:
+        return
+    try:
+        after(self_obj, args, kwargs, result)
+    except Exception:  # a tagging hook must never change what the call returns
+        pass
+
+
+async def _await_recorded(
+    awaitable: Any,
+    kind: SpanKind,
+    client: str,
+    operation: str,
+    target: Any,
+    start: float,
+    payload: int | None,
+    sized: Callable[[Any], int | None],
+) -> Any:
+    """Await the result of a traced call that returned an awaitable and record the span when it
+    completes (or fails), so the span covers the wait."""
+    try:
+        value = await awaitable
+    except BaseException as exc:
+        _record(kind, client, operation, target, start, payload, exc, None)
+        raise
+    _record(kind, client, operation, target, start, payload, None, sized(value))
+    return value
+
+
 def instrument_client_method(
     owner: Any,
     method: str,
@@ -163,6 +200,7 @@ def instrument_client_method(
     payload_bytes: CallHook | None = None,
     result_bytes: Callable[[Any], int | None] | None = None,
     kind: SpanKind = "custom",
+    after: Callable[[Any, tuple[Any, ...], dict[str, Any], Any], None] | None = None,
 ) -> Callable[[], None]:
     """Wrap ``owner.method`` so each call is recorded as a span; return an undo function.
 
@@ -174,6 +212,10 @@ def instrument_client_method(
     * ``target`` - what the call acts on, such as a collection or topic (a constant string
       also works);
     * ``payload_bytes`` - the request size in bytes, e.g. ``lambda s, a, k: payload_size(a[0])``.
+
+    ``after(self, args, kwargs, result)`` runs after each successful call, traced or not, so
+    a method that returns a cursor can tag it for the spans its later batches record. It
+    receives the result and returns nothing. A failing ``after`` is ignored.
 
     ``result_bytes(result)`` gives the response size. A hook that raises is ignored: the
     call still runs and is still recorded, just without that field. Wrapping the same
@@ -212,13 +254,18 @@ def instrument_client_method(
 
         @functools.wraps(original)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if current() is None:
+            if current() is None and after is None:
                 return await original(*args, **kwargs)
             bound = _bound(owner, in_class, args)
+            if current() is None:
+                result = await original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
+                return result
             op, tgt, size = describe(bound[0], bound[1], kwargs)
             start, error, result = _perf(), None, None
             try:
                 result = await original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
                 return result
             except BaseException as exc:
                 error = exc
@@ -232,21 +279,39 @@ def instrument_client_method(
 
         @functools.wraps(original)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if current() is None:
+            if current() is None and after is None:
                 return original(*args, **kwargs)
             bound = _bound(owner, in_class, args)
+            if current() is None:
+                result = original(*args, **kwargs)
+                _run_after(after, bound[0], bound[1], kwargs, result)
+                return result
             op, tgt, size = describe(bound[0], bound[1], kwargs)
-            start, error, result = _perf(), None, None
+            start = _perf()
             try:
                 result = original(*args, **kwargs)
-                return result
+                _run_after(after, bound[0], bound[1], kwargs, result)
             except BaseException as exc:
-                error = exc
+                _record(kind, client, op, tgt, start, size, exc, None)
                 raise
-            finally:
-                _record(
-                    kind, client, op, tgt, start, size, error, sized(result) if not error else None
-                )
+            if isinstance(result, asyncio.Future):
+                # Future-returning clients may expose add_done_callback or cancel. Keep the
+                # original object so their callers retain that interface.
+                def completed(future: asyncio.Future[Any]) -> None:
+                    error = asyncio.CancelledError() if future.cancelled() else future.exception()
+                    value_size = sized(future.result()) if error is None else None
+                    _record(kind, client, op, tgt, start, size, error, value_size)
+
+                if result.done():
+                    completed(result)
+                else:
+                    result.add_done_callback(completed)
+                return result
+            if inspect.isawaitable(result):
+                # a driver whose call returns a future: the call lasts until the future is done
+                return _await_recorded(result, kind, client, op, tgt, start, size, sized)
+            _record(kind, client, op, tgt, start, size, None, sized(result))
+            return result
 
     setattr(wrapper, _MARK, True)
     setattr(owner, method, wrapper)

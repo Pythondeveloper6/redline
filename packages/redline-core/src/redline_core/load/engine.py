@@ -19,10 +19,11 @@ Clocking
 
 Aggregation
     Workers stream per-second deltas (counters + :class:`~redline_core.histogram.Histogram`
-    bytes) keyed by step. A request belongs to the step it was *scheduled* in (the same
-    ``step=<n>`` it carried in ``X-Redline-Run``), even when it completes later. A step is
-    final once every worker sent ``step_done`` for it (or exited); it is then handed to the
-    sink and checked against ``stop_on``.
+    bytes) keyed by step. A request belongs to the step it was *sent* in (the same
+    ``step=<n>`` it carried in ``X-Redline-Run``), even when it completes later; an arrival
+    counts in the step it was scheduled in, so a flow's later requests may count in a later
+    step. A step is final once every worker sent ``step_done`` for it (or exited); it is then
+    handed to the sink and checked against ``stop_on``.
 
 Statuses: ``done`` (completed, also when ``stop_on`` ended it early – see
 ``summary["stopped_reason"]``), ``stopped`` (Ctrl-C / ``stop_event``; partial results are
@@ -47,7 +48,7 @@ from typing import Any
 from ..histogram import Histogram
 from .analysis import StepResult, analyze
 from .profile import Profile, StepPlan, parse_profile
-from .scenario import Scenario, ScenarioError, load_scenario, validate_base_url
+from .scenario import MetricSource, Scenario, ScenarioError, load_scenario, validate_base_url
 from .sinks import MultiSink, RunMeta, RunSink, redact_config
 
 __all__ = ["RunResult", "default_workers", "run"]
@@ -55,6 +56,8 @@ __all__ = ["RunResult", "default_workers", "run"]
 READY_TIMEOUT_S = 60.0
 START_DELAY_S = 0.25
 EXIT_GRACE_S = 5.0
+#: ``recording`` of :func:`run`: the ``rec=`` part of ``X-Redline-Run`` (see there)
+RECORDING_MODES = ("full", "sampled", "off")
 
 EventCallback = Callable[[str, Any], None]
 
@@ -100,9 +103,14 @@ class RunResult:
 
 
 class _StepAgg:
-    def __init__(self, plan: StepPlan) -> None:
+    def __init__(self, plan: StepPlan, flows: bool = False) -> None:
         self.plan = plan
+        #: the scenario has flows: a message of an older protocol is not merged (see ``add``)
+        self.flows = flows
+        #: a message of an older protocol arrived (for a scenario with flows)
+        self.legacy = False
         self.sent = self.ok = self.errors = self.dropped = 0
+        self.arrivals = self.arrivals_done = 0
         self.breakdown: Counter[str] = Counter()
         self.hist = Histogram()
         self.svc = Histogram()
@@ -119,6 +127,16 @@ class _StepAgg:
         return bool(self.ok or self.errors)
 
     def add(self, m: Mapping[str, Any], worker: int = -1) -> None:
+        from .worker import PROTOCOL
+
+        if self.flows and int(m.get("v", 1)) < PROTOCOL:
+            # per-arrival numbers of an older worker: a journey is not a request, so they are
+            # not mixed in (the run is failed; the controller also refuses such agents)
+            self.legacy = True
+            return
+        # plain requests mean the same per arrival and per request: older counts merge as is
+        self.arrivals += m.get("arrivals", m["sent"])
+        self.arrivals_done += m.get("arrivals_done", m["ok"] + m["errors"])
         self.sent += m["sent"]
         self.ok += m["ok"]
         self.errors += m["errors"]
@@ -224,8 +242,14 @@ def run(
     agents: Sequence[str] | None = None,
     agent_token: str | None = None,
     agent_verify: bool | str = True,
+    recording: str = "sampled",
 ) -> RunResult:
     """Run a load test and return its :class:`RunResult` (blocking).
+
+    ``recording`` is sent to every worker as the ``rec=`` part of ``X-Redline-Run``:
+    ``sampled`` (the default: the application's ``run_sample_rate`` and
+    ``run_sample_max_per_s``), ``full`` (keep every request, no cap; measures the recorder
+    at full load) or ``off`` (the application records nothing for this run).
 
     ``stop_event`` is anything with ``is_set()`` (``threading.Event``, a multiprocessing
     event, :class:`~redline_core.load.control.StopFile`); setting it stops the run
@@ -239,6 +263,8 @@ def run(
     Workers are started with the *spawn* method, so a script calling this must guard its
     entry point with ``if __name__ == "__main__":``.
     """
+    if recording not in RECORDING_MODES:
+        raise ScenarioError(f"must be one of {', '.join(RECORDING_MODES)} (got {recording!r})")
     sc = load_scenario(scenario)
     if base_url is not None:
         sc = sc.replace(base_url=validate_base_url(base_url, "--base-url"))
@@ -253,13 +279,15 @@ def run(
     plans = prof.plan()
     remote_plan: list[tuple[Any, int]] = []
     if agents:
-        from .agent import RemoteAgent
+        from .agent import RemoteAgent, protocol_problem
 
         if not agent_token:
             raise ScenarioError("agents need a token (--agent-token-file or REDLINE_AGENT_TOKEN)")
         for url in agents:
             handle = RemoteAgent(url, agent_token, verify=agent_verify)
-            handle.info()  # reachable, token accepted, clock offset measured
+            info = handle.info()  # reachable, token accepted, clock offset measured
+            if problem := protocol_problem(info, flows=bool(sc.flows)):
+                raise ScenarioError(f"agent {url}: {problem}")
             remote_plan.append((handle, min(handle.cpus, 8)))
         local = workers if workers is not None else (sc.workers or 0)
     else:
@@ -295,6 +323,7 @@ def run(
         except Exception as exc:  # a failed probe ends the run before any load is sent
             message = str(exc)
             summary = analyze([])
+            _attach_recording(summary, recording)
             summary["message"] = message
             sinks.finish(run_id, "failed", summary)
             return RunResult(
@@ -311,12 +340,24 @@ def run(
             )
 
     engine = _Engine(
-        sc, plans, n_workers, run_id, stop_event, sinks, emit, local_n=local, remote=remote_plan
+        sc,
+        plans,
+        n_workers,
+        run_id,
+        stop_event,
+        sinks,
+        emit,
+        local_n=local,
+        remote=remote_plan,
+        recording=recording,
     )
     status, message = engine.execute()
     steps = engine.finished_steps
     summary = analyze(steps, engine.seconds, {p.index: p.start_s for p in plans})
-    _attach_resources(summary, sc, steps, sinks, run_id)
+    #: runs of this build measure step latency per request; older stored runs have no key
+    summary["latency_unit"] = "request"
+    _attach_resources(summary, sc, steps, sinks, run_id, engine.metric_source_errors)
+    _attach_recording(summary, recording)
     if engine.flow_stats:
         by_name = {f.name: f for f in sc.flows}
         summary["flows"] = {
@@ -345,21 +386,41 @@ def run(
     )
 
 
+def _attach_recording(summary: dict[str, Any], mode: str) -> None:
+    from ..run_metrics import merge_recording
+
+    records = [step["recording"] for step in summary.get("resources", []) if "recording" in step]
+    summary["recording"] = {
+        "mode": mode,
+        "measured_steps": len(records),
+        **merge_recording(records),
+    }
+
+
 def _attach_resources(
-    summary: dict[str, Any], sc: Scenario, steps: list[StepResult], sinks: MultiSink, run_id: str
+    summary: dict[str, Any],
+    sc: Scenario,
+    steps: list[StepResult],
+    sinks: MultiSink,
+    run_id: str,
+    live_errors: set[str],
 ) -> None:
     """Pull in the metric sources' numbers, then add what the application sampled about
     itself (CPU, memory, GC, pool) and the likely limiting resource to the summary."""
+    from .. import run_metrics
     from ..run_metrics import run_sources
 
-    if sc.metric_sources:
-        failed = run_sources(
-            sc.metric_sources,
-            steps,
-            lambda step, values, ts: sinks.save_metrics(run_id, step, values, ts),
-        )
-        if failed:
-            summary["metric_source_errors"] = sorted(set(failed))
+    failed = run_sources(
+        [source for source in sc.metric_sources if isinstance(source, str)],
+        steps,
+        lambda step, values, ts: sinks.save_metrics(run_id, step, values, ts),
+    )
+    if failed or live_errors:
+        summary["metric_source_errors"] = sorted(set(failed) | live_errors)
+    if steps and any(callable(getattr(s, "resource_report", None)) for s in sinks.sinks):
+        # the application writes its counters once per interval: wait for the write that
+        # holds the run's last requests, or the summary misses up to a second of them
+        time.sleep(run_metrics.INTERVAL_S + 0.25)
     try:
         report = sinks.resource_report(run_id, summary.get("knee_step"))
     except Exception:  # metrics are an extra: never fail the run for them
@@ -398,6 +459,7 @@ class _FlowStats:
         self.count = self.errors = 0
         self.breakdown: Counter[str] = Counter()
         self.hist = Histogram()
+        self.active_hist = Histogram()
         self.steps = [[0, 0, Histogram()] for _ in range(steps)]  # count, errors, hist
 
     def add(self, m: Mapping[str, Any]) -> None:
@@ -406,6 +468,8 @@ class _FlowStats:
         self.breakdown.update(m["breakdown"])
         if m["hist"]:
             self.hist.merge(Histogram.from_bytes(m["hist"]))
+        if m.get("active_hist"):
+            self.active_hist.merge(Histogram.from_bytes(m["active_hist"]))
         for mine, theirs in zip(self.steps, m["steps"], strict=False):
             mine[0] += theirs["count"]
             mine[1] += theirs["errors"]
@@ -414,7 +478,7 @@ class _FlowStats:
 
     def to_dict(self, flow: Any) -> dict[str, Any]:
         h = self.hist
-        return {
+        result = {
             "count": self.count,
             "errors": self.errors,
             "error_rate": round(self.errors / self.count, 4) if self.count else 0.0,
@@ -434,6 +498,10 @@ class _FlowStats:
                 for i, (c, err, hist) in enumerate(self.steps)
             ],
         }
+        if self.active_hist.count == self.count:
+            result["active_p50_ms"] = round(self.active_hist.percentile(50), 3)
+            result["active_p95_ms"] = round(self.active_hist.percentile(95), 3)
+        return result
 
 
 def _identity_summary(counts: Counter[str]) -> dict[str, Any]:
@@ -479,7 +547,9 @@ class _Engine:
         *,
         local_n: int | None = None,
         remote: Sequence[tuple[Any, int]] = (),
+        recording: str = "sampled",
     ) -> None:
+        self.recording = recording
         self.local_n = n_workers if local_n is None else local_n
         #: ``[(agent, [global worker numbers])]``: local workers come first
         self.remote: list[tuple[Any, list[int]]] = []
@@ -496,7 +566,7 @@ class _Engine:
         self.external_stop = stop_event
         self.sinks = sinks
         self.emit = emit
-        self.aggs = {p.index: _StepAgg(p) for p in plans}
+        self.aggs = {p.index: _StepAgg(p, flows=bool(sc.flows)) for p in plans}
         self.finished_steps: list[StepResult] = []
         self.seconds: list[dict[str, Any]] = []
         self.window = _Window()
@@ -504,6 +574,9 @@ class _Engine:
         self.identity_counts: Counter[str] = Counter()
         self.flow_stats = {f.name: _FlowStats(len(f.steps)) for f in sc.flows}
         self.start_epoch = 0.0
+        self.metric_source_errors: set[str] = set()
+        self._metric_stop = threading.Event()
+        self._metric_samples: queue_mod.SimpleQueue = queue_mod.SimpleQueue()
         self.exited: set[int] = set()
         self.errors: dict[int, str] = {}
 
@@ -513,6 +586,7 @@ class _Engine:
             "worker": k,
             "workers": self.n,
             "run_id": self.run_id,
+            "recording": self.recording,
             "parent_pid": os.getpid(),
             "base_url": sc.base_url,
             "headers": dict(sc.headers),
@@ -533,14 +607,61 @@ class _Engine:
                 for f in sc.flows
             ],
             "steps": [(p.index, p.target_rps, p.start_s, p.duration_s) for p in self.plans],
+            # a users run: (index, users, start, duration) per stage; workers hold their share
+            **(
+                {
+                    "user_steps": [
+                        (p.index, p.target_users, p.start_s, p.duration_s) for p in self.plans
+                    ]
+                }
+                if any(p.target_users for p in self.plans)
+                else {}
+            ),
             "_crash_after_s": sc.extra.get("_crash_after_s"),
             "identities": [dict(i) for i in sc.identities],
             "identities_file": sc.identities_file,
             "identity_mode": sc.identity_mode,
+            "sticky_scope": sc.sticky_scope,
+            "max_sessions": sc.max_sessions,
+            "cookies": sc.cookies,
             "data": [d.to_dict() for d in sc.data],
             "auth": sc.auth.to_dict() if sc.auth else None,
             "base_dir": sc.base_dir,
         }
+
+    def _start_live_metrics(self) -> None:
+        from ..run_metrics import sample_live_source
+
+        for source in self.sc.metric_sources:
+            if isinstance(source, MetricSource):
+                threading.Thread(
+                    target=sample_live_source,
+                    args=(
+                        source.callable,
+                        source.interval_s,
+                        self.plans,
+                        self.start_epoch,
+                        self._metric_stop,
+                        self._publish_metric,
+                    ),
+                    daemon=True,
+                    name="redline-live-metrics",
+                ).start()
+
+    def _publish_metric(self, spec, sample) -> None:
+        self._metric_samples.put((spec, sample))
+
+    def _save_live_metrics(self) -> None:
+        while True:
+            try:
+                spec, sample = self._metric_samples.get_nowait()
+            except queue_mod.Empty:
+                return
+            if sample is None:
+                self.metric_source_errors.add(spec)
+            else:
+                step, values, ts = sample
+                self.sinks.save_metrics(self.run_id, step, values, ts)
 
     # ------------------------------------------------------------------ lifecycle
     def execute(self) -> tuple[str, str | None]:
@@ -575,6 +696,7 @@ class _Engine:
                     for handle, _ in self.remote:
                         handle.start(self.start_epoch)
                     self.go.set()
+                    self._start_live_metrics()
                     status, message = self._loop()
             except KeyboardInterrupt:
                 interrupted += 1
@@ -585,6 +707,8 @@ class _Engine:
             status = "stopped"
             interrupted += 1
         finally:
+            self._metric_stop.set()
+            self._save_live_metrics()
             self._shutdown(force=interrupted > 1 or status == "failed")
         self._finalize_remaining()
         return status, message
@@ -606,7 +730,12 @@ class _Engine:
         cfg["base_dir"] = None
         if sc.identities or sc.identities_file:
             cfg["identities"] = [
-                {"name": i.name, "headers": dict(i.headers), "cookies": dict(i.cookies)}
+                {
+                    "name": i.name,
+                    "headers": dict(i.headers),
+                    "cookies": dict(i.cookies),
+                    "fields": dict(i.fields),  # the token request reads them ({identity:field})
+                }
                 for i in load_identities(sc.identities, sc.identities_file, sc.base_dir)
             ]
             cfg["identities_file"] = None
@@ -733,6 +862,7 @@ class _Engine:
         message: str | None = None
         dead_since: float | None = None
         while len(self.exited) < self.n:
+            self._save_live_metrics()
             if status == "done" and self._external_stop_set():
                 status = "stopped"
                 self._request_stop("stop requested")
@@ -779,6 +909,11 @@ class _Engine:
                 agg = self.aggs.get(step)
                 if agg is not None:
                     agg.add(m, k)
+                    if agg.legacy:
+                        return (
+                            f"worker {k} is of an older build (protocol 1): a scenario with "
+                            "flows needs protocol 2 on every agent"
+                        )
                 self.window.add(m)
                 if m.get("identities"):
                     self.identity_counts.update(m["identities"])
@@ -832,6 +967,9 @@ class _Engine:
             ended_at=self.start_epoch + plan.start_s + duration,
             duration_s=duration,
             sent=agg.sent,
+            arrivals=agg.arrivals,
+            arrivals_done=agg.arrivals_done,
+            target_users=plan.target_users,
             ok=agg.ok,
             errors=agg.errors,
             dropped=agg.dropped,
