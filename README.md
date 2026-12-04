@@ -23,6 +23,7 @@ load test that shows which query broke.
 [![fastapi-redline](https://api.pepy.tech/personalized-badge/fastapi-redline?period=TOTAL&units=NONE&left_text=fastapi-redline&right_color=BLUE)](https://pepy.tech/projects/fastapi-redline)
 [![flask-redline](https://api.pepy.tech/personalized-badge/flask-redline?period=TOTAL&units=NONE&left_text=flask-redline&right_color=BLUE)](https://pepy.tech/projects/flask-redline)
 [![litestar-redline](https://api.pepy.tech/personalized-badge/litestar-redline?period=TOTAL&units=NONE&left_text=litestar-redline&right_color=BLUE)](https://pepy.tech/projects/litestar-redline)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Pythondeveloper6)
 
 [**Documentation**](https://pythondeveloper6.github.io/redline/) ·
 [Getting started](https://pythondeveloper6.github.io/redline/getting-started/) ·
@@ -456,6 +457,21 @@ Redline is in beta. API/settings/schema changes are possible; production readine
 specific to a tested deployment. It has no distributed tracing, alerting or fleet-wide
 store. WebSockets are not recorded. Index and source suggestions need review, and sampled
 history needs careful interpretation.
+
+## ❤️ Support This Project
+
+If this project helps you or your team, consider supporting its continued development through [GitHub Sponsors](https://github.com/sponsors/Pythondeveloper6).
+
+Your sponsorship helps support:
+
+- Ongoing maintenance and improvements.
+- New features and integrations.
+- Documentation and examples.
+- Long-term project sustainability.
+
+Sponsorship is entirely optional.
+
+Thank you for supporting independent open-source development!
 
 ## Licence
 
