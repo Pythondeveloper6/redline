@@ -74,6 +74,7 @@ Documentation = "https://pythondeveloper6.github.io/redline/"
 Source = "https://github.com/Pythondeveloper6/redline"
 Issues = "https://github.com/Pythondeveloper6/redline/issues"
 Changelog = "https://github.com/Pythondeveloper6/redline/blob/main/CHANGELOG.md"
+"Sponsor" = "https://github.com/sponsors/Pythondeveloper6"
 
 [dependency-groups]
 dev = [

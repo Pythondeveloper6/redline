@@ -261,6 +261,21 @@ Please test Redline on a real development or staging project and
 requests. Include framework/database/driver versions and a small sanitized reproduction.
 Never post credentials or private recordings; follow the security policy for vulnerabilities.
 
+## ❤️ Support This Project
+
+If this project helps you or your team, consider supporting its continued development through [GitHub Sponsors](https://github.com/sponsors/Pythondeveloper6).
+
+Your sponsorship helps support:
+
+- Ongoing maintenance and improvements.
+- New features and integrations.
+- Documentation and examples.
+- Long-term project sustainability.
+
+Sponsorship is entirely optional.
+
+Thank you for supporting independent open-source development!
+
 ## License
 
 MIT
