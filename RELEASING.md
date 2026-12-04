@@ -25,11 +25,10 @@ packages. Do not split features into separate releases to work around a failed t
 
 ## Trigger and authorization policy
 
-CI and Docs run on pushes to `main` only. Release listens for completion of CI on
-`main`, and its build runs only when that CI run was a successful `push` from this
-repository. It checks out `workflow_run.head_sha`, even if `main` has advanced. There
-are no pull-request, tag-push or manual workflow triggers. A failed or cancelled CI
-run cannot build or publish a release. A Release run record may still appear with
+CI runs on pull requests, pushes to `main` and `fix/**`, and manual dispatch. Docs
+deploys on pushes to `main`. Release builds only after successful CI triggered by
+a push to `main` from this repository. It checks out `workflow_run.head_sha`, even
+if `main` has advanced. A failed or cancelled CI run cannot build or publish a release. A Release run record may still appear with
 its jobs skipped after failed CI because GitHub emits completion events regardless
 of the conclusion.
 
@@ -60,9 +59,8 @@ not configure them:
 - Protect `main`: require pull requests and restrict bypasses/direct pushes. A `push`
   workflow cannot itself distinguish an approved merge from a direct push. Without
   this branch rule, direct pushes to `main` also run CI and Docs.
-- Align required status checks with post-merge CI. There are no PR checks or merge-queue
-  checks in this policy; requiring those checks before merge would block it. Run the
-  documented local checks before approving a merge.
+- Set required PR checks to jobs that run on pull requests. Run the documented local
+  checks before approving a merge. Successful push CI on `main` gates the release build.
 - Keep `REDLINE_RELEASE_VERSION` absent except during an explicitly approved release.
   Only maintainers authorized to publish should be able to change repository variables.
 - Configure Pages with **GitHub Actions** as its source and retain `github-pages`.

@@ -498,9 +498,8 @@ each request’s latency exclude them. With
 `own_connection` the session does not share the worker's keep-alive pool: it connects, sends
 its steps and closes, so the server sees as many connections as there are sessions. Every
 step of the run table reports the **peak sessions in flight** (summed over the workers' own
-peaks), printed by the CLI and in `summary.sessions`. To hold N users, use the
-[users mode](#users-closed-model): `rps = N / L` holds N sessions only while the server keeps
-its speed, because a slower server makes each session longer and more of them overlap.
+peaks), printed by the CLI and in `summary.sessions`. Use [users mode](#users-closed-model)
+to hold a fixed number of sessions as server response times change.
 
 A thinking session holds one of `max_sessions` slots per worker (default 10,000), not a request
 slot: `max_inflight` counts only requests on the wire, so a long think time never drops arrivals
