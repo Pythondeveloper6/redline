@@ -173,7 +173,8 @@ means are not scaled, and a step with nothing kept shows no sample.
 The run summary includes a `recording` block with the mode, the number of steps with
 recorder data, and totals from those measured samples. Counts are null when recorder
 data is unavailable. The built-in stores attribute queue drops to the run and step that
-produced each trace, even when runs overlap.
+produced each trace, even when runs overlap. The application writes its counters once a
+second, so the generator waits about a second after the last step before it reads them.
 
 To estimate the latency cost of recording, compare the same step with both modes:
 
@@ -455,8 +456,10 @@ requests `/items/{var:id}`. An empty list ends the flow with error class `empty`
 One arrival starts one flow, so the open model stays intact. The latency of a flow is
 measured from its scheduled start to the end of its last step (`summary.flows`). The step
 numbers are **per request**: each request of a flow adds one latency sample to its step, measured
-from its own start (the first step from the arrival's schedule), so think time never counts. An
-arrival is counted once as `arrivals` and each of its requests in `sent`, `ok` and `err`; the
+from its own start (the first step from the arrival's schedule), so think time never counts. A
+request counts in the step it is sent in: after a pause the next request of a flow may belong to
+a later step, and its `X-Redline-Run` header says so. An arrival is counted once as `arrivals`
+in the step it was scheduled in, and each of its requests in `sent`, `ok` and `err`; the
 `achieved` rate counts arrivals, `request_rps` counts requests. A failed step ends the flow and is counted **once** as a flow error, with the class
 of the failing step (a status code, an exception, `assertion`, or `extract` when a value the
 next step needs was not in the response). The identity and data row stay the same for the

@@ -13,8 +13,10 @@ _active = ContextVar("redline_celery_job", default=())
 def _same_app(task_app: Any, app: Any) -> bool:
     """Whether a task belongs to ``app``. A worker started with the spawn method (the macOS
     default) rebuilds the app object when it unpickles a task, so identity is not enough: the
-    application's main name decides."""
-    return task_app is app or getattr(task_app, "main", None) == getattr(app, "main", None)
+    application's main name decides. Two unnamed apps (``main`` is ``None``) only match by
+    identity."""
+    main = getattr(app, "main", None)
+    return task_app is app or (main is not None and getattr(task_app, "main", None) == main)
 
 
 class CeleryIntegration:

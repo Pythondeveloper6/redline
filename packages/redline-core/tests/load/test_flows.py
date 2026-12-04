@@ -604,3 +604,24 @@ def test_sticky_scope_worker_keeps_one_identity_per_worker(cookie_app):
     run(url, data, rps=30, duration=2)
     seen = {cookie for path, _, cookie in state.seen if path == "/plain"}
     assert len(seen) == 2  # run() uses two workers; each keeps the identity it started with
+
+
+def test_a_flow_request_counts_in_the_step_it_is_sent_in(shop):
+    state, url = shop
+    sc = parse_scenario(
+        {
+            "name": "f",
+            "base_url": url,
+            "flows": [
+                {"name": "s", "think_s": 0.8, "steps": [{"path": "/items"}, {"path": "/items/12"}]}
+            ],
+            "profile": {"stages": [{"rps": 5, "duration_s": 1}, {"rps": 5, "duration_s": 1}]},
+        }
+    )
+    first, second = engine.run(sc, workers=1).steps
+    assert first.arrivals == second.arrivals == 5
+    # most second requests of the first stage's arrivals are sent during the second stage
+    assert first.sent <= first.arrivals + 2
+    assert first.sent + second.sent == 20
+    headers = Counter(value.split(";step=")[1].split(";")[0] for _, value in state.requests)
+    assert headers == {"1": first.sent, "2": second.sent}  # the header names the same step

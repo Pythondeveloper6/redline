@@ -137,6 +137,13 @@ pool cannot hide a gap on the request thread; the finding reports `thread_ms`, t
 other threads covered.
 - Only threads started *inside* a recorded request get its context. Long-lived pool workers
   created earlier keep a clean context between tasks; each task gets its own copy.
+- The threads of a `multiprocessing.pool.ThreadPool` created inside a request are long-lived
+  workers: their spans are recorded on the request while it runs, but they are not counted in
+  `late_thread_work` and get no job trace.
+- A hand-rolled worker thread started inside a request cannot be told apart from
+  fire-and-forget work. It keeps that request's context, so the request is tagged
+  `late_thread_work` and later spans, including work a later request hands over through a
+  queue, land in the first request's late job. Start such workers at import or startup time.
 - Threads whose name starts with `redline` (the store's writer, the loop watchdog) are never
   touched. `ProcessPoolExecutor` and `multiprocessing` are not covered: a child process has no
   recorder.

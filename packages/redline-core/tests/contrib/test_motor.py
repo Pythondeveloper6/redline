@@ -125,3 +125,25 @@ async def test_real_motor_records_cursor_batches(tracer, operation):
         server.stop()
 
     assert [(s.data["op"], s.data["target"]) for s in spans] == [(operation, "shop.orders")] * 2
+
+
+def test_database_command_is_a_span_named_by_its_first_key(tracer, fake_motor, monkeypatch):
+    class AsyncIOMotorDatabase:
+        name = "shop"
+
+        async def command(self, command, **kwargs):
+            await asyncio.sleep(0.01)
+            return {"ok": 1.0}
+
+    monkeypatch.setattr(
+        sys.modules["motor.motor_asyncio"],
+        "AsyncIOMotorDatabase",
+        AsyncIOMotorDatabase,
+        raising=False,
+    )
+    assert instrument_motor() is True
+    builder = tracer.start()
+    asyncio.run(AsyncIOMotorDatabase().command({"dbStats": 1, "secret": "hunter2"}))
+    (span,) = [s for s in tracer.finish(builder) if s.kind == "custom"]
+    assert (span.data["op"], span.data["target"]) == ("dbStats", "shop")
+    assert "hunter2" not in repr(span.data) and "hunter2" not in span.name

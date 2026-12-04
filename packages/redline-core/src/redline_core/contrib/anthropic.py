@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from redline_core.integration_status import warn_missing_targets
+
 from ._llm import instrument_class, restore_class
 
 __all__ = ["instrument_anthropic", "uninstrument_anthropic"]
 
 _originals: dict[Any, Any] = {}
+_missing: list[str] = []
 
 
 def _usage(result: Any) -> dict[str, int | None]:
@@ -34,12 +37,17 @@ def instrument_anthropic() -> bool:
         return False
     if _originals:
         return True
+    _missing.clear()
     for name in ("Messages", "AsyncMessages"):
         cls = getattr(messages, name, None)
         if cls is not None:
             instrument_class(cls, "anthropic", _usage, _originals)
+        else:
+            _missing.append(name)
+    warn_missing_targets("anthropic", _missing)
     return True
 
 
 def uninstrument_anthropic() -> None:
     restore_class(_originals)
+    _missing.clear()

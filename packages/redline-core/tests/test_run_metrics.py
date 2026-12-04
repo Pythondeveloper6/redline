@@ -655,3 +655,53 @@ def test_queue_rejections_are_attributed_to_their_run_and_step(store, monkeypatc
         ("first", 2): (0, 1),
         ("second", 1): (1, 0),
     }
+
+
+def test_recording_block_counts_the_last_second_of_the_run(store, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from redline_core.load import run
+    from redline_core.load.sinks import StoreSink
+    from redline_core.storage.base import Filters
+
+    settings = Settings(
+        access="local", sample_rate=0.0, always_keep_slower_than_ms=1e9, run_sample_max_per_s=5
+    )
+    recorder = Recorder(settings, store=store)
+    # the app writes its counters once per interval; the run ends before its first write
+    monkeypatch.setattr(rm, "INTERVAL_S", 2.0)
+    rm.sampler_for(store).interval = 2.0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            builder = recorder.start_trace(method="GET", path=self.path, headers=dict(self.headers))
+            recorder.finish_trace(builder, status=200)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = run(
+                {
+                    "name": "tail",
+                    "base_url": f"http://127.0.0.1:{server.server_port}",
+                    "requests": [{"path": "/"}],
+                    "profile": {"stages": [{"rps": 40, "duration_s": 1}]},
+                },
+                sink=StoreSink(store),
+                workers=1,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    recording = result.summary["recording"]
+    stored = store.list(Filters(tag=("run_id", result.run_id)), limit=1000).items
+    assert recording["seen"] == result.steps[0].sent == 40
+    assert recording["kept"] == len([t for t in stored if t["tags"].get("step") == "1"])

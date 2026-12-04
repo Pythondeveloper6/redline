@@ -6,6 +6,7 @@ import types
 from contextlib import closing
 from sqlite3 import dbapi2
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from redline_core.contrib._rawcursor import RawCursor
@@ -406,3 +407,83 @@ def test_engine_counting_cursor_still_counts(tracer, tmp_path):
     spans = [s for s in tracer.finish(b) if s.kind == "sql"]
     assert spans[-1].data["rows"] == 3
     engine.dispose()
+
+
+_PG_DSN = __import__("os").environ.get("REDLINE_TEST_PG_DSN")
+
+
+@pytest.fixture
+def psycopg2_instrumented():
+    psycopg2 = pytest.importorskip("psycopg2")
+    if not _PG_DSN:
+        pytest.skip("needs REDLINE_TEST_PG_DSN")
+    yield psycopg2
+    uninstrument_dbapi(psycopg2)
+
+
+def test_psycopg2_connections_stay_real_driver_objects(tracer, psycopg2_instrumented):
+    psycopg2 = psycopg2_instrumented
+    from psycopg2 import extras, sql
+
+    assert instrument_dbapi(psycopg2)
+    b = tracer.start()
+    with closing(psycopg2.connect(_PG_DSN)) as conn:
+        extras.register_default_jsonb(conn)  # C type check on the connection
+        assert sql.Identifier("t").as_string(conn) == '"t"'
+        with conn.cursor() as cur:
+            assert sql.Identifier("t").as_string(cur) == '"t"'
+            cur.execute(sql.SQL("SELECT %s AS {}").format(sql.Identifier("n")), (1,))
+            assert cur.fetchone() == (1,)
+        with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+            cur.execute("SELECT 2 AS n")
+            assert cur.fetchone() == {"n": 2}
+    with closing(psycopg2.connect(_PG_DSN, connection_factory=extras.DictConnection)) as conn:
+        cur = conn.cursor()
+        cur.executemany("SELECT %s", [(1,), (2,)])
+        cur.execute("SELECT 3 AS n")
+        assert cur.fetchone()["n"] == 3  # the connection's own cursor default is kept
+    spans = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert [s.data["source"] for s in spans] == ["raw_cursor"] * 4
+    assert spans[0].data["vendor"] == "postgresql" and spans[0].data["rows"] == 1
+    assert '"n"' in spans[0].data["sql"]  # a composed statement is recorded as its SQL text
+    assert spans[2].data["batch_size"] == 2
+
+
+@pytest.mark.parametrize("factory", [None, "DictCursor", "RealDictCursor"])
+def test_psycopg2_fetches_set_rows_and_time(tracer, psycopg2_instrumented, factory):
+    psycopg2 = psycopg2_instrumented
+    from psycopg2 import extras
+
+    assert instrument_dbapi(psycopg2)
+    query = "SELECT generate_series(1, 5) AS n"
+    kwargs = {"cursor_factory": getattr(extras, factory)} if factory else {}
+    b = tracer.start()
+    with closing(psycopg2.connect(_PG_DSN)) as conn:
+        cur = conn.cursor(**kwargs)
+        cur.execute(query)
+        assert len([cur.fetchone(), *cur.fetchmany(2), *cur.fetchall()]) == 5
+        cur.execute(query)
+        assert len(list(cur)) == 5
+        with conn.cursor("server_side", **kwargs) as named:  # rowcount is unknown here
+            named.execute(query)
+            assert len(named.fetchall()) == 5
+    spans = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert [s.data["rows"] for s in spans] == [5, 5, 5]
+    assert all(s.data["fetch_s"] >= 0 for s in spans)
+
+
+@pytest.mark.parametrize("mode", ["skip", "record"])
+def test_psycopg2_engine_connections_keep_working(tracer, psycopg2_instrumented, mode):
+    psycopg2 = psycopg2_instrumented
+    assert instrument_dbapi(psycopg2, engine_connections=mode)
+    engine = create_engine(_PG_DSN.replace("postgresql://", "postgresql+psycopg2://", 1))
+    if mode == "record":
+        instrument_engine(engine)
+    try:
+        b = tracer.start()
+        with engine.connect() as conn:  # the dialect registers native types on connect
+            assert conn.execute(text("SELECT '{\"a\": 1}'::jsonb")).scalar() == {"a": 1}
+        spans = [s for s in tracer.finish(b) if s.kind == "sql"]
+        assert len([s for s in spans if "jsonb" in s.data["sql"]]) == 1
+    finally:
+        engine.dispose()

@@ -199,7 +199,7 @@ def _late_recorder(store, **overrides):
     return Recorder(Settings(sample_rate=1.0, **overrides), store)
 
 
-def _request_that_starts_late_work(rec, name="late-1"):
+def _request_that_starts_late_work(rec, name="late-1", daemon=False):
     """A request starts a thread; the response goes out first, then the thread records a span."""
     gate, done = threading.Event(), threading.Event()
 
@@ -210,7 +210,7 @@ def _request_that_starts_late_work(rec, name="late-1"):
 
     assert instrument_threads()
     with rec.recording(method="GET", path="/orders"):
-        t = threading.Thread(target=late, name=name)
+        t = threading.Thread(target=late, name=name, daemon=daemon)
         t.start()
     parent = rec.last_trace
     gate.set()
@@ -358,3 +358,26 @@ def test_late_jobs_can_be_switched_off(late_store):
     rec = _late_recorder(late_store, late_thread_jobs=False)
     _request_that_starts_late_work(rec)
     assert _jobs(late_store, "thread:late-1") == []
+
+
+def test_lazily_created_thread_pool_does_not_tag_the_request(late_store):
+    from multiprocessing.pool import ThreadPool
+
+    rec = _late_recorder(late_store)
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        pool = ThreadPool(2)
+        assert pool.apply(_work, ("in-pool",))
+    try:
+        assert "late_thread_work" not in rec.last_trace.tags
+        assert [s.name for s in rec.last_trace.spans] == ["in-pool"]
+    finally:
+        pool.close()
+        pool.join()
+
+
+def test_daemon_fire_and_forget_still_becomes_a_linked_job(late_store):
+    rec = _late_recorder(late_store)
+    parent = _request_that_starts_late_work(rec, name="late-daemon", daemon=True)
+    (job,) = _jobs(late_store, "thread:late-daemon")
+    assert job["tags"]["parent_trace_id"] == parent.id

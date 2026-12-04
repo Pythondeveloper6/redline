@@ -166,6 +166,19 @@ def instrument_pymongo() -> bool:
         )
     else:
         _missing.append("Database.command")
+    for owner, target in ((Collection, _collection_name), (Database, _database_target)):
+        if hasattr(owner, "watch"):
+            # opening a change stream is one round trip; its getMore batches are named "watch"
+            tag = _tag_cursor("watch", CommandCursor, target)
+            _originals[f"{owner.__name__}.watch"] = instrument_client_method(
+                owner,
+                "watch",
+                client="mongodb",
+                target=target,
+                after=lambda s, a, k, r, tag=tag: tag(s, a, k, getattr(r, "_cursor", None)),
+            )
+        else:
+            _missing.append(f"{owner.__name__}.watch")
     if hasattr(Database, "aggregate"):
         _originals["database.aggregate"] = instrument_client_method(
             Database,
@@ -266,6 +279,13 @@ def instrument_motor() -> bool:
             )
         else:
             _motor_missing.append(f"{name}._get_more")
+    database = getattr(motor, "AsyncIOMotorDatabase", None)
+    if database is not None and hasattr(database, "command"):
+        _motor_originals["motor.database.command"] = instrument_client_method(
+            database, "command", client="mongodb", operation=_command_name, target=_database_target
+        )
+    else:
+        _motor_missing.append("AsyncIOMotorDatabase.command")
     latent = getattr(motor, "AsyncIOMotorLatentCommandCursor", None)
     if latent is not None:
         for owner, operations, target in (

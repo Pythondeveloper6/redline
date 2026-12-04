@@ -22,7 +22,11 @@ was kept, stop ``late_thread_job_max_s`` seconds after the request ended, and ar
 Threads are only given the context when started *inside* a recorded request; threads started
 at import time or by Redline itself (names starting with ``redline``) are left alone. A worker
 thread that a pool creates while ``submit`` runs does not keep the submitting request's
-context for its lifetime; each submitted task gets its own copy.
+context for its lifetime; each submitted task gets its own copy. The threads of a
+``multiprocessing.pool.ThreadPool`` are long-lived too: their spans count while the request
+runs, they are not counted in ``late_thread_work`` and get no late job. A hand-rolled worker
+thread cannot be told apart from fire-and-forget work, so it keeps the context of the request
+that started it.
 
 Opt-in and process-wide; :func:`uninstrument_threads` restores both methods.
 """
@@ -94,8 +98,10 @@ def _count_work(builder: TraceBuilder, delta: int) -> None:
         builder.thread_work += delta
 
 
-def _labelled(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+def _labelled(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any], counted: bool = True) -> Any:
     _thread_label.set(threading.current_thread().name)
+    if not counted:  # a long-lived worker: no late job, its later spans are dropped
+        return fn(*args, **kwargs)
     request = _trace.get()  # the request this work was started by (may be finished)
     jobs: list[_LateJob] = []
     _late_jobs.set(jobs)
@@ -197,16 +203,21 @@ def instrument_threads() -> bool:
             return
         ctx = contextvars.copy_context()
         run = self.run
+        # multiprocessing.pool.ThreadPool's threads outlive the request by design.
+        target = getattr(self, "_target", None)
+        counted = getattr(target, "__module__", None) != "multiprocessing.pool"
 
         def run_in_context() -> None:
-            ctx.run(_labelled, run, (), {})
+            ctx.run(_labelled, run, (), {}, counted)
 
         self.run = run_in_context  # type: ignore[method-assign]
-        _count_work(request, 1)
+        if counted:
+            _count_work(request, 1)
         try:
             start(self)
         except BaseException:
-            _count_work(request, -1)
+            if counted:
+                _count_work(request, -1)
             raise
 
     concurrent.futures.ThreadPoolExecutor.submit = patched_submit  # type: ignore[method-assign,assignment]

@@ -166,6 +166,13 @@ version is below `1.0` the public API may change between minor versions.
 
 ### Fixed
 
+- Load runs count each request of a flow in the step it is sent in, not the step its arrival
+  was scheduled in: latency, counts, errors and the `step` of `X-Redline-Run` follow the send
+  time, so think time no longer moves a slow step's requests into an earlier step or the knee.
+  Arrivals still count in their scheduled step.
+- The run summary's `recording` block includes the application's last sample interval: the
+  generator waits one sample interval after the last step before it reads the counters, so the
+  last second of requests is no longer missing from `seen` and `kept`.
 - SQL Server permission results are cached separately for each connection source. Live
   tests cover least-privilege catalog and index advice, async plans and pooled connection cleanup.
 - The recording probe shares request rendering with load workers and can verify each registered
@@ -228,7 +235,19 @@ version is below `1.0` the public API may change between minor versions.
 - The Celery integration recorded no jobs in a worker that starts its pre-fork children with
   the spawn method (the macOS default): a spawned child rebuilds the app object when it
   unpickles a task, so the identity check dropped every task. It now compares the app's main
-  name as well.
+  name as well. Two unnamed apps (`Celery()` with no main name) match only by identity.
+- `instrument_dbapi(psycopg2)` no longer breaks psycopg2's C functions
+  (`extras.register_default_jsonb(conn)`, `sql.Identifier(...).as_string(conn)`), including on
+  SQLAlchemy engine connections. psycopg2 connections and cursors are now recording subclasses
+  of the driver's own classes instead of proxies. Iteration over a named (server-side) cursor
+  is not counted.
+- A `multiprocessing.pool.ThreadPool` created during a request no longer tags the request with
+  `late_thread_work` or attributes its later work to that request.
+- The OpenAI and Anthropic integrations report a missing SDK class as `partial`, with a
+  warning, like the other integrations, instead of skipping it silently.
+- The pymongo integration records `Collection.watch` and `Database.watch` (`op="watch"`, also
+  for the change stream's further batches), and the Motor integration records
+  `AsyncIOMotorDatabase.command`, named by its first key.
 
 ### Security
 

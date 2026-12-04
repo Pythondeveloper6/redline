@@ -206,6 +206,15 @@ after importing a driver. Django connections use Django’s execute wrapper. Aut
 instrumentation also leaves SQLAlchemy’s psycopg2 connections native for driver setup.
 Direct DB-API connections are still wrapped.
 
+psycopg2 is not given a proxy: its C functions (`extras.register_default_jsonb(conn)`,
+`sql.Identifier(...).as_string(conn)`, `register_type`) accept only real driver objects. Its
+connections and cursors are instead subclasses of the driver's own classes, created through
+`connection_factory` and `cursor_factory`; a factory you pass (`DictConnection`,
+`RealDictCursor`) is kept and extended. `execute`, `executemany` and `callproc` are recorded
+and fetches set `rows` and `fetch_s` as on other drivers, except iteration over a named
+(server-side) cursor, which is not counted. A `connection_factory` passed positionally leaves
+that connection unrecorded.
+
 ## Marshmallow
 
 ```python
@@ -237,7 +246,7 @@ URLs and credentials are never captured, and an error is recorded as its class n
 
 | Integration | What a span covers | Target | Size | Tested with |
 |---|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, index creation and deletion, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and database-level `aggregate` and `command`, with `command` named by its first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, index creation and deletion, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); database-level `aggregate` and `command`, with `command` named by its first key (`op="dbStats"`); and `Collection.watch` and `Database.watch` (`op="watch"`) when the change stream opens, with its further batches also named `watch`. Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
 | kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.0.2 to <3 |
 | pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.3.0 to <2 |
 | Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 2.10.0 to <4 |
@@ -246,12 +255,15 @@ URLs and credentials are never captured, and an error is recorded as its class n
 The contract matrix tests supported minimum and latest versions against installed client
 libraries. It runs on pull requests and weekly. When an expected method is missing,
 `integration_status()` and `redline instrumentation` report `partial` and list the missing targets.
+The Motor, OpenAI and Anthropic integrations report a missing class or method the same way.
 
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
 Call `instrument_motor()` for Motor. It records awaited operations, fetches from find,
-aggregate, raw aggregation and index-list cursors, and database-level aggregate calls.
+aggregate, raw aggregation and index-list cursors, database-level aggregate calls, and
+`AsyncIOMotorDatabase.command` (named by its first key). Motor change streams (`watch`) run
+in Motor's worker thread and are not recorded by `instrument_motor()`.
 The latest-version contract checks include Motor. Use Motor instrumentation alone for
 a Motor application to keep its internal PyMongo calls from producing duplicate spans.
 aiokafka is not covered; wrap its coroutine methods with the helper.
@@ -270,7 +282,10 @@ threads do not inherit `contextvars`. `instrument_threads()` patches `ThreadPool
 and `Thread.start` so the work runs in a copy of the request's context. The spans appear under
 the request, each with the thread's name in `data["thread"]`. It is process-wide, reversible
 with `uninstrument_threads()`, and never enabled by `auto_instrument`. Work that outlives the
-request is recorded as a linked job trace (`thread:<name>`). Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
+request is recorded as a linked job trace (`thread:<name>`). The threads of a
+`multiprocessing.pool.ThreadPool` are treated as long-lived: they record while the request
+runs but do not tag the request or start a job.
+Details and limits: [Work on threads and pools](async-blocking.md#work-on-threads-and-pools).
 
 ## GraphQL
 

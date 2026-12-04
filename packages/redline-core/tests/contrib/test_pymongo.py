@@ -91,3 +91,16 @@ def test_uninstrument_restores_the_library(monkeypatch):
     finally:
         uninstrument_pymongo()
     assert Database.command is before
+
+
+@pytest.mark.parametrize("on", ["collection", "database"])
+def test_change_stream_open_and_batches_are_named_watch(tracer, monkeypatch, pm, on):
+    client = _client(monkeypatch, [], [[{"_id": {"_data": "01"}, "operationType": "insert"}]])
+    owner = client["shop"]["orders"] if on == "collection" else client["shop"]
+    b = tracer.start()
+    with owner.watch([{"$match": {"email": "a@example.test"}}]) as stream:
+        stream.try_next()
+    spans = [s for s in tracer.finish(b) if s.kind == "custom"]
+    assert [s.data["op"] for s in spans] == ["watch", "watch"]
+    assert spans[0].data["target"] == ("shop.orders" if on == "collection" else "shop")
+    assert "example.test" not in repr([(s.name, s.data) for s in spans])

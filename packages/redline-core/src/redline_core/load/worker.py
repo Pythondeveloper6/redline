@@ -319,6 +319,7 @@ class _Worker:
         self.max_sessions = int(cfg.get("max_sessions") or DEFAULT_MAX_SESSIONS)
         self.closed: dict[int, tuple[float, bool]] = {}
         self.done_sent: set[int] = set()
+        self.current_step = 0  # the step the scheduler is in: a flow's later requests count there
         self.tasks: set[asyncio.Task[None]] = set()
         self.t0 = 0.0
         self.crash_after = cfg.get("_crash_after_s")
@@ -579,6 +580,7 @@ class _Worker:
             await self._sleep_until(step_t0)
             if self.stopping:
                 break
+            self.current_step = index
             for off in arrival_offsets(
                 rate, duration_s, worker=self.k, workers=self.n, poisson=poisson, rng=self.rng
             ):
@@ -631,6 +633,7 @@ class _Worker:
             await self._sleep_until(step_t0)
             if self.stopping:
                 break
+            self.current_step = index
             share = users // n + (1 if self.k < users % n else 0)
             if share > self.max_sessions:
                 raise RuntimeError(
@@ -965,7 +968,8 @@ class _Worker:
         failure: str | None = None
         own: Any = None
         self.open_sessions += 1
-        acc = self._acc(ctx.step)
+        home = ctx.step
+        acc = self._acc(home)
         acc.f_max_open = max(acc.f_max_open, self.open_sessions)
         try:
             if flow.get("own_connection"):
@@ -989,13 +993,19 @@ class _Worker:
                 if index and session_end is not None and time.perf_counter() >= session_end:
                     return failure, first_sent  # the next stage should not wait for a user's pause
                 tag = f";flow={identity_tag(flow['name'])};fstep={index + 1}"
+                step = self._send_step(ctx, home)
                 started = time.perf_counter()
                 ctx.observed_end = None
-                failure, sent_at = await self._send(req, ctx, tag)
-                ended = ctx.observed_end if ctx.observed_end is not None else time.perf_counter()
-                # a request's latency runs from its own start (the first step from the
-                # arrival's schedule), never through think time
-                self._count_flow_request(ctx.step, origin, ended, sent_at, failure)
+                try:
+                    failure, sent_at = await self._send(req, ctx, tag)
+                    ended = ctx.observed_end or time.perf_counter()
+                    # a request's latency runs from its own start (the first step from the
+                    # arrival's schedule), never through think time
+                    self._count_flow_request(step, origin, ended, sent_at, failure)
+                finally:
+                    if step != home:
+                        self.inflight_by_step[step] -= 1
+                        self._maybe_done(step)
                 if first_sent is None:
                     first_sent = sent_at
                 # looked up each time: a flush between steps swaps the accumulator out
@@ -1020,6 +1030,20 @@ class _Worker:
         if failure is not None:
             stats.errors += 1
         return failure, first_sent
+
+    def _send_step(self, ctx: _Ctx, home: int) -> int:
+        """Move a flow's next request to the step being sent now (its header and numbers
+        follow), held open until it ends. A step already reported done keeps the arrival's."""
+        step = self.current_step
+        if step <= home or step in self.done_sent:
+            step = home
+        else:
+            self.inflight_by_step[step] += 1
+        if step != ctx.step:
+            head, _, tail = ctx.run_value.partition(f";step={ctx.step}")
+            ctx.run_value = f"{head};step={step}{tail}"
+            ctx.step = step
+        return step
 
     def _count_flow_request(
         self,

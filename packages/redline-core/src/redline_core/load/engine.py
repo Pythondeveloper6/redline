@@ -19,10 +19,11 @@ Clocking
 
 Aggregation
     Workers stream per-second deltas (counters + :class:`~redline_core.histogram.Histogram`
-    bytes) keyed by step. A request belongs to the step it was *scheduled* in (the same
-    ``step=<n>`` it carried in ``X-Redline-Run``), even when it completes later. A step is
-    final once every worker sent ``step_done`` for it (or exited); it is then handed to the
-    sink and checked against ``stop_on``.
+    bytes) keyed by step. A request belongs to the step it was *sent* in (the same
+    ``step=<n>`` it carried in ``X-Redline-Run``), even when it completes later; an arrival
+    counts in the step it was scheduled in, so a flow's later requests may count in a later
+    step. A step is final once every worker sent ``step_done`` for it (or exited); it is then
+    handed to the sink and checked against ``stop_on``.
 
 Statuses: ``done`` (completed, also when ``stop_on`` ended it early – see
 ``summary["stopped_reason"]``), ``stopped`` (Ctrl-C / ``stop_event``; partial results are
@@ -406,6 +407,7 @@ def _attach_resources(
 ) -> None:
     """Pull in the metric sources' numbers, then add what the application sampled about
     itself (CPU, memory, GC, pool) and the likely limiting resource to the summary."""
+    from .. import run_metrics
     from ..run_metrics import run_sources
 
     failed = run_sources(
@@ -415,6 +417,10 @@ def _attach_resources(
     )
     if failed or live_errors:
         summary["metric_source_errors"] = sorted(set(failed) | live_errors)
+    if steps and any(callable(getattr(s, "resource_report", None)) for s in sinks.sinks):
+        # the application writes its counters once per interval: wait for the write that
+        # holds the run's last requests, or the summary misses up to a second of them
+        time.sleep(run_metrics.INTERVAL_S + 0.25)
     try:
         report = sinks.resource_report(run_id, summary.get("knee_step"))
     except Exception:  # metrics are an extra: never fail the run for them

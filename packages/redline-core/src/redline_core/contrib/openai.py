@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from redline_core.integration_status import warn_missing_targets
+
 from ._llm import instrument_class, restore_class
 
 __all__ = ["instrument_openai", "uninstrument_openai"]
 
 _originals: dict[Any, Any] = {}
+_missing: list[str] = []
 
 
 def _usage(result: Any) -> dict[str, int | None]:
@@ -33,12 +36,17 @@ def instrument_openai() -> bool:
         return False
     if _originals:
         return True
+    _missing.clear()
     for name in ("Completions", "AsyncCompletions"):
         cls = getattr(completions, name, None)
         if cls is not None:
             instrument_class(cls, "openai", _usage, _originals)
+        else:
+            _missing.append(name)
+    warn_missing_targets("openai", _missing)
     return True
 
 
 def uninstrument_openai() -> None:
     restore_class(_originals)
+    _missing.clear()
