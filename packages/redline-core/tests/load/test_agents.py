@@ -282,6 +282,27 @@ BASE_CFG = {
             },
             "credentials",
         ),
+        (  # an absolute token path would replace the checked base URL
+            {
+                "auth": {
+                    "provider": "request",
+                    "request": {
+                        "base_url": "http://app.internal",
+                        "path": "http://169.254.169.254/latest/meta-data/",
+                    },
+                }
+            },
+            "auth.request.path",
+        ),
+        (
+            {
+                "auth": {
+                    "provider": "request",
+                    "request": {"base_url": "http://app.internal", "path": "{identity:url}"},
+                }
+            },
+            "auth.request.path",
+        ),
         ({"base_url": "http://2852039166"}, "link-local"),  # decimal spelling of 169.254.169.254
         ({"base_url": "http://0xa9fea9fe"}, "link-local"),
         ({"base_url": "http://169.254.169.254."}, "link-local"),  # trailing dot

@@ -279,6 +279,9 @@ def validate_worker_cfg(cfg: Any, allow_targets: tuple[str, ...]) -> str | None:
         token_base = request.get("base_url") or cfg["base_url"]
         if problem := _check_target(token_base, allow_targets, "auth.request.base_url"):
             return problem
+        path = request.get("path")  # an absolute URL here would replace the checked base
+        if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+            return "auth.request.path must start with a single '/'"
     if cfg.get("identities_file"):
         return "identities must be sent inline, not as a file"
     for ident in cfg.get("identities") or ():

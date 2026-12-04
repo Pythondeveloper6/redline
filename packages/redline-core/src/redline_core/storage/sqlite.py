@@ -261,6 +261,7 @@ _RUN_TAG_GRACE_S = 60.0
 DEAD_RUN_MESSAGE = "the load process exited unexpectedly"
 #: Tags set from ``X-Redline-Check`` (validated by the writer).
 _CHECK_TAGS = ("check_run_id", "check_req", "check_n")
+_RUN_HEADER_TAGS = ("run_id", "step", "rec", "identity", "flow", "page", "fstep")
 
 
 #: Tables holding one or more rows per trace, deleted with it.
@@ -639,9 +640,10 @@ class SQLStore(CheckStoreMixin):
         return run_id in self._known_runs()
 
     def _check_run_tags(self, traces: list[Trace]) -> list[Trace]:
-        """Drop ``run_id``/``step`` tags (from ``X-Redline-Run``, which any client can send)
-        unless the run exists in this store and is running (or just ended): a made-up
-        header cannot attach traffic to a load run, or invent one."""
+        """Drop the ``X-Redline-Run`` tags (``run_id``, ``step``, ``rec``, ``identity``,
+        ``flow``, ``page``, ``fstep``; any client can send the header) unless the run exists
+        in this store and is running (or just ended): a made-up header cannot attach traffic
+        to a load run, or invent one."""
         if not any("run_id" in t.tags for t in traces):
             return traces
         known = self._known_runs()
@@ -650,7 +652,7 @@ class SQLStore(CheckStoreMixin):
             if "run_id" in t.tags and t.tags["run_id"] not in known:
                 if t.tags.get("sampled_by") == "run":
                     continue  # kept only because of the tag; a made-up run forces nothing
-                tags = {k: v for k, v in t.tags.items() if k not in ("run_id", "step")}
+                tags = {k: v for k, v in t.tags.items() if k not in _RUN_HEADER_TAGS}
                 t = dataclasses.replace(t, tags=tags)
             out.append(t)
         return out

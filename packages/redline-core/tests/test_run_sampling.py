@@ -69,6 +69,15 @@ def test_sampled_in_traces_of_unknown_runs_are_stored_without_the_run_tags(store
     assert stored is not None and "run_id" not in stored.tags and "step" not in stored.tags
 
 
+def test_a_made_up_run_id_attaches_no_run_tags_to_a_stored_trace(store):
+    rec = Recorder(Settings(), store)
+    header = "nope;step=2;rec=full;identity=admin;flow=checkout;page=p1;fstep=3;sent=1"
+    t = _call(rec, {"X-Redline-Run": header})
+    stored = store.get(t.id)
+    assert stored is not None
+    assert not {"rec", "identity", "flow", "page", "fstep"} & set(stored.tags)
+
+
 # ---------------------------------------------------------------- cap, rate and modes
 class _Clock:
     def __init__(self):

@@ -222,6 +222,21 @@ version is below `1.0` the public API may change between minor versions.
   unpickles a task, so the identity check dropped every task. It now compares the app's main
   name as well.
 
+### Security
+
+Findings of the security review of this release, all fixed in the same branch with regression
+tests:
+
+- A remote agent now refuses a token request whose `auth.request.path` does not start with a
+  single `/`. An absolute URL there replaced the checked `auth.request.base_url`, so a
+  controller could aim the token request at a link-local, metadata or non-allowed address.
+- The `rec`, `identity`, `flow`, `page` and `fstep` parts of `X-Redline-Run` are dropped with
+  `run_id` and `step` when the run is unknown, and ignored when the header names no run. A
+  client could otherwise attach invented identity, flow or page tags to a trace that was
+  stored for another reason.
+- The lockfile moves `opentelemetry-api`, a dependency of the integration tests, to 1.45.3
+  (CVE-2026-126360).
+
 ## 0.5.0b2 (2026-11-26)
 
 ### Added

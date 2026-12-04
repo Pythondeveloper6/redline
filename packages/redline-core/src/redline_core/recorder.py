@@ -1650,8 +1650,9 @@ def _apply_run_header(builder: TraceBuilder, headers: Any) -> None:
             continue
         v = value.decode("latin-1") if isinstance(value, bytes) else str(value)
         run_id, _, rest = v.partition(";")
-        if run_id.strip():
-            builder.tags["run_id"] = run_id.strip()[:64]
+        if not run_id.strip():
+            continue  # the other parts only mean something for a run
+        builder.tags["run_id"] = run_id.strip()[:64]
         for part in rest.split(";"):
             k2, _, v2 = part.partition("=")
             if k2.strip() == "step" and v2.strip():
