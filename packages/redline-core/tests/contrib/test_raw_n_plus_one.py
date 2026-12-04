@@ -154,6 +154,7 @@ def test_a_statement_built_at_run_time_is_detected_at_the_callsite():
 from redline_core.contrib.sqlalchemy.rawfix import (  # noqa: E402
     build_helper_fix,
     build_raw_fix,
+    unsupported_shape_reason,
     why_not_batched,
 )
 
@@ -512,3 +513,200 @@ def test_driver_requires_manual_review_when_key_is_added_to_projection():
     )
     assert fix is not None and fix.diff is None and fix.confidence == "medium"
     assert "row type" in fix.summary
+
+
+# ── values changed inside the loop, and result shapes with no rewrite ───────────────────
+
+TENANT_SOURCE = SOURCE.replace(
+    "WHERE order_id = :oid", "WHERE qty > :t AND order_id = :oid"
+).replace('{"oid": order.id}', '{"t": holder["t"], "oid": order.id}')
+
+
+def fix_for(source, line=None):
+    if line is None:
+        line = next(i for i, s in enumerate(source.splitlines(), 1) if ".execute(" in s)
+    return build_raw_fix(
+        source=source,
+        tree=ast.parse(source),
+        display="shop.py",
+        line=line,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+
+
+def in_loop(source, statement):
+    """``source`` with ``statement`` as the last line of the loop body."""
+    return source.replace("    return out\n", f"        {statement}\n    return out\n")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'holder["t"] = 1',
+        'holder["other"] = 1',  # another key: still refused, subscripts are not told apart
+        'holder["t"] += 1',
+        'del holder["t"]',
+        'holder.update({"t": 1})',
+        'setattr(holder, "t", 1)',
+        "holder = {}",
+        "orders.remove(order)",
+        "order.id = 0",
+        "order.refresh()",
+    ],
+)
+def test_a_value_changed_in_the_loop_is_not_read_before_it(statement):
+    fix = fix_for(in_loop(TENANT_SOURCE, statement))
+    assert fix is not None and fix.diff is None and fix.code == "" and fix.confidence == "low"
+    assert "the loop" in fix.summary
+
+
+def test_a_changed_attribute_of_a_shared_object_is_refused():
+    source = TENANT_SOURCE.replace('holder["t"]', "ctx.tenant.id")
+    for statement in ("ctx.tenant = None", "ctx.tenant.id += 1", "ctx.reset()"):
+        fix = fix_for(in_loop(source, statement))
+        assert fix.diff is None and "ctx.tenant.id" in fix.summary
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "order.items = rows",
+        "order.items.extend(rows)",
+        "seen.append(holder)",
+        "other['t'] = 1",
+    ],
+)
+def test_unrelated_writes_in_the_loop_keep_the_diff(statement):
+    plain = fix_for(TENANT_SOURCE)
+    fix = fix_for(in_loop(TENANT_SOURCE, statement))
+    assert plain.diff and fix.diff and fix.confidence == "high" and fix.code == plain.code
+
+
+def test_a_method_call_inside_the_bound_value_keeps_the_diff():
+    fix = fix_for(SOURCE.replace('{"oid": order.id}', '{"oid": order.key()}'))
+    assert fix.diff and fix.confidence == "high"
+
+
+def test_helper_key_changed_in_the_caller_loop_is_refused():
+    caller = in_loop(CALLER_SOURCE, "order.id = 0")
+    fix = build_helper_fix(
+        helper_source=HELPER_SOURCE,
+        helper_tree=ast.parse(HELPER_SOURCE),
+        helper_line=7,
+        caller_source=caller,
+        caller_tree=ast.parse(caller),
+        caller_line=7,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix.code == "" and "order.id" in fix.summary and "inside the loop" in fix.summary
+
+
+@pytest.mark.parametrize("params", ['{"oid": oid}', '{"t": 1, "oid": oid}'])
+def test_an_alias_assigned_in_the_loop_gets_the_right_reason(params):
+    sql_source = SOURCE if '"t"' not in params else TENANT_SOURCE
+    old = '{"oid": order.id}' if '"t"' not in params else '{"t": holder["t"], "oid": order.id}'
+    source = sql_source.replace(old, params).replace(
+        "    for order in orders:\n", "    for order in orders:\n        oid = order.id\n"
+    )
+    fix = fix_for(source)
+    assert fix.diff is None and fix.code == ""
+    assert "(oid)" in fix.summary and "inside the loop" in fix.summary
+    assert "more than one" not in fix.summary
+
+
+ONE_ROW = SOURCE.replace("WHERE order_id = :oid", "WHERE qty = 100 AND order_id = :oid")
+CHAINED = '{"oid": order.id}\n        ).all()\n        out[order.id] = [tuple(r) for r in rows]'
+
+
+def reshaped(tail, head="rows = conn.execute("):
+    assert CHAINED in ONE_ROW
+    return ONE_ROW.replace("rows = conn.execute(", head).replace(
+        CHAINED, '{"oid": order.id}\n        ' + tail
+    )
+
+
+@pytest.mark.parametrize(
+    "source, how",
+    [
+        (reshaped(").one()\n        out[order.id] = rows"), ".one()"),
+        (reshaped(").one_or_none()\n        out[order.id] = rows"), ".one_or_none()"),
+        (reshaped(").scalar_one()\n        out[order.id] = rows"), ".scalar_one()"),
+        (reshaped(").mappings().all()\n        out[order.id] = rows"), ".mappings().all()"),
+        (
+            reshaped(
+                ")\n        rows = result.fetchall()\n        out[order.id] = rows",
+                "result = conn.execute(",
+            ),
+            "separate step",
+        ),
+        (
+            reshaped(
+                ")\n        row = result.fetchone()\n        out[order.id] = row",
+                "result = conn.execute(",
+            ),
+            "separate step",
+        ),
+    ],
+)
+def test_an_unhandled_result_shape_says_why_and_offers_no_in_code(tracer, project, source, how):
+    tmp_path, engine = project
+    (tmp_path / "rawshop.py").write_text(source)
+    _, trace = run_loop(tracer, tmp_path, engine)
+    suggestion = next(i for i in detect(trace, tmp_path) if i.kind == "n_plus_one").suggestion
+    assert suggestion.diff is None and suggestion.code == ""
+    assert how in suggestion.summary and "replace the per-row SELECT" not in suggestion.summary
+
+
+def test_driver_cursor_shapes_without_a_rewrite_are_recognised():
+    for tail in ("rows = list(cur)", "row = cur.fetchone()"):
+        source = DRIVER_SOURCE.replace("rows = cur.execute(", "cur.execute(").replace(
+            ").fetchall()", f")\n        {tail}"
+        )
+        assert "separate step" in unsupported_shape_reason(ast.parse(source), 4)
+    for source, line in ((SOURCE, 7), (DRIVER_SOURCE, 4), (FIRST_SOURCE, 7), (HELPER_SOURCE, 6)):
+        assert unsupported_shape_reason(ast.parse(source), line) is None
+
+
+@pytest.mark.parametrize(
+    "receiver, setup",
+    [
+        ("cur", "cur = db.cursor()"),
+        ("self.cur", "self.cur = db.cursor()"),
+        ("order.cur", "pass"),
+        ("db.cursor()", "db = connect()"),
+    ],
+)
+def test_a_receiver_bound_inside_the_loop_is_not_used_before_it(receiver, setup):
+    source = DRIVER_SOURCE.replace("cur.execute(", f"{receiver}.execute(").replace(
+        "    for order in orders:\n", f"    for order in orders:\n        {setup}\n"
+    )
+    fix = fix_for(source)
+    assert fix.diff is None and fix.code == "" and fix.confidence == "low"
+    assert f"connection or cursor ({receiver})" in fix.summary
+
+
+def test_a_setting_on_the_receiver_keeps_the_diff():
+    fix = fix_for(in_loop(DRIVER_SOURCE, "cur.arraysize = 100"))
+    assert fix.diff and fix.confidence == "high"
+
+
+def test_helper_connection_opened_in_the_caller_loop_is_refused():
+    caller = CALLER_SOURCE.replace(
+        "    for order in orders:\n", "    for order in orders:\n        conn = connect()\n"
+    )
+    fix = build_helper_fix(
+        helper_source=HELPER_SOURCE,
+        helper_tree=ast.parse(HELPER_SOURCE),
+        helper_line=7,
+        caller_source=caller,
+        caller_tree=ast.parse(caller),
+        caller_line=8,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix.code == "" and "connection or cursor (conn)" in fix.summary

@@ -454,8 +454,8 @@ release approvals. A local merge does not publish packages. See [RELEASING.md](R
 
 Redline is in beta. API/settings/schema changes are possible; production readiness is
 specific to a tested deployment. It has no distributed tracing, alerting or fleet-wide
-store. WebSockets are not recorded; RQ/Dramatiq integrations are not implemented. Index
-and source suggestions need review, and sampled history needs careful interpretation.
+store. WebSockets are not recorded. Index and source suggestions need review, and sampled
+history needs careful interpretation.
 
 ## Licence
 

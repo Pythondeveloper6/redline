@@ -37,9 +37,11 @@ What that means in practice:
   [production preset](production.md#the-production-preset), but multi-process behaviour in
   particular has had little real-world exercise.
 - **Development additions.** Pytest budgets, refactor-check CI reports and explicit summary export
-  exist; 0.4 adds job/Celery recording and database/privacy workflows. Live MySQL/SQL Server,
-  broker/prefork and deployment load qualification remain pending. A shared Postgres store,
-  distributed tracing and RQ/Dramatiq integrations are not implemented.
+  exist; 0.4 adds job/Celery recording and database/privacy workflows; 0.5 adds a shared
+  PostgreSQL store and RQ/Dramatiq job recording. CI runs live MySQL tests and a live Redis broker
+  with a pre-fork Celery worker, and SQL Server plans are tested in the Compose suite. Managed
+  services such as Azure SQL, other brokers and deployment load remain unqualified. Distributed
+  tracing is not implemented.
 
 Use it in development and staging first, and on an internal service second.
 

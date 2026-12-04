@@ -201,7 +201,13 @@ class SQLAlchemyFixSuggester:
                 docs_url=DOCS_RAW,
             )
         many = bool(spans[0].data.get("many"))
-        from .rawfix import PARAM_LIMITS, REASON_DYNAMIC, param_limit, why_not_batched
+        from .rawfix import (
+            PARAM_LIMITS,
+            REASON_DYNAMIC,
+            REASON_NO_PREDICATE,
+            param_limit,
+            why_not_batched,
+        )
 
         vendor = str(spans[0].data.get("vendor") or "other")
         limit = param_limit(vendor)
@@ -213,6 +219,9 @@ class SQLAlchemyFixSuggester:
         reason = None if many else why_not_batched(str(spans[0].data.get("sql", "")), column)
         if not many and self._is_dynamic(callsite):
             reason = REASON_DYNAMIC
+        elif not many and reason in (None, REASON_NO_PREDICATE.format(col=column)):
+            # the column guess may be a constant predicate; an unhandled read is certain
+            reason = self._shape_reason(callsite) or reason
         if many:
             batch = "executemany() already batches these writes"
         elif reason:
@@ -244,6 +253,17 @@ class SQLAlchemyFixSuggester:
             confidence="medium" if callsite and callsite.code else "low",
             docs_url=DOCS_RAW,
         )
+
+    def _shape_reason(self, callsite: Any) -> str | None:
+        """Why the way the callsite reads its result has no rewrite."""
+        from .rawfix import unsupported_shape_reason
+
+        if callsite is None:
+            return None
+        loaded = self._read(callsite.file)
+        if loaded is None:
+            return None
+        return unsupported_shape_reason(loaded[1], callsite.line)
 
     def _is_dynamic(self, callsite: Any) -> bool:
         """Whether the callsite's ``execute()`` takes a statement built at run time."""

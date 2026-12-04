@@ -213,6 +213,19 @@ positional placeholders prevent an automatic diff. An aggregate without `GROUP B
 since one batch would merge the parents; with a `GROUP BY` the key is added to it. A result read
 with `.first()` or `.fetchone()` gets a code block that keeps `rows_by_key.get(k, [None])[0]`.
 
+The batched query also runs before the loop, so a connection or cursor that is created or
+reassigned inside the loop (or comes from the loop item) gets the reason and no rewrite.
+
+The keys are read before the loop starts, so there is no rewrite when the loop body may assign or
+change a bound value or the iterable: an assignment, `+=`, `del`, `setattr` or a method call on
+it or on an object that holds it. This check is conservative (any subscript write on a dict counts
+for all its keys), but it does not follow other names for the same object or changes made inside
+a function the object is passed to, so review those before you apply a diff.
+
+Other ways of reading the result, such as `.one()`, `.one_or_none()`, `.scalar_one()`,
+`.mappings().all()`, `list(cursor)` or a fetch in a later step (apart from the adjacent
+`rows = cursor.fetchall()`), get the reason and no code.
+
 When the query sits in a helper function that one call per row invokes from a loop, Redline
 proposes a `<helper>_many(keys)` code block (medium confidence): one query over all the keys,
 called once before the loop, with the loop's lookup in place of the call.

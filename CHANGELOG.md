@@ -90,9 +90,9 @@ version is below `1.0` the public API may change between minor versions.
 - Contract tests for the pymongo, kafka-python, pika, Google Cloud Storage and Azure Blob
   integrations run against the real libraries in the integration CI job. They check that each
   patched method still exists and that one call yields one span.
-- `integration_status()` and `redline doctor` report `partial` with the `missing` patch targets
-  when an installed library lacks a method an integration patches. The docs table lists the
-  library version the contract tests ran against.
+- `integration_status()` and `redline instrumentation` report `partial` with the `missing`
+  patch targets when an installed library lacks a method an integration patches. The docs table
+  lists the library version the contract tests ran against.
 
 - `max_sessions` (default 10000) caps the flows open per worker. Thinking sessions no longer
   use `max_inflight`, so a long think time does not drop arrivals at the request cap.
@@ -180,6 +180,14 @@ version is below `1.0` the public API may change between minor versions.
   AnyIO workers no longer count as late work or inflate server concurrency.
 - Raw SQL N+1 fixes handle separate execution and fetch, stable SQLAlchemy binds and one-shot
   iterables. Automated diffs preserve the result row shape.
+- The raw SQL N+1 detector offers no rewrite when the loop may change or reassign a bound value
+  or the iterable, or creates or reassigns the connection or cursor. Before, a "high" confidence
+  diff could read a value or receiver too early and return empty results.
+- When a raw SQL rewrite is withheld (a value assigned inside the loop, `.one()`,
+  `.mappings().all()`, a later fetch and similar), the finding names the reason instead of
+  showing generic `IN :ids` code.
+- Docs: corrected the qualification status of MySQL, SQL Server, the Celery pre-fork worker,
+  the shared PostgreSQL store and RQ/Dramatiq.
 
 - A stored run's config holds no value of the `[auth]` token request. Every literal header,
   JSON or body value of `auth.request` is masked whatever its name (only `{identity:field}`

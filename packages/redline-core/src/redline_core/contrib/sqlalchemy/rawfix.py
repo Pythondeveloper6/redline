@@ -42,6 +42,7 @@ __all__ = [
     "is_dynamic_statement",
     "param_limit",
     "procedure_reason",
+    "unsupported_shape_reason",
     "why_not_batched",
 ]
 
@@ -63,6 +64,14 @@ _AGGREGATE = re.compile(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", re.IGNORECASE)
 _NAMED_PRED = re.compile(r"^(?P<col>[\w.\"`\[\]]+)\s*=\s*:(?P<bind>\w+)$")
 _POS_PRED = re.compile(r"^(?P<col>[\w.\"`\[\]]+)\s*=\s*(?P<ph>\?|%s)$")
 _PLACEHOLDER = re.compile(r"\?|%s")
+#: Fetch methods the rewrite reproduces, by the shape of what they return.
+_FETCHES = {
+    "all": "list",
+    "fetchall": "list",
+    "first": "first",
+    "fetchone": "first",
+    "scalar": "scalar",
+}
 
 REASON_PROCEDURE = (
     "the statement calls a stored procedure, which cannot take a list of keys; move the loop "
@@ -86,6 +95,19 @@ REASON_REUSED = "the bound value is used more than once in the statement"
 REASON_MANY = "the statement has more than one placeholder, so the keys cannot go in one IN list"
 REASON_VARYING = (
     "more than one query input can vary within the loop; batch by the full key or use a join"
+)
+REASON_CHANGED = (
+    "a query input ({name}) may be assigned or changed inside the loop, so it cannot be read "
+    "before the loop; if it only copies a value of the loop item, bind that expression directly"
+)
+REASON_RECEIVER = (
+    "the connection or cursor ({name}) is created or reassigned inside the loop, so it is not "
+    "available before the loop; open it before the loop and record again"
+)
+REASON_SHAPE = (
+    "the result is read with {how}, which the rewrite does not reproduce; it handles .all(), "
+    ".fetchall(), .first(), .fetchone() and .scalar() chained to execute(), or execute() "
+    "followed at once by rows = <same cursor>.fetchall()"
 )
 REASON_SET = "the statement combines result sets; batch each branch with its key or use a join"
 REASON_DYNAMIC = (
@@ -322,7 +344,7 @@ def _execute_chain(value: ast.AST) -> tuple[ast.Call, str] | None:
     if not (
         isinstance(value, ast.Call)
         and isinstance(value.func, ast.Attribute)
-        and value.func.attr in ("all", "fetchall", "first", "fetchone", "scalar")
+        and value.func.attr in _FETCHES
         and not value.args
         and isinstance(value.func.value, ast.Call)
     ):
@@ -330,14 +352,7 @@ def _execute_chain(value: ast.AST) -> tuple[ast.Call, str] | None:
     execute = value.func.value
     if not (isinstance(execute.func, ast.Attribute) and execute.func.attr == "execute"):
         return None
-    shape = {
-        "all": "list",
-        "fetchall": "list",
-        "first": "first",
-        "fetchone": "first",
-        "scalar": "scalar",
-    }[value.func.attr]
-    return execute, shape
+    return execute, _FETCHES[value.func.attr]
 
 
 def _find_loop_statement(
@@ -381,6 +396,93 @@ def _find_loop_statement(
             if best is None or node.lineno > best[0].lineno:
                 best = (node, stmt, execute, start, shape, separate)
     return best
+
+
+def unsupported_shape_reason(tree: ast.Module, line: int) -> str | None:
+    """Why the result of the literal ``execute()`` on ``line`` is read in a way with no
+    rewrite, or ``None`` when the way it is read is not the problem."""
+    if _find_loop_statement(tree, line) is not None:
+        return None
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+            and node.lineno <= line <= (node.end_lineno or node.lineno)
+            and _statement_sql(node) is not None
+        ):
+            continue
+        top: ast.AST = node
+        if isinstance(parents.get(top), ast.Await):
+            top = parents[top]
+        chain = []
+        while isinstance(method := parents.get(top), ast.Attribute) and isinstance(
+            call := parents.get(method), ast.Call
+        ):
+            chain.append(method.attr)
+            top = call
+        if not chain:
+            return REASON_SHAPE.format(how="a separate step, not a fetch chained to execute()")
+        if len(chain) == 1 and chain[0] in _FETCHES and not top.args:  # type: ignore[attr-defined]
+            return None
+        return REASON_SHAPE.format(how="".join(f".{name}()" for name in chain))
+    return None
+
+
+def _path(node: ast.AST) -> tuple[str, ...] | None:
+    """``a.b["c"]`` as ``("a", "b", "[]")``; subscripts are not told apart."""
+    parts = []
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        parts.append(node.attr if isinstance(node, ast.Attribute) else "[]")
+        node = node.value
+    return (node.id, *reversed(parts)) if isinstance(node, ast.Name) else None
+
+
+def _changed_input(loop: ast.For, execute: ast.Call, inputs: list[ast.AST]) -> str | None:
+    """The first of ``inputs`` (as source) that the loop body may assign or mutate."""
+    # shortcut: a mutation through another name or inside a called function is not seen
+    own = set(ast.walk(execute))
+    changed = []
+    for node in (n for stmt in loop.body for n in ast.walk(stmt) if n not in own):
+        target = None
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                target = node
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                target = node.func.value
+            elif isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
+                target = node.args[0] if node.args else None
+        if target is not None and (path := _path(target)):
+            changed.append(path)
+    for expr in inputs:
+        # a method in the input reads its receiver; otherwise only the longest chain is read
+        inner = {n.value for n in ast.walk(expr) if isinstance(n, (ast.Attribute, ast.Subscript))}
+        methods = {n.func for n in ast.walk(expr) if isinstance(n, ast.Call)}
+        for node in ast.walk(expr):
+            read = node.value if node in methods and isinstance(node, ast.Attribute) else node
+            if (node in inner and node not in methods) or (path := _path(read)) is None:
+                continue
+            if any(all(a == b for a, b in zip(path, other, strict=False)) for other in changed):
+                return ast.unparse(read)
+    return None
+
+
+def _bound_in_loop(loop: ast.For, receivers: list[ast.AST]) -> str | None:
+    """The first of ``receivers`` (as source) that only exists, or changes, inside the loop."""
+    bound = [
+        path
+        for part in (loop.target, *loop.body)
+        for node in ast.walk(part)
+        if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) and (path := _path(node))
+    ]
+    for receiver in receivers:
+        for node in ast.walk(receiver):
+            path = _path(node)
+            if path and any(path[: len(other)] == other for other in bound):
+                return ast.unparse(receiver)
+    return None
 
 
 def _statement_sql(execute: ast.Call) -> tuple[str, bool] | None:
@@ -560,8 +662,13 @@ def build_raw_fix(
         for n in ast.walk(value)
     ):
         return RawFix(summary=REASON_VARYING, code="", diff=None, confidence="low")
-    if any(isinstance(n, ast.Name) and n.id in local_names for n in ast.walk(key_expr)):
-        return RawFix(summary=REASON_VARYING, code="", diff=None, confidence="low")
+    if name := _bound_in_loop(loop, [execute.func.value]):  # type: ignore[attr-defined]
+        reason = REASON_RECEIVER.format(name=name)
+        return RawFix(summary=reason, code="", diff=None, confidence="low")
+    inputs = [key_expr, loop.iter, *(v for _, v in _others_as_nodes(execute, rewrite))]
+    if name := _changed_input(loop, execute, inputs):
+        reason = REASON_CHANGED.format(name=name)
+        return RawFix(summary=reason, code="", diff=None, confidence="low")
     if not any(isinstance(n, ast.Name) and n.id in loop_names for n in ast.walk(key_expr)):
         return None
     if not isinstance(loop.iter, (ast.Name, ast.Attribute, ast.Subscript)):
@@ -788,6 +895,13 @@ def build_helper_fix(
             key_arg = kw.value
     if key_arg is None:
         return None
+    passed = [a for a in (*call.args, *(kw.value for kw in call.keywords)) if a is not key_arg]
+    if name := _bound_in_loop(loop, passed):
+        reason = REASON_RECEIVER.format(name=name)
+        return RawFix(summary=reason, code="", diff=None, confidence="low")
+    if name := _changed_input(loop, call, [key_arg, loop.iter]):
+        reason = REASON_CHANGED.format(name=name)
+        return RawFix(summary=reason, code="", diff=None, confidence="low")
     loop_names = {n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)}
     if not any(isinstance(n, ast.Name) and n.id in loop_names for n in ast.walk(key_arg)):
         return None
