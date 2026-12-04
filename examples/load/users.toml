@@ -1,0 +1,27 @@
+# Users mode (closed model): hold N virtual users open, one stage after another.
+# The number of users does not depend on how fast the server answers.
+name = "shop: users in two stages"
+description = "Fifty, then a hundred virtual users checking orders in the FastAPI demo."
+base_url = "http://127.0.0.1:8011"
+timeout_s = 10
+identities_file = "users.csv"
+identity_mode = "sticky"
+sticky_scope = "session"          # with sticky identities: each session takes the next one
+max_sessions = 1000               # open sessions allowed per worker
+
+[[requests]]
+name = "recent orders"
+path = "/orders"
+weight = 3
+
+[[requests]]
+name = "order details"
+path = "/orders/1"
+weight = 1
+
+[profile]
+mode = "users"
+stages = [
+  { users = 50, duration_s = 60 },
+  { users = 100, duration_s = 60 },
+]

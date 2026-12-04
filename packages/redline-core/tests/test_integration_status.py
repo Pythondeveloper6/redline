@@ -43,6 +43,7 @@ def test_status_reports_installed_loaded_and_instrumented_without_importing_prov
         "anthropic",
         "openai",
         "pymongo",
+        "motor",
         "kafka",
         "pika",
         "google_cloud_storage",

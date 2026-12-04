@@ -3,7 +3,7 @@
 Call :func:`instrument_pymongo` once at startup. Each ``Collection`` write, count and
 ``find_one`` call becomes one ``custom`` span with ``client="mongodb"``, the operation, the
 ``database.collection`` target and, on failure, the exception class. A ``find()`` cursor
-fetches lazily, so its network batches (``Cursor._refresh``) are recorded as ``find``
+fetches lazily, so its network batches are recorded as ``find``
 spans instead of the cursor's construction. Aggregation (``aggregate``,
 ``aggregate_raw_batches``) and ``list_indexes`` return command cursors: the call is one span,
 and each further batch fetched from the server is a span named after the call that created
@@ -16,11 +16,13 @@ function runs.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import wraps
 from typing import Any
 
 from redline_core.extending import instrument_client_method
+from redline_core.integration_status import warn_missing_targets
 
-__all__ = ["instrument_pymongo", "uninstrument_pymongo"]
+__all__ = ["instrument_motor", "instrument_pymongo", "uninstrument_motor", "uninstrument_pymongo"]
 
 _originals: dict[str, Any] = {}
 #: Names this integration lists that the installed library does not have (reported as partial).
@@ -42,6 +44,9 @@ _COLLECTION_OPS = (
     "estimated_document_count",
     "distinct",
     "create_index",
+    "create_indexes",
+    "drop_index",
+    "drop_indexes",
     "aggregate",
     "aggregate_raw_batches",
     "list_indexes",
@@ -49,7 +54,13 @@ _COLLECTION_OPS = (
     "rename",
 )
 #: Collection calls that return a command cursor; their batches take the same operation name.
-_CURSOR_OPS = frozenset({"aggregate", "aggregate_raw_batches", "list_indexes"})
+_CURSOR_OPS = ("aggregate", "aggregate_raw_batches", "list_indexes")
+
+
+def _send_method(cls: type) -> str | None:
+    # PyMongo 4.6 name-mangles the send hook; newer versions share it with cursor variants.
+    candidates = ("_send_message", f"_{cls.__name__}__send_message")
+    return next((name for name in candidates if hasattr(cls, name)), None)
 
 
 def _collection_name(self: Any, args: Any, kwargs: Any) -> str | None:
@@ -72,13 +83,13 @@ def _command_cursor_op(self: Any, args: Any, kwargs: Any) -> str:
     return origin if isinstance(origin, str) and origin else "command_cursor"
 
 
-def _tag_cursor(op: str, command_cursor: type) -> Any:
+def _tag_cursor(op: str, command_cursor: type, target: Any = _collection_name) -> Any:
     """An ``after`` hook that names a returned command cursor after the call that made it."""
 
     def tag(self: Any, args: Any, kwargs: Any, result: Any) -> None:
         if isinstance(result, command_cursor):
             result._redline_op = op
-            result._redline_target = _collection_name(self, args, kwargs)
+            result._redline_target = target(self, args, kwargs)
 
     return tag
 
@@ -126,20 +137,19 @@ def instrument_pymongo() -> bool:
             )
         else:
             _missing.append(f"Collection.{op}")
-    if hasattr(Cursor, "_refresh"):
-        _originals["cursor._refresh"] = instrument_client_method(
-            Cursor, "_refresh", client="mongodb", operation="find", target=_cursor_target
+    cursor_send = _send_method(Cursor)
+    if cursor_send is not None:
+        _originals[f"cursor.{cursor_send}"] = instrument_client_method(
+            Cursor, cursor_send, client="mongodb", operation="find", target=_cursor_target
         )
     else:
-        _missing.append("Cursor._refresh")
-    send_method = "_send_message"
-    if not hasattr(CommandCursor, send_method):
-        send_method = "_CommandCursor__send_message"  # PyMongo 4.6
-    if hasattr(CommandCursor, send_method):
+        _missing.append("Cursor._send_message")
+    command_send = _send_method(CommandCursor)
+    if command_send is not None:
         # one getMore round trip per span; _refresh can return without one, so wrap the send
-        _originals[f"command_cursor.{send_method}"] = instrument_client_method(
+        _originals[f"command_cursor.{command_send}"] = instrument_client_method(
             CommandCursor,
-            send_method,
+            command_send,
             client="mongodb",
             operation=_command_cursor_op,
             target=_command_cursor_target,
@@ -154,6 +164,19 @@ def instrument_pymongo() -> bool:
             operation=_command_name,
             target=_database_target,
         )
+    else:
+        _missing.append("Database.command")
+    if hasattr(Database, "aggregate"):
+        _originals["database.aggregate"] = instrument_client_method(
+            Database,
+            "aggregate",
+            client="mongodb",
+            target=_database_target,
+            after=_tag_cursor("aggregate", CommandCursor, _database_target),
+        )
+    else:
+        _missing.append("Database.aggregate")
+    warn_missing_targets("pymongo", _missing)
     return True
 
 
@@ -162,24 +185,49 @@ def uninstrument_pymongo() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()
 
 
 _motor_originals: dict[str, Any] = {}
+_motor_missing: list[str] = []
 #: The collection calls that motor awaits. ``aggregate`` and ``list_indexes`` are not among
 #: them: motor returns their cursor at once, without a round trip.
 _MOTOR_OPS = tuple(op for op in _COLLECTION_OPS if op not in _CURSOR_OPS)
 
 
-def _motor_target(self: Any, args: Any, kwargs: Any) -> str | None:
-    name = getattr(self, "full_name", None)
-    return name if isinstance(name, str) else None
+def _motor_cursor_target(self: Any, args: Any, kwargs: Any) -> str | None:
+    return getattr(self, "_redline_target", None) or _cursor_target(self, args, kwargs)
+
+
+def _tag_motor_cursor(owner: type, op: str, latent: type, target: Any) -> Any:
+    """Tag lazy cursor construction without recording a span before execution."""
+    original = getattr(owner, op)
+    tag = _tag_cursor(op, latent, target)
+
+    @wraps(original)
+    def tagged(obj, *args, **kwargs):
+        result = original(obj, *args, **kwargs)
+        try:
+            tag(obj, args, kwargs, result)
+        except Exception:  # instrumentation must preserve the original method's result
+            pass
+        return result
+
+    setattr(owner, op, tagged)
+
+    def restore():
+        if getattr(owner, op) is tagged:
+            setattr(owner, op, original)
+
+    return restore
 
 
 def instrument_motor() -> bool:
     """Patch motor's ``AsyncIOMotorCollection`` (the asyncio driver for MongoDB).
 
     Each awaited collection call is one ``custom`` span (``client="mongodb"``) that lasts until
-    its result arrives. Cursor batches are not separate spans. ``False`` if motor is missing.
+    its result arrives. Cursor fetches record the operation that created the cursor.
+    ``False`` if motor is missing.
 
     Motor runs each call in a worker thread. With :func:`~redline_core.contrib.threads.
     instrument_threads` on, pymongo's own spans from that thread appear too, so a motor
@@ -188,18 +236,50 @@ def instrument_motor() -> bool:
     if _motor_originals:
         return True
     try:
-        from motor.motor_asyncio import AsyncIOMotorCollection
+        from motor import motor_asyncio as motor
     except ImportError:
         return False
+    _motor_missing.clear()
     for op in _MOTOR_OPS:
-        if hasattr(AsyncIOMotorCollection, op):
+        if hasattr(motor.AsyncIOMotorCollection, op):
             _motor_originals[f"motor.collection.{op}"] = instrument_client_method(
-                AsyncIOMotorCollection,
+                motor.AsyncIOMotorCollection,
                 op,
                 client="mongodb",
                 operation=op,
-                target=_motor_target,
+                target=_collection_name,
             )
+        else:
+            _motor_missing.append(f"AsyncIOMotorCollection.{op}")
+    for name, operation in (
+        ("AsyncIOMotorCursor", "find"),
+        ("AsyncIOMotorLatentCommandCursor", _command_cursor_op),
+    ):
+        cursor = getattr(motor, name, None)
+        if cursor is not None and hasattr(cursor, "_get_more"):
+            _motor_originals[name] = instrument_client_method(
+                cursor,
+                "_get_more",
+                client="mongodb",
+                operation=operation,
+                target=_motor_cursor_target,
+            )
+        else:
+            _motor_missing.append(f"{name}._get_more")
+    latent = getattr(motor, "AsyncIOMotorLatentCommandCursor", None)
+    if latent is not None:
+        for owner, operations, target in (
+            (motor.AsyncIOMotorCollection, _CURSOR_OPS, _collection_name),
+            (motor.AsyncIOMotorDatabase, ("aggregate",), _database_target),
+        ):
+            for op in operations:
+                if not hasattr(owner, op):
+                    _motor_missing.append(f"{owner.__name__}.{op}")
+                    continue
+                _motor_originals[f"{owner.__name__}.{op}"] = _tag_motor_cursor(
+                    owner, op, latent, target
+                )
+    warn_missing_targets("motor", _motor_missing)
     return True
 
 
@@ -208,3 +288,4 @@ def uninstrument_motor() -> None:
     for restore in list(_motor_originals.values()):
         restore()
     _motor_originals.clear()
+    _motor_missing.clear()

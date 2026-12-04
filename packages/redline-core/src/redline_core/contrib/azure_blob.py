@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from redline_core.extending import instrument_client_method, payload_size
+from redline_core.integration_status import warn_missing_targets
 
 __all__ = ["instrument_azure_blob", "uninstrument_azure_blob"]
 
@@ -64,6 +65,7 @@ def instrument_azure_blob() -> bool:
         pass
     else:
         _patch(AsyncBlobClient, "aio")
+    warn_missing_targets("azure_blob", _missing)
     return True
 
 
@@ -72,3 +74,4 @@ def uninstrument_azure_blob() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()

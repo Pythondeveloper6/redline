@@ -3,14 +3,15 @@
 import os
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
-from live_database_helpers import isolated_engine
+from live_database_helpers import database_url, isolated_engine
 
 from redline_core.contrib.sqlalchemy import build_executor
 from redline_core.database_capabilities import partial_visibility, probe_mssql
 from redline_core.explain import run_explain
-from redline_core.index_advisor import unused_indexes
+from redline_core.index_advisor import advise, load_catalog, unused_indexes
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("REDLINE_TEST_COMPOSE") != "1",
@@ -48,17 +49,41 @@ def plan_logins(engine, table):
             conn.exec_driver_sql(f"DROP LOGIN [{name}]")
 
 
-def test_estimated_and_actual_plans_restore_pooled_connection():
+@pytest.mark.parametrize("analyze", [False, True])
+def test_estimated_and_actual_plans_restore_pooled_connection(analyze):
     with isolated_engine("mssql", pool_size=1, max_overflow=0) as (engine, table):
         with engine.begin() as conn:
             conn.execute(table.insert().values(id=1))
         executor = build_executor(engine, "mssql", lambda: None)
         sql = f"SELECT id FROM dbo.[{table.name}] WHERE id = ?"
-        for analyze in (False, True):
-            result = run_explain(sql, [1], "mssql", executor, analyze=analyze, allow_analyze=True)
-            assert result.tree
-            assert result.analyzed is analyze
-            assert executor("SELECT 1", None) == [(1,)]
+        result = run_explain(sql, [1], "mssql", executor, analyze=analyze, allow_analyze=True)
+        assert result.tree
+        assert result.analyzed is analyze
+        with engine.connect() as connection:
+            with connection.connection.cursor() as cursor:
+                cursor.execute(sql, (1,))
+                assert list(map(tuple, cursor.fetchall())) == [(1,)]
+                assert not cursor.messages  # no leaked STATISTICS IO messages
+                assert not cursor.nextset()  # no leaked STATISTICS XML result set
+
+
+@pytest.mark.asyncio
+async def test_async_estimated_plan_with_a_parameter():
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    with isolated_engine("mssql") as (_, table):
+        engine = create_async_engine(database_url("mssql", asynchronous=True), hide_parameters=True)
+        try:
+            loop = asyncio.get_running_loop()
+            executor = build_executor(engine, "mssql", lambda: loop)
+            sql = f"SELECT id FROM dbo.[{table.name}] WHERE id = ?"
+            result = await asyncio.to_thread(run_explain, sql, [1], "mssql", executor)
+            assert result.tree and not result.analyzed
+            assert await asyncio.to_thread(executor, "SELECT 1", None) == [(1,)]
+        finally:
+            await engine.dispose()
 
 
 def test_least_privilege_plan_errors_and_separate_plan_login(tmp_path):
@@ -120,3 +145,45 @@ def test_unused_index_is_visible_to_advisor():
             row["table"] == table.name and row["index"] == index.name
             for row in unused_indexes(executor, "mssql")
         )
+
+
+def test_partial_catalog_lowers_confidence_and_missing_usage_is_classified():
+    from sqlalchemy import create_engine
+
+    with isolated_engine("mssql") as (engine, table), plan_logins(engine, table) as (limited, name):
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"ALTER TABLE dbo.[{table.name}] ADD sample_flag INT")
+        admin = build_executor(engine, "mssql", lambda: None)
+        app = build_executor(limited, "mssql", lambda: None)
+        catalog = load_catalog("mssql", app)
+        assert table.name in catalog.tables
+        with isolated_engine("mssql") as (_, hidden):
+            assert hidden.name not in load_catalog("mssql", app).tables
+            assert hidden.name in load_catalog("mssql", admin).tables
+        sql = f"SELECT id FROM {table.name} WHERE sample_flag = 1"
+        workload = [
+            SimpleNamespace(
+                sql=sql,
+                fingerprint=sql,
+                count=20,
+                total_ms=500.0,
+                vendor="mssql",
+                sample_trace_id=None,
+            )
+        ]
+        full = advise(workload, executor_factory=lambda *_: admin, explain_top=0)
+        partial = advise(workload, executor_factory=lambda *_: app, explain_top=0)
+        assert full["candidates"][0]["confidence"] == "medium"
+        assert partial["candidates"][0]["confidence"] == "low"
+        assert partial["capabilities"]["principal"] == name
+        assert partial["unused_error"]["code"] == "explain_permission"
+        grant = partial["capabilities"]["capabilities"]["index_usage"]["grant"]
+        assert grant in partial["unused_error"]["message"]
+        master = create_engine(engine.url.set(database="master"), hide_parameters=True)
+        try:
+            with master.begin() as connection:
+                connection.exec_driver_sql(grant)
+        finally:
+            master.dispose()
+        assert probe_mssql(app)["capabilities"]["index_usage"]["status"] == "granted"
+        assert isinstance(unused_indexes(app, "mssql"), list)

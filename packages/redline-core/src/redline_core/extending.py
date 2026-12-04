@@ -26,6 +26,7 @@ class name, never its message.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import time
@@ -293,6 +294,19 @@ def instrument_client_method(
             except BaseException as exc:
                 _record(kind, client, op, tgt, start, size, exc, None)
                 raise
+            if isinstance(result, asyncio.Future):
+                # Future-returning clients may expose add_done_callback or cancel. Keep the
+                # original object so their callers retain that interface.
+                def completed(future: asyncio.Future[Any]) -> None:
+                    error = asyncio.CancelledError() if future.cancelled() else future.exception()
+                    value_size = sized(future.result()) if error is None else None
+                    _record(kind, client, op, tgt, start, size, error, value_size)
+
+                if result.done():
+                    completed(result)
+                else:
+                    result.add_done_callback(completed)
+                return result
             if inspect.isawaitable(result):
                 # a driver whose call returns a future: the call lasts until the future is done
                 return _await_recorded(result, kind, client, op, tgt, start, size, sized)

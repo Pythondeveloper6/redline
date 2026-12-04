@@ -453,6 +453,7 @@ class _FlowStats:
         self.count = self.errors = 0
         self.breakdown: Counter[str] = Counter()
         self.hist = Histogram()
+        self.active_hist = Histogram()
         self.steps = [[0, 0, Histogram()] for _ in range(steps)]  # count, errors, hist
 
     def add(self, m: Mapping[str, Any]) -> None:
@@ -461,6 +462,8 @@ class _FlowStats:
         self.breakdown.update(m["breakdown"])
         if m["hist"]:
             self.hist.merge(Histogram.from_bytes(m["hist"]))
+        if m.get("active_hist"):
+            self.active_hist.merge(Histogram.from_bytes(m["active_hist"]))
         for mine, theirs in zip(self.steps, m["steps"], strict=False):
             mine[0] += theirs["count"]
             mine[1] += theirs["errors"]
@@ -469,7 +472,7 @@ class _FlowStats:
 
     def to_dict(self, flow: Any) -> dict[str, Any]:
         h = self.hist
-        return {
+        result = {
             "count": self.count,
             "errors": self.errors,
             "error_rate": round(self.errors / self.count, 4) if self.count else 0.0,
@@ -489,6 +492,10 @@ class _FlowStats:
                 for i, (c, err, hist) in enumerate(self.steps)
             ],
         }
+        if self.active_hist.count == self.count:
+            result["active_p50_ms"] = round(self.active_hist.percentile(50), 3)
+            result["active_p95_ms"] = round(self.active_hist.percentile(95), 3)
+        return result
 
 
 def _identity_summary(counts: Counter[str]) -> dict[str, Any]:

@@ -165,6 +165,11 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
         "GRANT VIEW DATABASE STATE TO {who};",
     ),
     (
+        re.compile(r"VIEW DATABASE PERFORMANCE STATE permission", re.I),
+        "VIEW DATABASE PERFORMANCE STATE",
+        "GRANT VIEW DATABASE PERFORMANCE STATE TO {who};",
+    ),
+    (
         re.compile(r"VIEW DEFINITION permission", re.I),
         "VIEW DEFINITION",
         "GRANT VIEW DEFINITION TO {who};",
@@ -209,7 +214,7 @@ def _hint(permission: str, grant: str) -> dict[str, str]:
 
 # ── a small cache: the probe runs once per database, not per request ───────────────────
 
-_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, int], tuple[float, object, dict[str, Any]]] = {}
 _LOCK = threading.Lock()
 TTL_S = 600.0
 _MAX_CACHE = 64
@@ -222,19 +227,22 @@ def capabilities_for(
     *,
     refresh: bool = False,
 ) -> dict[str, Any] | None:
-    """The cached probe for ``key`` (a database alias), or ``None`` for vendors without one."""
+    """The cached probe for a database alias and connection source."""
     if vendor != "mssql":
         return None
+    scope = getattr(executor, "mssql_capabilities_scope", executor)
+    cache_key = (key, id(scope))
     now = time.monotonic()
     with _LOCK:
-        hit = _CACHE.get(key)
+        hit = _CACHE.get(cache_key)
         if hit is not None and not refresh and now - hit[0] < TTL_S:
-            return hit[1]
+            return hit[2]
     report = probe_mssql(executor)
     with _LOCK:
         if len(_CACHE) >= _MAX_CACHE:  # bounded: aliases from callers cannot grow it
             _CACHE.pop(min(_CACHE, key=lambda k: _CACHE[k][0]))
-        _CACHE[key] = (now, report)
+        # Hold the connection source while its entry exists so its id cannot be reused.
+        _CACHE[cache_key] = (now, scope, report)
     return report
 
 

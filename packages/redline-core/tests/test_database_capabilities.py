@@ -95,6 +95,15 @@ def test_the_probe_is_cached():
     assert dc.capabilities_for("db1", counting, "postgresql") is None
 
 
+def test_executors_for_one_alias_keep_separate_permission_reports():
+    admin = probe_executor(1, 1, 0, 1, user="admin")
+    app = probe_executor(0, 0, 0, 0, user="app")
+    assert dc.capabilities_for("default", admin, "mssql")["principal"] == "admin"
+    report = dc.capabilities_for("default", app, "mssql")
+    assert report["principal"] == "app"
+    assert dc.partial_visibility(report)
+
+
 # --------------------------------------------------------------------- error mapping
 @pytest.mark.parametrize(
     ("message", "permission"),
@@ -105,6 +114,10 @@ def test_the_probe_is_cached():
             "VIEW SERVER STATE",
         ),
         ("VIEW DATABASE STATE permission denied in database 'x'", "VIEW DATABASE STATE"),
+        (
+            "VIEW DATABASE PERFORMANCE STATE permission denied in database 'x'. (262)",
+            "VIEW DATABASE PERFORMANCE STATE",
+        ),
         ("[42000] [Microsoft][ODBC Driver] ... (297) (SQLExecDirectW)", "VIEW SERVER STATE"),
     ],
 )

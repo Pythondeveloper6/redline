@@ -8,9 +8,10 @@ spans with ``source="raw_cursor"``. Opt-in and reversible with :func:`uninstrume
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from ._callers import opened_by_sqlalchemy
+from ._callers import engine_connecting, opened_by_django, opened_by_sqlalchemy
 from ._rawcursor import wrap_connection
 
 __all__ = ["instrument_dbapi", "uninstrument_dbapi"]
@@ -43,21 +44,20 @@ def _vendor_of(module: Any) -> str:
     return "other"
 
 
-def _engine_instrumentation_active() -> bool:
-    try:
-        from redline_core.contrib.sqlalchemy import _instrumented
-    except ImportError:
-        return False
-    return bool(_instrumented)
-
-
-def instrument_dbapi(module: Any, alias: str = "default", engine_connections: str = "skip") -> bool:
+def instrument_dbapi(
+    module: Any,
+    alias: str = "default",
+    engine_connections: str = "skip",
+    *,
+    _auto: bool = False,
+) -> bool:
     """Wrap ``module.connect`` so connections record their cursor statements. Idempotent.
 
     ``engine_connections`` says what to do with connections that SQLAlchemy opens on this
-    driver. ``"skip"`` (default) leaves them unwrapped while an engine is instrumented, because
+    driver. ``"skip"`` (default) leaves them unwrapped when that engine is instrumented, because
     the engine events already record their statements. ``"record"`` wraps them anyway; the
     cursor proxy then stays quiet during engine statements, so nothing is recorded twice.
+    Django backend connections are left native for Django's execute wrapper and driver setup.
     """
     if engine_connections not in _ENGINE_MODES:
         raise ValueError(f"engine_connections must be one of {_ENGINE_MODES}")
@@ -65,14 +65,24 @@ def instrument_dbapi(module: Any, alias: str = "default", engine_connections: st
         return True
     original = module.connect
     vendor = _vendor_of(module)
+    driver = getattr(module, "__name__", "")
+    warned_engine = False
 
     def connect(*args: Any, **kwargs: Any) -> Any:
-        if (
-            engine_connections == "skip"
-            and _engine_instrumentation_active()
-            and opened_by_sqlalchemy()
-        ):
+        nonlocal warned_engine
+        if opened_by_django():
             return original(*args, **kwargs)
+        if engine_connections == "skip" and opened_by_sqlalchemy():
+            if engine_connecting.get() or (_auto and driver == "psycopg2"):
+                # The psycopg2 dialect uses native type registration on the connection.
+                return original(*args, **kwargs)
+            if not warned_engine:
+                warned_engine = True
+                logging.getLogger("redline").warning(
+                    "Redline is recording SQLAlchemy queries through the %s driver. "
+                    "Call instrument_engine() for engine-level capture.",
+                    driver,
+                )
         return wrap_connection(original(*args, **kwargs), vendor, alias)
 
     try:

@@ -53,6 +53,32 @@ def test_sql_spans_have_callsite_alias_vendor_rows(client, shop, latest):
     assert all(s.parent_id == view.id for s in sql)
 
 
+def test_django_and_direct_driver_queries_record_once(rt, tmp_path):
+    from contextlib import closing
+
+    from django.db import connections
+    from django.db.backends.sqlite3.base import Database, DatabaseWrapper
+
+    from redline_core.contrib.dbapi import instrument_dbapi, uninstrument_dbapi
+
+    path = str(tmp_path / "mixed.sqlite3")
+    db = DatabaseWrapper({**connections["default"].settings_dict, "NAME": path})
+    assert instrument_dbapi(Database)
+    try:
+        with rt.recorder.recording(method="GET", path="/mixed"):
+            with db.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                assert cursor.fetchone() == (1,)
+            with closing(Database.connect(path)) as raw:
+                assert raw.execute("SELECT 2").fetchone() == (2,)
+    finally:
+        db.close()
+        uninstrument_dbapi(Database)
+
+    sql = [s for s in rt.recorder.last_trace.spans if s.kind == "sql"]
+    assert [s.data.get("source") for s in sql] == [None, "raw_cursor"]
+
+
 def test_request_body_captured_and_redacted(client, latest):
     client.post("/echo/", data='{"user": "a", "password": "p"}', content_type="application/json")
     trace = latest()

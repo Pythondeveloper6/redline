@@ -30,7 +30,7 @@ except ImportError:  # no greenlet: sync-only install (e.g. a Flask app), so no 
 
 from redline_core import record_query
 from redline_core.blocking import note_sync_call
-from redline_core.contrib._callers import engine_executing
+from redline_core.contrib._callers import called_by_sqlalchemy, engine_connecting, engine_executing
 from redline_core.contrib._rawcursor import FetchCountingMixin, wrap_connection
 from redline_core.recorder import _capture_failure, current, record_span
 from redline_core.transactions import begin_transaction, end_transaction
@@ -432,11 +432,15 @@ def _instrument_pool(sync_engine: Engine, alias: str) -> None:
             _observer_failed()
         # This is the application's database operation: propagate its original error
         # and never call it twice when only timing or recording fails.
-        dbapi_conn = original(*args, **kwargs)
+        token = engine_connecting.set(True)
+        try:
+            dbapi_conn = original(*args, **kwargs)
+        finally:
+            engine_connecting.reset(token)
         if binding is None or start is None:
             return dbapi_conn
         try:
-            if not _called_by_sqlalchemy(sys._getframe(1)):
+            if not called_by_sqlalchemy(sys._getframe(1)):
                 dbapi_conn = wrap_connection(dbapi_conn, vendor_of(sync_engine), binding[0])
         except Exception:
             _observer_failed()
@@ -485,13 +489,6 @@ def _end_engine_statement(context: Any) -> None:
         engine_executing.reset(token)
     except Exception:
         pass
-
-
-def _called_by_sqlalchemy(frame: Any) -> bool:
-    """True when ``Engine.raw_connection`` was called by SQLAlchemy itself (its own events
-    already record that traffic); false for application code asking for a raw connection."""
-    name = frame.f_globals.get("__name__", "") if frame is not None else ""
-    return name == "sqlalchemy" or name.startswith("sqlalchemy.")
 
 
 def _pool_stat(pool: Any, name: str) -> int | None:
@@ -600,6 +597,7 @@ def build_executor(
             return asyncio.run_coroutine_threadsafe(estimated_async(sql, params), loop).result(30)
 
         async_executor.mssql_estimated_plan = async_plan
+        async_executor.mssql_capabilities_scope = engine
         return async_executor
 
     def executor(sql: str, params: Any) -> list[tuple[Any, ...]]:
@@ -635,6 +633,7 @@ def build_executor(
 
     executor.mssql_actual_plan = actual
     executor.mssql_estimated_plan = estimated
+    executor.mssql_capabilities_scope = engine
     return executor
 
 

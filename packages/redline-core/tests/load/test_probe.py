@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from redline_core.load import engine
-from redline_core.load.probe import ProbeFailed, run_probe
+from redline_core.load.probe import ProbeFailed, run_probe, run_probe_result
 from redline_core.load.scenario import parse_scenario
 
 
@@ -56,6 +56,21 @@ def test_probe_is_skipped_when_the_scenario_has_no_get(http_server):
     )
     assert run_probe(sc, "run4", lambda rid: False, timeout_s=0.2) is False
     assert state.count == 0
+
+
+def test_probe_reports_status_and_date_clock_estimate(http_server):
+    _, url = http_server
+    result = run_probe_result(scenario(url), "run-date", lambda _: True)
+    assert result.recorded and result.status == 200
+    assert result.skipped_reason is None
+    assert result.clock_offset_ms is not None
+
+
+def test_probe_result_explains_why_no_request_was_sent():
+    sc = scenario("http://127.0.0.1:1", requests=[{"method": "POST", "path": "/w"}])
+    result = run_probe_result(sc, "run-skip", lambda _: False)
+    assert not result.recorded and result.status is None
+    assert "no safe GET" in result.skipped_reason
 
 
 def test_engine_stops_a_failed_run_before_any_load(http_server):
@@ -140,6 +155,28 @@ def test_probe_uses_auth_identity_and_data_row(guarded_server, tmp_path):
     assert seen == [("/a/7", True, "run6;step=probe")]
 
 
+def test_probe_uses_per_identity_token(guarded_server):
+    import sys
+
+    seen, url = guarded_server
+    sc = guarded(
+        url,
+        auth={
+            "provider": "command",
+            "command": [
+                sys.executable,
+                "-c",
+                "import os; print(os.environ['REDLINE_IDENTITY_TOKEN'])",
+            ],
+            "per_identity": True,
+        },
+        identities=[{"name": "u1", "headers": {"X-User": "u1"}, "fields": {"token": TOKEN}}],
+        requests=[{"method": "GET", "path": "/a", "headers": {"authorization": "Bearer old"}}],
+    )
+    assert run_probe(sc, "run", lambda _: True)
+    assert seen == [("/a", True, "run;step=probe")]
+
+
 @pytest.mark.parametrize("recorded", [False, True])
 def test_probe_reports_a_rejected_credential_separately(guarded_server, recorded):
     _, url = guarded_server
@@ -216,3 +253,4 @@ def test_a_request_that_cannot_be_built_is_a_probe_failure(guarded_server, tmp_p
     with pytest.raises(ProbeFailed) as info:
         run_probe(sc, "run9", lambda rid: True, timeout_s=0.5)
     assert "could not build the probe request" in str(info.value)
+    assert "data source 'ids' has no column 'missing'" in str(info.value)

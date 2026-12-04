@@ -192,22 +192,24 @@ grouped back by the key (`IN :_ids` with an expanding bind parameter, then
 `rows = _rows_by_key.get(order.id, [])` in the loop), as a diff at the callsite with
 **high** confidence. The summary states the limit for your database (about 32,766 bound
 parameters for SQLite, 32,767 for PostgreSQL, 65,535 for MySQL, 2,100 for SQL Server) and the
-chunk size used. If the key column was not in the `SELECT` list it is appended, so each row
-gains that column; the summary says so. When the parent query is in the same trace, the
-summary also names the join alternative.
+chunk size used. When batching needs a key that the original query did not select,
+Redline shows the proposed code and explains the result-shape change. An automatic diff
+requires the original result shape to be preserved. When the parent query is in the same
+trace, the summary also names the join alternative.
 
-The rewrite needs a plain `for` loop that assigns
-`x = <connection>.execute(<statement>, <params>).all()` (or `.fetchall()`), iterating a name or
-attribute (not a call result), with one varying key. The statement is one of:
+The rewrite handles a plain loop with a single varying key and a chained `.all()` or
+`.fetchall()` call, or separate cursor execution and fetch. It collects the parent
+rows once so an iterable that can only be consumed once still works. The statement is one of:
 
 - `text("<one string literal>")` with a named bind, `{"oid": order.id}`;
 - a driver string literal with `?` or `%s` placeholders, `cursor.execute("... = ?", (order.id,))`.
-  The batched marks are built when the code runs, and each row's trailing key column is removed
-  again, so `tuple(row)` still gives the original row.
+  The batched marks are built when the code runs. When the query already selects the
+  grouping key, the diff keeps the original driver row objects.
 
 The key may sit anywhere in a `WHERE` built from `AND` terms, and the statement may join other
-tables: the key is matched by its column. An `OR` at the top level of `WHERE`, a bound value used
-twice, or several placeholders gets no diff. An aggregate without `GROUP BY` gets no diff either,
+tables. SQLAlchemy statements may include additional named binds that are stable across
+iterations. A top-level `OR`, a reused varying bind, multiple varying binds, or multiple
+positional placeholders prevent an automatic diff. An aggregate without `GROUP BY` also needs a manual rewrite,
 since one batch would merge the parents; with a `GROUP BY` the key is added to it. A result read
 with `.first()` or `.fetchone()` gets a code block that keeps `rows_by_key.get(k, [None])[0]`.
 

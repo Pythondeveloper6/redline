@@ -128,6 +128,8 @@ def _note_fetch(tally: _FetchTally, span: Any, rows: int, seconds: float) -> Non
             capture_callsite=False,
             callsite=span.callsite,
         )
+        if tally.child is not None:
+            tally.child.parent_id = span.id
 
 
 def _text(query: Any) -> str:
@@ -205,7 +207,7 @@ class RawCursor(FetchCountingMixin):
     ``rows``) and, once the fetching is slow enough, to one ``custom`` child span ``fetch``.
     """
 
-    __slots__ = ("_alias", "_cursor", "_last", "_tally", "_vendor")
+    __slots__ = ("_alias", "_cursor", "_last", "_tally", "_trace_id", "_vendor")
 
     def __init__(self, cursor: Any, vendor: str, alias: str) -> None:
         object.__setattr__(self, "_cursor", cursor)
@@ -213,18 +215,21 @@ class RawCursor(FetchCountingMixin):
         object.__setattr__(self, "_alias", alias)
         object.__setattr__(self, "_last", None)
         object.__setattr__(self, "_tally", None)
+        object.__setattr__(self, "_trace_id", None)
 
     def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._cursor, name)
         if name == "fetchval":  # single-value helper: one row when present
             return self._counted_fetchval
-        return getattr(self._cursor, name)
+        return attribute
 
     def _counted_fetchval(self, *args: Any, **kw: Any) -> Any:
         if not self._fetch_active():
             return self._cursor.fetchval(*args, **kw)
         start = _perf()
         value = self._cursor.fetchval(*args, **kw)
-        self._on_fetch(1, _perf() - start, start)
+        # A driver can return None both for SQL NULL and for an exhausted cursor.
+        self._on_fetch(int(value is not None), _perf() - start, start)
         return value
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -236,13 +241,19 @@ class RawCursor(FetchCountingMixin):
     def _fetch_active(self) -> bool:
         return self._last is not None
 
+    def _set_last_span(self, span: Any) -> None:
+        builder = current() if span is not None else None
+        object.__setattr__(self, "_last", span if builder is not None else None)
+        object.__setattr__(self, "_trace_id", builder.id if builder is not None else None)
+        object.__setattr__(self, "_tally", None)
+
     def _on_fetch(self, rows: int, seconds: float, started: float) -> None:
         span = self._last
         if span is None:
             return
         try:
             builder = current()
-            if builder is None or builder.finished:
+            if builder is None or builder.id != self._trace_id:
                 return
             tally = self._tally
             if tally is None or tally.span is not span:
@@ -261,6 +272,8 @@ class RawCursor(FetchCountingMixin):
 
     def _run(self, method: str, sql: Any, args: tuple, kw: dict, many: bool) -> Any:
         call = getattr(self._cursor, method)
+        if self._last is not None:
+            self._set_last_span(None)
         if current() is None or engine_executing.get():
             return call(sql, *args, **kw)
         start = _perf()
@@ -282,7 +295,7 @@ class RawCursor(FetchCountingMixin):
                     many=many,
                     error=error,
                 )
-                object.__setattr__(self, "_last", span)
+                self._set_last_span(span)
             except Exception:  # recording must never break the application's query
                 pass
 
@@ -296,6 +309,8 @@ class RawCursor(FetchCountingMixin):
 
     def callproc(self, name: str, *args: Any, **kw: Any) -> Any:
         call = self._cursor.callproc
+        if self._last is not None:
+            self._set_last_span(None)
         if current() is None or engine_executing.get():
             return call(name, *args, **kw)
         start = _perf()
@@ -317,7 +332,7 @@ class RawCursor(FetchCountingMixin):
                     many=False,
                     error=error,
                 )
-                object.__setattr__(self, "_last", span)
+                self._set_last_span(span)
             except Exception:
                 pass
 
@@ -328,7 +343,8 @@ class RawCursor(FetchCountingMixin):
             return self._cursor.nextset()
         finally:
             span = self._last
-            if span is not None:
+            builder = current() if span is not None else None
+            if builder is not None and builder.id == self._trace_id:
                 try:
                     span.data["nextset_s"] = round(
                         float(span.data.get("nextset_s") or 0.0) + (_perf() - start), 6

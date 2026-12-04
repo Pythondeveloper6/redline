@@ -85,17 +85,29 @@ def merge_resource_steps(reports: Sequence[Sequence[Mapping[str, Any]]]) -> list
     Each metric's ``avg`` is the mean of the applications' averages and its ``max`` the highest
     of their maxima. Steps and metrics present in only one application are kept as they are.
     """
-    from ..run_metrics import merge_recording
+    from ..run_metrics import merge_recording, worker_saturation
 
     by_step: dict[int, dict[str, list[dict[str, Any]]]] = {}
     recording: dict[int, list[Mapping[str, Any]]] = {}
+    worker_evidence: dict[int, tuple[float, float, Sequence[float]]] = {}
     extras: dict[int, dict[str, Any]] = {}
     for steps in reports:
         for step in steps:
             number = int(step["step"])
             extra = extras.setdefault(
-                number, {k: v for k, v in step.items() if k not in ("metrics", "recording")}
+                number,
+                {
+                    k: v
+                    for k, v in step.items()
+                    if k not in ("metrics", "recording", "worker_capacity", "inflight_by_second")
+                },
             )
+            if measured_workers := worker_saturation(step):
+                capacity, busy, at_capacity = measured_workers
+                share = at_capacity / len(busy)
+                previous = worker_evidence.get(number)
+                if previous is None or share > previous[0]:
+                    worker_evidence[number] = (share, capacity, busy)
             if (measured := step.get("recording")) is not None:
                 recording.setdefault(number, []).append(measured)
             if (blocked := step.get("db_blocked_fraction")) is not None:
@@ -116,5 +128,8 @@ def merge_resource_steps(reports: Sequence[Sequence[Mapping[str, Any]]]) -> list
             }
         if number in recording:
             merged["recording"] = merge_recording(recording[number])
+        if evidence := worker_evidence.get(number):
+            _, capacity, busy = evidence
+            merged.update(worker_capacity=capacity, inflight_by_second=busy)
         out.append(merged)
     return out

@@ -172,8 +172,8 @@ means are not scaled, and a step with nothing kept shows no sample.
 
 The run summary includes a `recording` block with the mode, the number of steps with
 recorder data, and totals from those measured samples. Counts are null when recorder
-data is unavailable. Store queue drops are process-wide and can be attributed only in
-sampling intervals with a single active run and one measured step.
+data is unavailable. The built-in stores attribute queue drops to the run and step that
+produced each trace, even when runs overlap.
 
 To estimate the latency cost of recording, compare the same step with both modes:
 
@@ -197,13 +197,15 @@ Before the first step, `redline load` can send one harmless request (the scenari
 enabled `GET`, or, when there is none, the first step of the first flow if that step is a
 `GET` without extracted values; tagged `step=probe`, which the bottleneck analysis ignores)
 and look for the trace it should have produced. The probe is built the way a worker builds a
-request: it sends the scenario and request headers, the first identity, a token from `[auth]`
-and one data row, so a scenario that needs a login reaches the application as a logged-in
+request: it sends the scenario and request headers, an identity selected by the scenario,
+that identity’s token when `per_identity = true`, and one data row, so a scenario that needs a login reaches the application as a logged-in
 user. If none appears it says why it usually happens: the app uses a different store than
 the run, sampling dropped the request, or recording is disabled. A `401` or `403` answer is reported as a rejected credential even when the app recorded
 the failed request. A request that cannot be built (a missing
-data column, a token that cannot be fetched) is a probe failure, with the reason but never a
-token. When the scenario has nothing safe to send, the probe is skipped with a note.
+data column, a token that cannot be fetched) is a probe failure. The probe reports the HTTP
+status when available. The response’s Date header provides a coarse clock offset for the
+console. Remote queue estimates use the separately calibrated application clock. When the
+scenario has no safe request, the probe is skipped with a note.
 
 - With `--store-url` or `--register-url` the probe is on by default and only warns.
 - With a file store it is off, so existing runs send no extra request; add `--probe` to turn
@@ -233,10 +235,11 @@ file, and a run written to a local file would tag none of the app's traces. Two 
   The run is registered with every instance, and the bottleneck tables are merged when it
   ends: counts and totals add up, so the merged means are exact; a merged p95 is the largest
   of the instances' p95s and is labelled as an upper bound. Resource samples are merged per
-  step (averages averaged, peaks the highest). The recording probe passes only when every
-  instance recorded the run; a warning names the instances that did not. The probe request
-  goes to the scenario's `base_url` only, so with a load balancer in front of the instances
-  the probe can fail for the instances it did not reach: use `--no-probe` there.
+  step. A worker-saturation verdict uses the measured capacity and in-flight samples from
+  the same instance. The recording probe passes when every instance records the run and
+  names any instance with missing traces. Behind a load balancer, pass a direct application
+  base URL in `--probe-url` for each `--register-url`, in the same order. Probe targets receive
+  the scenario’s request headers and credentials. Use only trusted application URLs.
   The merged table is written into the `--json` output under `merged_bottlenecks`. To rebuild
   it later, from the instances' stores, run
   `redline load report RUN_ID --register-url https://app-1/_redline --register-url https://app-2/_redline`
@@ -369,7 +372,7 @@ stop_on = { error_rate = 0.05, p95_ms = 2000 }
 | `profile` | constant 10 rps for 30 s | See [Profiles](#profiles) |
 | `workers` | min(CPUs, 8) | Worker **processes** |
 | `connections` | `64` | Keep-alive connections per worker |
-| `max_inflight` | `1000` | In-flight cap per worker for plain requests; arrivals beyond it are counted `dropped`. Flows are capped by `max_sessions` instead |
+| `max_inflight` | `1000` | In-flight HTTP cap per worker, including active flow requests. Plain arrivals beyond the cap count as `dropped` |
 | `max_sessions` | `10000` | Flows (sessions) open at once per worker. A thinking session holds a session, not a request slot |
 | `sticky_scope` | `"worker"` | With `identity_mode = "sticky"`: `"worker"` gives each worker process one identity; `"session"` gives each arrival the next identity in turn |
 | `seed` | random | Integer seed for placeholders and request choice, for repeatable runs |
@@ -490,7 +493,8 @@ path = "/products/{var:id}"
 ```
 
 `think_s` is picked at random per pause (seeded by the scenario `seed`) and a stop cuts it
-short. The flow's latency includes the pauses, a step's own latency does not. With
+short. The flow's journey latency includes the pauses. The flow’s active latency and
+each request’s latency exclude them. With
 `own_connection` the session does not share the worker's keep-alive pool: it connects, sends
 its steps and closes, so the server sees as many connections as there are sessions. Every
 step of the run table reports the **peak sessions in flight** (summed over the workers' own
@@ -692,13 +696,14 @@ are accepted only from a scenario file, never from the UI or `POST api/runs`.
 A JWT is refreshed when its `exp` claim says so, even without `expires_extract`. A lifetime
 shorter than `refresh_before_s` is refreshed at half its length (at most once a second). The
 token is read when each request is sent, so a flow with long think time sends the current
-token at every step.
+token at every step. A configured lifetime starts when the refresh request begins.
 
 **One token per identity.** With `identities` and `per_identity = true`, each identity fetches
 its own token the first time it sends, and refreshes it before it expires. An identity's
 values are its `fields` (from extra CSV columns or a JSON Lines `fields` object) and they can
 go into the token request as `{identity:field}`, in the path, headers and JSON body. A
-`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment.
+`command` gets `REDLINE_IDENTITY` and `REDLINE_IDENTITY_<FIELD>` in its environment. A
+Python provider may accept one dictionary with the identity fields and `name`.
 
 ```toml
 identities_file = "users.csv"        # columns: name, username, password
@@ -761,6 +766,7 @@ SCENARIO = {
 | `--token-file PATH` | file holding the Redline access token for `--register-url` (else `REDLINE_TOKEN`) |
 | `--no-store` | do not write to a store |
 | `--probe`, `--no-probe` | send (or skip) one tagged `GET` before the run to check the app records it. On by default with `--store-url` / `--register-url`, off with a file store |
+| `--probe-url URL` | send a safe probe directly to each application (one URL per `--register-url`) |
 | `--require-recording` | stop the run when the probe request is not recorded (default: warn) |
 | `--probe-timeout 5s` | how long to wait for the probe trace |
 | `--json OUT` | also write the results as JSON |
@@ -939,8 +945,9 @@ to open a sample trace, with its callsite.
 
 `--fail-p95-ms` and `--fail-error-rate` turn a run into a gate. `--fail-flow-p95-ms checkout=1500`
 gates a flow's journey latency the same way; a flow's p95 is its whole journey, so it is the
-number to compare with a user's wait, while a step's p95 is one request. The exit code is `1`
-on a breach, with the reason printed:
+number to compare with a user's wait. Flow summaries also report active latency
+with think time removed. A step's p95 measures individual requests and drives the
+run’s knee verdict. A breached threshold exits `1` with the reason.
 
 ```yaml
 # .github/workflows/perf.yml (excerpt)

@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from redline_core.extending import instrument_client_method, payload_size
+from redline_core.integration_status import warn_missing_targets
 
 __all__ = ["instrument_pika", "uninstrument_pika"]
 
@@ -53,6 +54,7 @@ def instrument_pika() -> bool:
         )
     except AttributeError:
         _missing.append("BlockingChannel.basic_publish")
+    warn_missing_targets("pika", _missing)
     return True
 
 
@@ -61,3 +63,4 @@ def uninstrument_pika() -> None:
     for restore in list(_originals.values()):
         restore()
     _originals.clear()
+    _missing.clear()

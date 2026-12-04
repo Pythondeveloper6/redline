@@ -38,7 +38,7 @@ def _instrument(name: str) -> bool:
         from .contrib.dbapi import instrument_dbapi
 
         driver = sys.modules.get(name.removeprefix("dbapi:"))
-        return driver is not None and instrument_dbapi(driver)
+        return driver is not None and instrument_dbapi(driver, _auto=True)
     module = importlib.import_module(f"redline_core.contrib.{name}")
     return bool(getattr(module, f"instrument_{name}")())
 

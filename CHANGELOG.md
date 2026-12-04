@@ -149,12 +149,6 @@ version is below `1.0` the public API may change between minor versions.
   `"record"` wraps them. The raw-cursor proxy does not record statements that an instrumented
   engine is executing, so an application that uses an engine and direct connections on one
   driver gets each statement recorded once.
-- SQL Server plan capture: the cleanup contract (the statements that are restored, when the
-  connection is invalidated, how a NULL permission answer reads) is covered by fake-driver tests.
-  No live SQL Server run has verified it yet, so the plan and catalog support stays
-  "Experimental" in the README.
-
-
 - The task-queue integration is tested against a real Redis broker and a two-process pre-fork
   worker in the integration CI job: linked jobs, one job per retry, spans recorded in a child
   process, a store every child writes to, a warm restart without lost or doubled jobs, and
@@ -171,6 +165,21 @@ version is below `1.0` the public API may change between minor versions.
   scaled. Traces kept for another reason (error, slow, sample rate) are counted as they are.
 
 ### Fixed
+
+- SQL Server permission results are cached separately for each connection source. Live
+  tests cover least-privilege catalog and index advice, async plans and pooled connection cleanup.
+- The recording probe shares request rendering with load workers and can verify each registered
+  instance using repeatable `--probe-url` options. It reports HTTP status, and per-identity auth
+  refresh accounts for time spent fetching tokens.
+- Recorder queue drops are attributed to the originating run and step even when runs overlap.
+  Merged worker-saturation verdicts keep each instance's samples paired with its own capacity.
+- Automatic DB-API instrumentation preserves Django's native connections and avoids duplicate SQL
+  spans. Raw cursor row counts only include non-null `fetchval()` results, because a null scalar
+  can also signal the end of the result set.
+- Late thread traces are saved at their deadline with a truncation tag. Cancelled futures and idle
+  AnyIO workers no longer count as late work or inflate server concurrency.
+- Raw SQL N+1 fixes handle separate execution and fetch, stable SQLAlchemy binds and one-shot
+  iterables. Automated diffs preserve the result row shape.
 
 - A stored run's config holds no value of the `[auth]` token request. Every literal header,
   JSON or body value of `auth.request` is masked whatever its name (only `{identity:field}`

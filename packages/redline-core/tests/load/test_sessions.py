@@ -130,7 +130,7 @@ def delayed():
     """Answers every GET after ``state.delay`` seconds; ``state.seen`` holds the identity."""
     import http.server
 
-    state = type("State", (), {"delay": 0.0, "seen": []})()
+    state = type("State", (), {"delay": 0.0, "seen": [], "inflight": 0, "peak": 0})()
     lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -139,8 +139,12 @@ def delayed():
         def do_GET(self):
             import time
 
+            with lock:
+                state.inflight += 1
+                state.peak = max(state.peak, state.inflight)
             time.sleep(state.delay)
             with lock:
+                state.inflight -= 1
                 state.seen.append(self.headers.get("X-Api-Key") or "")
             body = b"{}"
             self.send_response(200)
@@ -205,6 +209,24 @@ def test_thinking_sessions_do_not_use_request_slots(ports):
     assert result.summary["sessions"]["max_open"] >= 40
 
 
+def test_max_inflight_caps_running_flow_requests_without_dropping_sessions(delayed):
+    state, url = delayed
+    state.delay = 0.1
+    sc = parse_scenario(
+        {
+            "name": "s",
+            "base_url": url,
+            "max_inflight": 1,
+            "connections": 10,
+            "flows": [{"name": "visit", "steps": [{"path": "/a"}]}],
+        }
+    )
+    result = engine.run(sc, profile={"mode": "constant", "rps": 20, "duration_s": 0.5}, workers=1)
+    assert result.status == "done"
+    assert result.steps[0].sent == 10 and result.steps[0].dropped == 0
+    assert state.peak == 1
+
+
 def test_sticky_scope_worker_keeps_the_old_behaviour(ports):
     url, _ = ports
     identities = [{"name": f"u{i}"} for i in range(4)]
@@ -248,6 +270,25 @@ def test_users_run_reports_closed_model_and_no_knee(delayed):
     assert result.knee_step is None
     assert [s["users"] for s in result.summary["users"]] == [4, 8]
     assert all("request_rps" in s and "p95_ms" in s for s in result.summary["users"])
+
+
+def test_thinking_users_do_not_block_the_next_stage(delayed):
+    _, url = delayed
+    sc = parse_scenario(
+        {
+            "name": "s",
+            "base_url": url,
+            "flows": [{"name": "visit", "think_s": 2, "steps": [{"path": "/a"}, {"path": "/b"}]}],
+        }
+    )
+    profile = {
+        "mode": "users",
+        "stages": [{"users": 2, "duration_s": 0.5}, {"users": 4, "duration_s": 0.5}],
+    }
+    result = engine.run(sc, profile=profile, workers=2)
+    assert result.status == "done"
+    assert [step.target_users for step in result.steps] == [2, 4]
+    assert result.steps[1].sent >= 4
 
 
 def test_cli_users_and_user_stages(tmp_path, capsys, delayed):

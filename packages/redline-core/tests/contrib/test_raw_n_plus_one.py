@@ -181,8 +181,8 @@ JOIN_SOURCE = textwrap.dedent(
         for order in orders:
             rows = conn.execute(
                 text(
-                    "SELECT o.id, i.qty FROM orders o JOIN items i ON i.order_id = o.id "
-                    "WHERE i.order_id = :oid"
+                    "SELECT o.id, i.qty, i.order_id FROM orders o JOIN items i "
+                    "ON i.order_id = o.id WHERE i.order_id = :oid"
                 ),
                 {"oid": order.id},
             ).all()
@@ -197,7 +197,7 @@ DRIVER_SOURCE = textwrap.dedent(
         out = {}
         for order in orders:
             rows = cur.execute(
-                "SELECT id, qty FROM items WHERE order_id = ?", (order.id,)
+                "SELECT id, qty, order_id FROM items WHERE order_id = ?", (order.id,)
             ).fetchall()
             out[order.id] = [tuple(r) for r in rows]
         return out
@@ -302,8 +302,40 @@ def test_helper_function_called_in_a_loop_gets_a_many_helper():
     assert fix is not None and fix.diff is None and fix.confidence == "medium"
     assert "def items_for_many(conn, keys):" in fix.code
     assert "IN :_ids" in fix.code
-    assert "rows_by_key = items_for_many(conn, [order.id for order in orders])" in fix.code
+    assert "_parents = list(orders)" in fix.code
+    assert "rows_by_key = items_for_many(conn, [order.id for order in _parents])" in fix.code
     ast.parse(fix.code)
+
+
+def test_helper_join_uses_the_varying_column_and_resolves_the_finding(tracer, project):
+    tmp_path, engine = project
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE orders AS SELECT DISTINCT order_id AS id FROM items"))
+    helper = HELPER_SOURCE.replace(
+        'text("SELECT id, qty FROM items WHERE order_id = :oid"), {"oid": oid}',
+        'text("SELECT i.id, i.qty, i.order_id FROM items i JOIN orders o '
+        'ON o.id = i.order_id WHERE i.qty = :qty AND i.order_id = :oid"), '
+        '{"oid": oid, "qty": 100}',
+    )
+    path = tmp_path / "rawshop.py"
+    path.write_text(helper + CALLER_SOURCE.replace("from rawhelpers import items_for", ""))
+    before, trace = run_loop(tracer, tmp_path, engine)
+    issue = next(i for i in detect(trace, tmp_path) if i.kind == "n_plus_one")
+    replacement = issue.suggestion
+    assert replacement.confidence == "medium" and replacement.diff is None
+    assert "i.qty = :qty AND i.order_id IN :_ids" in replacement.code
+    helper, separator, caller = replacement.code.partition("_parents = list(orders)\n")
+    assert separator
+    path.write_text(
+        helper
+        + "\ndef load(conn, orders):\n"
+        + textwrap.indent(separator + caller, "    ")
+        + "    return {order.id: rows_by_key.get(order.id, []) for order in _parents}\n"
+    )
+    after, trace = run_loop(tracer, tmp_path, engine)
+    assert after == before
+    assert len(trace.sql_spans()) == 1
+    assert all(i.kind != "n_plus_one" for i in detect(trace, tmp_path))
 
 
 def test_driver_qmark_and_format_placeholders_get_a_diff():
@@ -325,7 +357,8 @@ def test_driver_qmark_and_format_placeholders_get_a_diff():
         ast.parse(new_side(fix.diff))
 
 
-def test_driver_rewrite_runs_the_same_on_sqlite(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separate", [False, True])
+def test_driver_rewrite_runs_the_same_on_sqlite(tmp_path, monkeypatch, separate):
     import sqlite3
 
     if shutil.which("patch") is None:
@@ -337,19 +370,26 @@ def test_driver_rewrite_runs_the_same_on_sqlite(tmp_path, monkeypatch):
         "INSERT INTO items (order_id, qty) VALUES (?, ?)",
         [(i % 7, i) for i in range(1, 61)],
     )
-    orders = [Order(i) for i in range(0, 9)]  # 7 and 8 have no items
+    conn.row_factory = sqlite3.Row
+    source = DRIVER_SOURCE.replace("[tuple(r) for r in rows]", "[r['qty'] for r in rows]")
+    if separate:
+        source = source.replace("rows = cur.execute(", "cur.execute(").replace(
+            ").fetchall()", ")\n        rows = cur.fetchall()"
+        )
+    else:
+        source = source.replace("cur.execute(", "cur.connection.execute(")
 
     def run():
         module = import_module(tmp_path / "driver.py")
-        result = module.load(conn.cursor(), orders)
+        result = module.load(conn.cursor(), (Order(i) for i in range(0, 9)))
         sys.modules.pop("driver", None)
         return {k: sorted(v) for k, v in result.items()}
 
-    (tmp_path / "driver.py").write_text(DRIVER_SOURCE)
+    (tmp_path / "driver.py").write_text(source)
     before = run()
     fix = build_raw_fix(
-        source=DRIVER_SOURCE,
-        tree=ast.parse(DRIVER_SOURCE),
+        source=source,
+        tree=ast.parse(source),
         display="driver.py",
         line=4,
         vendor="sqlite",
@@ -383,6 +423,8 @@ def test_procedure_call_explains_why_it_is_not_batched():
     reason = why_not_batched("EXEC load_items @order_id = ?", "order_id")
     assert reason and "stored procedure" in reason and "table-valued" in reason
     assert why_not_batched("CALL load_items(?)", "order_id") is not None
+    assert why_not_batched("{CALL load_items(?)}", "order_id") == reason
+    assert why_not_batched("SELECT 'top' FROM items WHERE order_id = ?", "order_id") is None
 
 
 def test_per_parent_limit_suggests_a_window_function():
@@ -434,3 +476,39 @@ def test_generated_code_always_parses():
         column="order_id",
     )
     ast.parse(helper.code)
+
+
+def test_named_constants_keep_the_varying_key_and_hoisted_references_are_safe():
+    source = SOURCE.replace(
+        "WHERE order_id = :oid", "WHERE qty > :qty AND order_id = :oid"
+    ).replace('{"oid": order.id}', '{"oid": order.id, "qty": qty}')
+    options = {
+        "display": "rawshop.py",
+        "line": 7,
+        "vendor": "sqlite",
+        "table": "items",
+        "column": "qty",
+    }
+    fix = build_raw_fix(source=source, tree=ast.parse(source), **options)
+    assert fix is not None and fix.diff and "order_id IN" in fix.code
+    source = source.replace(
+        "    for order in orders:\n", "    for order in orders:\n        qty = order.id\n"
+    )
+    options["line"] = 8
+    fix = build_raw_fix(source=source, tree=ast.parse(source), **options)
+    assert fix is not None and fix.diff is None and "vary" in fix.summary
+
+
+def test_driver_requires_manual_review_when_key_is_added_to_projection():
+    source = DRIVER_SOURCE.replace("SELECT id, qty, order_id", "SELECT id, qty")
+    fix = build_raw_fix(
+        source=source,
+        tree=ast.parse(source),
+        display="driver.py",
+        line=4,
+        vendor="sqlite",
+        table="items",
+        column="order_id",
+    )
+    assert fix is not None and fix.diff is None and fix.confidence == "medium"
+    assert "row type" in fix.summary

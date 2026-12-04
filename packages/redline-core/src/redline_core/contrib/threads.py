@@ -17,7 +17,7 @@ trace** of its own: route ``thread:<name>``, method ``TASK``, tag ``parent_trace
 the request's id. The request itself is tagged ``late_thread_work`` with the number of thread
 tasks it started that were still running when it ended. Late jobs are kept when their request
 was kept, stop ``late_thread_job_max_s`` seconds after the request ended, and are off with
-``late_thread_jobs = False``. A job whose thread never returns is never stored.
+``late_thread_jobs = False``. At the deadline a running job is stored as truncated.
 
 Threads are only given the context when started *inside* a recorded request; threads started
 at import time or by Redline itself (names starting with ``redline``) are left alone. A worker
@@ -48,10 +48,37 @@ __all__ = ["instrument_threads", "uninstrument_threads"]
 _originals: dict[str, Any] = {}
 #: True while a pool's ``submit`` runs, so the worker threads it starts keep a clean context.
 _spawning: contextvars.ContextVar[bool] = contextvars.ContextVar("redline_spawning", default=False)
-#: Inside a thread task: the late job traces it started, as ``(request builder, job builder)``.
-_late_jobs: contextvars.ContextVar[list[tuple[TraceBuilder, TraceBuilder]] | None] = (
-    contextvars.ContextVar("redline_late_jobs", default=None)
+#: Inside a thread task: the late job traces it started.
+_late_jobs: contextvars.ContextVar[list[_LateJob] | None] = contextvars.ContextVar(
+    "redline_late_jobs", default=None
 )
+
+
+class _LateJob:
+    def __init__(self, request: TraceBuilder, builder: TraceBuilder, remaining: float) -> None:
+        self.request = request
+        self.builder = builder
+        self.lock = threading.Lock()
+        self.finishing = False
+        self.timer = threading.Timer(remaining, contextvars.Context().run, args=(self.truncate,))
+        self.timer.name = "redline-late-thread-cap"
+        self.timer.daemon = True
+        self.timer.start()
+
+    def truncate(self) -> None:
+        self.finish(truncated=True)
+
+    def finish(self, error: BaseException | None = None, *, truncated: bool = False) -> None:
+        with self.lock:
+            if self.finishing:
+                return
+            self.finishing = True
+        self.timer.cancel()
+        if truncated:
+            self.builder.tag("late_thread_truncated", 1)
+        self.builder.recorder.finish_trace(
+            self.builder, status=500 if error is not None else 200, error=error
+        )
 
 
 def _recording() -> TraceBuilder | None:
@@ -70,14 +97,18 @@ def _count_work(builder: TraceBuilder, delta: int) -> None:
 def _labelled(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     _thread_label.set(threading.current_thread().name)
     request = _trace.get()  # the request this work was started by (may be finished)
-    jobs: list[tuple[TraceBuilder, TraceBuilder]] = []
+    jobs: list[_LateJob] = []
     _late_jobs.set(jobs)
+    error = None
     try:
         return fn(*args, **kwargs)
+    except BaseException as exc:
+        error = exc
+        raise
     finally:
-        for _, job in jobs:
+        for job in jobs:
             try:
-                job.recorder.finish_trace(job, status=200)
+                job.finish(error)
             except Exception:  # late work must never break the thread that runs it
                 pass
         if request is not None:
@@ -97,15 +128,16 @@ def _late_job(request: TraceBuilder) -> TraceBuilder | None:
     task and switched into the context, so later spans of the task land there) or ``None``.
     """
     jobs = _late_jobs.get()
-    if jobs is None:  # not thread work started by a request: nothing to attach to
+    if jobs is None or request.method == "TASK":
         return None
-    for owner, job in jobs:
-        if owner is request:
-            return job
+    for job in jobs:
+        if job.request is request:
+            return None if job.builder.finished else job.builder
     settings = request.recorder.settings
     if not settings.late_thread_jobs or not request.kept:
         return None
-    if time.monotonic() - request.finished_at >= settings.late_thread_job_max_s:
+    remaining = request.finished_at + settings.late_thread_job_max_s - time.monotonic()
+    if remaining <= 0:
         return None
     name = threading.current_thread().name
     job = request.recorder.start_trace(
@@ -115,7 +147,7 @@ def _late_job(request: TraceBuilder) -> TraceBuilder | None:
         tags={"parent_trace_id": request.id},
     )
     job.rolled = True  # kept because its request was kept, not by its own sample-rate dice
-    jobs.append((request, job))
+    jobs.append(_LateJob(request, job, remaining))
     return job
 
 
@@ -136,16 +168,29 @@ def instrument_threads() -> bool:
         token = _spawning.set(True)
         _count_work(request, 1)
         try:
-            return submit(self, _run_in_context, ctx, fn, args, kwargs)
+            future = submit(self, _run_in_context, ctx, fn, args, kwargs)
         except BaseException:
             _count_work(request, -1)
             raise
         finally:
             _spawning.reset(token)
 
+        def count_cancelled(done: concurrent.futures.Future[Any]) -> None:
+            if done.cancelled():
+                _count_work(request, -1)
+
+        future.add_done_callback(count_cancelled)
+        return future
+
     def patched_start(self: Any) -> None:
         request = None
-        if not _spawning.get() and not self.name.startswith("redline"):
+        # AnyIO propagates context per submitted task, so the worker's lifetime does not
+        # belong to the first request that happens to create it.
+        if (
+            not _spawning.get()
+            and not self.name.startswith("redline")
+            and not type(self).__module__.startswith("anyio.")
+        ):
             request = _recording()
         if request is None:
             start(self)

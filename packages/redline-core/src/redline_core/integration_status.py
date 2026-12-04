@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 from types import ModuleType
 from typing import Any
@@ -17,6 +18,7 @@ _INTEGRATIONS = (
     ("anthropic", "anthropic", "redline_core.contrib.anthropic", "_originals"),
     ("openai", "openai", "redline_core.contrib.openai", "_originals"),
     ("pymongo", "pymongo", "redline_core.contrib.pymongo", "_originals"),
+    ("motor", "motor", "redline_core.contrib.pymongo", "_motor_originals"),
     ("kafka", "kafka", "redline_core.contrib.kafka", "_originals"),
     ("pika", "pika", "redline_core.contrib.pika", "_originals"),
     (
@@ -32,7 +34,20 @@ _INTEGRATIONS = (
 #: Integrations that are only ever switched on deliberately. ``threads`` is standard library
 #: (always "installed") and changes how threads behave, so an inactive one is not a warning
 #: and ``auto_instrument`` never turns it on.
-_OPT_IN_ONLY = frozenset({"threads"})
+_OPT_IN_ONLY = frozenset({"motor", "threads"})
+_warned_targets: set[tuple[str, tuple[str, ...]]] = set()
+
+
+def warn_missing_targets(integration: str, missing: list[str]) -> None:
+    """Log each distinct set of missing patch targets once per process."""
+    key = (integration, tuple(missing))
+    if missing and key not in _warned_targets:
+        _warned_targets.add(key)
+        logging.getLogger("redline").warning(
+            "Redline %s instrumentation is partial. Missing targets: %s",
+            integration,
+            ", ".join(missing),
+        )
 
 
 def _installed(module_name: str) -> bool:
@@ -46,7 +61,7 @@ def _is_instrumented(module: ModuleType | None, state_name: str) -> bool:
     if module is None:
         return False
     state: Any = getattr(module, state_name, None)
-    return bool(state) if state_name == "_originals" else state is not None
+    return bool(state) if state_name.endswith("_originals") else state is not None
 
 
 def integration_status() -> list[dict[str, bool | str]]:
@@ -55,7 +70,8 @@ def integration_status() -> list[dict[str, bool | str]]:
     for name, provider, contrib, state in _INTEGRATIONS:
         provider_module = sys.modules.get(provider)
         contrib_module = sys.modules.get(contrib)
-        missing = list(getattr(contrib_module, "_missing", None) or [])
+        missing_attr = "_motor_missing" if name == "motor" else "_missing"
+        missing = list(getattr(contrib_module, missing_attr, None) or [])
         statuses.append(
             {
                 "name": name,

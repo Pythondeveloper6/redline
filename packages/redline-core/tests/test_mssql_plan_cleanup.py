@@ -1,16 +1,14 @@
 """SQL Server plan capture leaves the pooled connection clean: checked with a fake driver.
 
-These tests cover the cleanup contract only (which statements are sent, what is rolled back,
-when a connection is invalidated, how a permission probe with NULL answers is read). They do
-not prove how SQL Server or its driver behaves: that needs a live server, which is still
-pending (see README "Experimental" and docs/database.md).
+These tests cover cleanup on failures that are hard to force on a live server, alongside
+the driver and SQL Server qualification in examples/testing/tests/test_live_mssql_plans.py.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from redline_core.contrib.sqlalchemy import build_executor
+from redline_core.contrib.sqlalchemy import _showplan_statement, build_executor
 from redline_core.database_capabilities import partial_visibility, probe_mssql
 from redline_core.explain import ExplainError
 from redline_core.mssql_actual import collect
@@ -115,6 +113,21 @@ def test_estimated_plan_returns_the_plan_rows_and_restores_the_connection():
     )
     assert estimated(engine)("SELECT 1", None) == plan
     assert engine.log == ["SET SHOWPLAN_XML ON", "SELECT 1", "SET SHOWPLAN_XML OFF", "ROLLBACK"]
+
+
+def test_showplan_substitutes_typed_variables_for_real_binds_only():
+    sql, params = _showplan_statement("SELECT '?' WHERE a = ? AND b = ? -- ?", [1, "x"])
+    assert params == ()
+    assert sql == (
+        "DECLARE @redline_showplan_0 int;\n"
+        "DECLARE @redline_showplan_1 nvarchar(max);\n"
+        "SELECT '?' WHERE a = @redline_showplan_0 AND b = @redline_showplan_1 -- ?"
+    )
+
+
+def test_showplan_reports_missing_positional_bind_values():
+    with pytest.raises(ExplainError, match="requires all positional bind values"):
+        _showplan_statement("SELECT ? + ?", [1])
 
 
 def test_actual_plan_refuses_a_statement_that_is_not_one_select_without_touching_the_connection():

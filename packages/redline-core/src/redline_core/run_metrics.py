@@ -149,7 +149,6 @@ class RunMetricsSampler:
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
         self._guard = threading.Lock()
-        self._last_dropped = self._store_dropped() or 0
         if _gc_callback not in gc.callbacks:
             gc.callbacks.append(_gc_callback)
 
@@ -201,23 +200,30 @@ class RunMetricsSampler:
         self._known[run_id] = (ok, now)
         return ok
 
-    def note_recording(self, run_id: str, step: Any, *, kept: bool, ms: float) -> None:
-        """Count requests that went through this run step's recording budget."""
+    def note_recording(
+        self,
+        run_id: str,
+        step: Any,
+        *,
+        kept: bool,
+        ms: float,
+        budgeted: bool = True,
+        dropped: bool = False,
+    ) -> None:
+        """Count budgeted requests and any trace rejected by the store for this run step."""
         try:
             step_no = int(step)
         except (TypeError, ValueError):
             return
         with self._guard:
             values = self._recording.setdefault(
-                (run_id, step_no), {"rec_seen": 0, "rec_kept": 0, "rec_ms": 0}
+                (run_id, step_no), {"rec_seen": 0, "rec_kept": 0, "rec_dropped": 0, "rec_ms": 0}
             )
-            values["rec_seen"] += 1
+            values["rec_seen"] += int(budgeted)
             values["rec_kept"] += int(kept)
-            values["rec_ms"] += ms
-
-    def _store_dropped(self) -> int | None:
-        value = getattr(self.store, "dropped", None)
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+            values["rec_dropped"] += int(dropped)
+            if budgeted:
+                values["rec_ms"] += ms
 
     def _ensure_thread(self) -> None:
         if os.getpid() != self._pid:  # forked: the thread did not come along
@@ -263,13 +269,6 @@ class RunMetricsSampler:
             if rss is not None:
                 sample["rss_mb"] = round(rss, 2)
             sample.update(_pool_numbers())
-            drop_delta = 0
-            if (dropped := self._store_dropped()) is not None:
-                drop_delta = max(0, dropped - self._last_dropped)
-                self._last_dropped = dropped
-            # The store exposes only a process-wide drop count.
-            if drop_delta and len(active) == 1 and len(recording) == 1:
-                next(iter(recording.values()))["rec_dropped"] = float(drop_delta)
             last_wall, last_cpu = wall, cpu
             for run_id, (step, _, capacity) in active.items():
                 values = dict(sample)
@@ -432,8 +431,17 @@ def _avg(step: Mapping[str, Any], name: str) -> float | None:
 
 
 def _max(step: Mapping[str, Any], name: str) -> float | None:
-    m = step["metrics"].get(name)
+    m = (step.get("metrics") or {}).get(name)
     return m["max"] if m else None
+
+
+def worker_saturation(step: Mapping[str, Any]) -> tuple[float, Sequence[float], int] | None:
+    """Server capacity, its matching per-second in-flight peaks, and seconds at capacity."""
+    capacity = step.get("worker_capacity", _max(step, "server_concurrency"))
+    busy = step.get("inflight_by_second") or []
+    if capacity and busy:
+        return capacity, busy, sum(value >= capacity for value in busy)
+    return None
 
 
 def limiting_resource(
@@ -476,10 +484,8 @@ def limiting_resource(
             f"connection pool exhausted ({checked:.0f}/{capacity:.0f} checked out), "
             f"wait time {wait / base:.0f}x the first step",
         )  # fmt: skip
-    capacity_now = _max(target, "server_concurrency")
-    busy = target.get("inflight_by_second") or []
-    if capacity_now and busy:
-        at_capacity = sum(1 for v in busy if v >= capacity_now)
+    if measured := worker_saturation(target):
+        capacity_now, busy, at_capacity = measured
         if at_capacity * 2 >= len(busy):
             peak = max(busy)
             return _verdict(
@@ -521,7 +527,7 @@ def limiting_resource(
 def _not_measured(step: Mapping[str, Any], first: Mapping[str, Any]) -> list[str]:
     """The limits this step could not judge for lack of samples (workers, queue, database)."""
     missing = []
-    if not (_max(step, "server_concurrency") and step.get("inflight_by_second")):
+    if not worker_saturation(step):
         missing.append("workers")
     if any(_avg(s, "queue_ms_avg") is None for s in (first, step)):
         missing.append("queue")

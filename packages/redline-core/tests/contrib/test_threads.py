@@ -252,6 +252,108 @@ def test_late_job_is_capped(late_store):
     assert len(_jobs(late_store, "thread:late-2")) == 1
 
 
+def test_running_job_is_stored_at_the_cap(late_store, monkeypatch):
+    from redline_core import run_metrics
+
+    rec = _late_recorder(late_store, late_thread_job_max_s=0.3)
+    gate, first, stored, release = (threading.Event() for _ in range(4))
+    original = late_store.save
+
+    def save(trace, *args, **kwargs):
+        result = original(trace, *args, **kwargs)
+        if trace.method == "TASK":
+            stored.set()
+        return result
+
+    monkeypatch.setattr(late_store, "save", save)
+    initial = run_metrics._take_inflight()[0]
+
+    def late():
+        gate.wait(5)
+        _work("before-cap")
+        first.set()
+        release.wait(5)
+        _work("after-cap")
+
+    assert instrument_threads()
+    with rec.recording(method="GET", path="/orders"):
+        thread = threading.Thread(target=late, name="capped")
+        thread.start()
+    try:
+        gate.set()
+        assert first.wait(5)
+        assert stored.wait(2)
+        assert thread.is_alive()
+        assert run_metrics._take_inflight()[0] == initial
+    finally:
+        release.set()
+        thread.join(5)
+
+    (job,) = _jobs(late_store, "thread:capped")
+    assert job["tags"]["late_thread_truncated"] == "1"
+    assert [s.name for s in late_store.get(job["id"]).spans] == ["before-cap"]
+
+
+def test_cancelled_future_is_not_counted_as_late_work(late_store):
+    rec = _late_recorder(late_store)
+    release = threading.Event()
+    assert instrument_threads()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(release.wait, 5)
+        try:
+            with rec.recording(method="GET", path="/orders"):
+                queued = pool.submit(_work, "cancelled")
+                assert queued.cancel()
+            assert "late_thread_work" not in rec.last_trace.tags
+        finally:
+            release.set()
+
+
+def test_anyio_worker_lifetime_is_not_counted_as_thread_work(late_store):
+    anyio = pytest.importorskip("anyio")
+    rec = _late_recorder(late_store)
+    assert instrument_threads()
+
+    async def main():
+        with rec.recording(method="GET", path="/orders"):
+            await anyio.to_thread.run_sync(_work, "from-anyio")
+        assert "late_thread_work" not in rec.last_trace.tags
+        (work,) = rec.last_trace.spans
+        assert work.name == "from-anyio"
+        assert work.data["thread"]
+
+    asyncio.run(main())
+
+
+def test_real_sql_after_response_starts_a_late_job(late_store):
+    import sqlite3
+    from contextlib import closing
+
+    from redline_core.contrib.dbapi import instrument_dbapi, uninstrument_dbapi
+
+    rec = _late_recorder(late_store)
+    gate = threading.Event()
+
+    def query():
+        gate.wait(5)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("SELECT 1").fetchone()
+
+    assert instrument_dbapi(sqlite3)
+    assert instrument_threads()
+    try:
+        with rec.recording(method="GET", path="/orders"):
+            thread = threading.Thread(target=query, name="sql-after-response")
+            thread.start()
+        gate.set()
+        thread.join(5)
+    finally:
+        uninstrument_dbapi(sqlite3)
+
+    (job,) = _jobs(late_store, "thread:sql-after-response")
+    assert [s.kind for s in late_store.get(job["id"]).spans] == ["sql"]
+
+
 def test_late_jobs_can_be_switched_off(late_store):
     rec = _late_recorder(late_store, late_thread_jobs=False)
     _request_that_starts_late_work(rec)

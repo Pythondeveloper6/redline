@@ -354,6 +354,18 @@ def test_resources_merge_across_sinks():
     assert report["steps"][0]["metrics"]["cpu_pct"] == {"avg": 75.0, "max": 99.0}
 
 
+def test_merged_worker_verdict_uses_inflight_and_capacity_from_the_same_app():
+    from redline_core.load.merge import merge_resource_steps
+
+    idle = rm.aggregate([sample(1, inflight_max=1, server_concurrency=8)])
+    busy = rm.aggregate([sample(1, inflight_max=2, server_concurrency=2)])
+    for applications in ([idle, busy], [busy, idle]):
+        merged = merge_resource_steps(applications)
+        verdict = rm.limiting_resource(merged, 1)
+        assert verdict["resource"] == "workers"
+        assert "2 of 2 busy" in verdict["detail"]
+
+
 def test_summary_reports_kept_dropped_and_recorder_cost():
     samples = [
         sample(1, rec_seen=50, rec_kept=50, rec_dropped=0, rec_ms=25.0),
@@ -604,3 +616,42 @@ def test_recorder_metrics_stay_with_the_run_and_step(store):
     ]
     assert second[0]["recording"]["seen"] == 1
     assert second[0]["recording"]["ms_per_request"] == 3
+
+
+def test_queue_rejections_are_attributed_to_their_run_and_step(store, monkeypatch):
+    from queue import Full
+
+    class QueueWithOneFullStep:
+        def put_nowait(self, trace):
+            if trace.tags.get("step") == "2":
+                raise Full
+
+    for run_id in ("first", "second"):
+        store.save_run(Run(id=run_id, name="x", status="running"))
+    sampler = rm.RunMetricsSampler(store, interval=0.05)
+    monkeypatch.setattr(rm, "sampler_for", lambda _: sampler)
+    monkeypatch.setattr(store, "background", True)
+    monkeypatch.setattr(store, "_ensure_writer", QueueWithOneFullStep)
+    recorder = Recorder(Settings(sample_rate=0.0, run_sample_max_per_s=0), store)
+    for run_id, step in (("first", 1), ("first", 2), ("second", 1)):
+        with recorder.recording(
+            method="GET", path="/", headers={"X-Redline-Run": f"{run_id};step={step}"}
+        ):
+            pass
+    deadline = time.monotonic() + 3
+    measured = {}
+    while time.monotonic() < deadline:
+        measured = {
+            (run_id, step["step"]): step["recording"]
+            for run_id in ("first", "second")
+            for step in rm.aggregate(store.run_metric_samples(run_id))
+            if "recording" in step
+        }
+        if len(measured) == 3:
+            break
+        time.sleep(0.01)
+    assert {key: (v["kept"], v["dropped"]) for key, v in measured.items()} == {
+        ("first", 1): (1, 0),
+        ("first", 2): (0, 1),
+        ("second", 1): (1, 0),
+    }

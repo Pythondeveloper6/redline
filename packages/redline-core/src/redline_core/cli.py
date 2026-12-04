@@ -218,6 +218,12 @@ def _configure_load(p: argparse.ArgumentParser) -> None:
         help="send one tagged GET before the run and warn when the application does not "
         "record it (on by default with --store-url or --register-url)",
     )
+    p.add_argument(
+        "--probe-url",
+        action="append",
+        metavar="URL",
+        help="probe this application base URL directly (one per --register-url, in order)",
+    )
     p.add_argument("--no-probe", action="store_true", help="skip the recording probe")
     p.add_argument(
         "--require-recording",
@@ -473,32 +479,47 @@ def _make_probe(
     finders = [s for s in sinks if hasattr(s, "has_run_trace")]
     if not finders:
         return None
-    from .load.probe import ProbeFailed, run_probe
+    from .load.probe import ProbeFailed, run_probe_result
 
-    group = MultiSink(finders)  # every registered application must have recorded the run
+    urls = getattr(args, "probe_url", None)
+    targets = (
+        [
+            (scenario.replace(base_url=url), MultiSink([finder]))
+            for url, finder in zip(urls, finders, strict=True)
+        ]
+        if urls
+        else [(scenario, MultiSink(finders))]
+    )
 
     def probe() -> None:
-        try:
-            sent = run_probe(
-                scenario, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0
-            )
-        except ProbeFailed as exc:
-            missing = group.missing_applications(run_id) if len(finders) > 1 else []
-            detail = f" Not recording this run: {', '.join(missing)}." if missing else ""
-            if args.require_recording:
-                raise ProbeFailed(f"{exc}{detail}") from exc
-            err.write(
-                f"warning: {exc}{detail}\nthe run continues; its bottleneck table may be empty\n"
-            )
-            return
-        if not sent:
-            message = (
-                "the recording probe was skipped: the scenario has no GET request and no flow "
-                "whose first step is a GET without extracted values"
-            )
+        failures = []
+        for target, group in targets:
+            try:
+                result = run_probe_result(
+                    target, run_id, group.has_run_trace, timeout_s=args.probe_timeout or 5.0
+                )
+            except ProbeFailed as exc:
+                missing = group.missing_applications(run_id) if urls or len(finders) > 1 else []
+                detail = f" Not recording this run: {', '.join(missing)}." if missing else ""
+                failures.append(f"{exc}{detail}")
+                continue
+            if not result.recorded:
+                message = f"the recording probe was skipped: {result.skipped_reason}"
+                if args.require_recording:
+                    raise ProbeFailed(message)
+                err.write(f"note: {message}\n")
+                return
+            if not getattr(args, "quiet", False):
+                offset = result.clock_offset_ms
+                detail = f", clock offset approx. {offset:+.0f} ms" if offset is not None else ""
+                err.write(f"recording probe: HTTP {result.status}, trace recorded{detail}\n")
+        if failures:
+            message = "\n".join(failures)
             if args.require_recording:
                 raise ProbeFailed(message)
-            err.write(f"note: {message}\n")
+            err.write(
+                f"warning: {message}\nthe run continues; its bottleneck table may be incomplete\n"
+            )
 
     return probe
 
@@ -670,6 +691,12 @@ def _cmd_load(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             raise ScenarioError("is required (in the scenario or via --base-url)", "base_url")
         if args.ui_url:
             scenario = scenario.replace(ui_url=validate_ui_url(args.ui_url, "--ui-url"))
+        if args.probe_url:
+            if args.no_probe or len(args.probe_url) != len(args.register_url or []):
+                raise ScenarioError(
+                    "needs one URL per --register-url and an enabled probe", "--probe-url"
+                )
+            args.probe_url = [validate_base_url(url, "--probe-url") for url in args.probe_url]
         profile = _cli_profile(args, scenario)
         store_target = _run_store_target(args, err)
     except ScenarioError as exc:

@@ -5,7 +5,7 @@ export interface Callsite { file: string; line: number; function: string; code: 
 export interface Span {
   id: string; parent_id: string | null; kind: SpanKind; name: string
   start_ms: number; duration_ms: number; callsite: Callsite | null
-  data: Record<string, any>
+  data: Record<string, any> & { thread?: string }
 }
 export interface Suggestion {
   summary: string; code: string | null; diff: string | null

@@ -1435,6 +1435,13 @@
         },
         {
           "name": [
+            "--probe-url"
+          ],
+          "required": false,
+          "help": "probe this application base URL directly (one per --register-url, in order)"
+        },
+        {
+          "name": [
             "--no-probe"
           ],
           "required": false,

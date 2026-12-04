@@ -455,6 +455,29 @@ def test_short_lifetime_does_not_spin_the_refresh_loop():
     assert manager.due_in() >= 0.9  # at most one refresh a second, never a busy loop
 
 
+def test_token_lifetime_does_not_include_time_spent_fetching_it(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from redline_core.load import variation
+
+    now = 10.0
+    monkeypatch.setattr(variation, "time", SimpleNamespace(monotonic=lambda: now))
+    manager = variation.TokenManager(
+        variation.AuthSpec(provider="request", ttl_s=1.5, refresh_before_s=0.5)
+    )
+
+    async def fetch(_identity):
+        nonlocal now
+        now += 0.25
+        return "test-token"
+
+    monkeypatch.setattr(manager, "_call_request", fetch)
+    asyncio.run(manager.refresh())
+    assert manager.expires_at == 11.5
+    assert manager.due_in() == 0.75
+
+
 def test_identity_header_cannot_shadow_the_auth_header():
     with pytest.raises(ScenarioError, match="Authorization"):
         parse_scenario(

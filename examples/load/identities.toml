@@ -1,0 +1,30 @@
+# Per-identity login: every identity logs in once, gets its own token, and the
+# token is refreshed before it expires. The login endpoint is a placeholder; point
+# base_url at an app that has a POST /login route (or change the path).
+name = "per-identity login"
+description = "Three invented users, one token each: fetched on first use, refreshed before expiry."
+base_url = "http://127.0.0.1:8011"
+timeout_s = 10
+identity_mode = "round_robin"
+identities_file = "users.csv"     # columns: name, username, password (the last two are fields)
+
+[auth]
+provider = "request"
+per_identity = true
+# {identity:username} and {identity:password} come from the CSV row of each identity.
+request = { method = "POST", path = "/login", json = { username = "{identity:username}", password = "{identity:password}" } }
+extract = "access_token"          # dotted JSON path of the token in the login response
+expires_extract = "expires_in"    # lifetime in seconds (a JWT exp claim also works)
+refresh_before_s = 30
+max_concurrent_refresh = 4        # token requests in flight at once
+fail_on_401_ratio = 0.5           # stop when half the responses are 401 for three seconds
+
+[[requests]]
+name = "my orders"
+path = "/orders"
+weight = 1
+
+[profile]
+mode = "constant"
+rps = 10
+duration_s = "20s"

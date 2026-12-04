@@ -25,10 +25,17 @@ The button is disabled when the query is not explainable (see below).
 | PostgreSQL | `EXPLAIN (FORMAT JSON) <sql>` | `ANALYZE` adds `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
 | MySQL, MariaDB | `EXPLAIN FORMAT=JSON <sql>` | `ANALYZE` is **not supported** (`analyze_unsupported`, 400) |
 | SQLite | `EXPLAIN QUERY PLAN <sql>` | no `ANALYZE` form; the flag is ignored |
+| SQL Server via SQLAlchemy and ODBC | `SET SHOWPLAN_XML ON` for estimated plans | `ANALYZE` uses `SET STATISTICS XML ON`; requires the corresponding permissions and Redline settings |
 | anything else | none | `unsupported_vendor` (400) |
 
 Vendor names come from the adapter: Django's `connection.vendor`, SQLAlchemy's
 `dialect.name` (with `mariadb` mapped to `mysql`).
+
+On SQL Server, estimated plans require `SHOWPLAN` on referenced databases. A configured
+plan login can supply that permission separately from the application's login. Missing
+catalog or index-usage permissions limit the evidence available to the index advisor
+and lower its confidence. The integration suite checks those cases and verifies that
+a pooled connection returns no XML on its next ordinary query.
 
 ## What can be explained
 
@@ -226,7 +233,7 @@ Columns used in different `OR` branches get an index each, not one compound inde
 | `not_explainable` | 400 | The span is not a single read-only `SELECT` |
 | `analyze_disabled` | 403 | `analyze` was requested but `explain_analyze` is off |
 | `analyze_unsupported` | 400 | `ANALYZE` on MySQL |
-| `unsupported_vendor` | 400 | The database is not PostgreSQL, MySQL or SQLite |
+| `unsupported_vendor` | 400 | The adapter does not support EXPLAIN for this database |
 | `trace_not_found`, `span_not_found` | 404 | The trace was pruned, or the id is wrong |
 | `explain_unavailable` | 501 | No connection or engine for that `db_alias` (a router-only alias, or an engine that was not passed to `install()`) |
 | `explain_failed` | 422 | The database rejected the statement. The message carries the driver's error, e.g. a table dropped since, or a type that cannot be bound from the recorded parameter |

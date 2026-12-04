@@ -123,10 +123,11 @@ Limits:
   `thread:<name>` and the tag `parent_trace_id` set to the request's id. The request is tagged
   `late_thread_work` with the number of thread tasks still running when it ended, so the
   request page shows a "Work continued after the response" notice that links to the job
-  traces tagged with the request's id (or says that none was recorded). Late jobs are kept when their request was kept,
-  stop `late_thread_job_max_s` (300 s) after the request ended, and are off with
-  `late_thread_jobs = False`. A thread that never returns never produces a stored job. Wait
-  for the futures before returning if you want the work in the request's own trace.
+  traces tagged with the request's id. Redline keeps these jobs when it kept the request.
+  At `late_thread_job_max_s` (300 s) after the response, Redline stores any active job with
+  `late_thread_truncated=1`. Set `late_thread_jobs = false` to disable this. Cancelled
+  futures are excluded from the count. Wait for the futures before returning to keep their
+  work in the request's trace.
 
 The timeline groups the spans of a request into one **lane per thread** when work ran on more
 than one thread, the main thread first. A late job is not drawn in the request's timeline; it

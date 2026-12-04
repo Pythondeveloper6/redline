@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json as jsonlib
+import logging
 import os
 import random
 import signal
@@ -42,12 +43,11 @@ from .flows import (
     EmptyError,
     ExtractError,
     check_expect,
-    render_vars,
-    render_vars_value,
     run_extract,
 )
 from .profile import arrival_offsets
-from .scenario import DEFAULT_MAX_SESSIONS, render_path
+from .request_builder import build_request, replace_header
+from .scenario import DEFAULT_MAX_SESSIONS
 from .variation import (
     AuthError,
     DataFeed,
@@ -58,8 +58,6 @@ from .variation import (
     identity_tag,
     load_identities,
     parse_auth,
-    render_data,
-    render_value,
 )
 
 __all__ = ["worker_main"]
@@ -237,6 +235,7 @@ class _FlowAcc:
         self.errors = 0
         self.breakdown: Counter[str] = Counter()
         self.hist = Histogram()
+        self.active_hist = Histogram()
         self.steps = [_StepAcc() for _ in range(steps)]
 
     def to_msg(self) -> dict[str, Any]:
@@ -245,6 +244,7 @@ class _FlowAcc:
             "errors": self.errors,
             "breakdown": dict(self.breakdown),
             "hist": self.hist.to_bytes() if self.hist.count else b"",
+            "active_hist": self.active_hist.to_bytes() if self.active_hist.count else b"",
             "steps": [
                 {
                     "count": s.count,
@@ -458,7 +458,7 @@ class _Worker:
         conns = int(cfg["connections"])
         limits = httpx.Limits(max_connections=conns, max_keepalive_connections=conns)
         timeout = httpx.Timeout(float(cfg["timeout_s"]))
-        self.sem = asyncio.Semaphore(conns)
+        self.sem = asyncio.Semaphore(min(conns, int(cfg["max_inflight"])))
         async with self._new_client(
             base_url=cfg["base_url"],
             limits=limits,
@@ -473,6 +473,10 @@ class _Worker:
                     await self.tokens.refresh()
                 except Exception as exc:
                     raise RuntimeError(f"could not get an auth token: {exc}") from None
+                if self.tokens.expires_at is None:
+                    logging.getLogger(__name__).warning(
+                        "token lifetime unknown; it will not be refreshed"
+                    )
             self.q.put({"type": "ready", "worker": self.k, "pid": os.getpid()})
             loop = asyncio.get_running_loop()
             while not go.is_set():
@@ -514,9 +518,7 @@ class _Worker:
                     if self.pool is not None:
                         await self.pool.refresh_due()
                     elif self.tokens is not None:
-                        wait = self.tokens.due_in()
-                        if wait is not None and wait <= 0:
-                            await self.tokens.refresh()
+                        await self.tokens.refresh_if_due()
                     break
                 except Exception as exc:
                     if attempt == 2:
@@ -538,7 +540,7 @@ class _Worker:
             done = self.completed - last_done
             rejected = self.rejected - last_rejected
             last_done, last_rejected = self.completed, self.rejected
-            bad = bad + 1 if done >= 10 and rejected > spec.fail_on_401_ratio * done else 0
+            bad = bad + 1 if done and rejected > spec.fail_on_401_ratio * done else 0
             if bad >= 3:
                 self.auth_error = (
                     "credentials rejected (HTTP 401): most responses were refused; check the "
@@ -558,7 +560,10 @@ class _Worker:
                 )
             except asyncio.TimeoutError:
                 raise AuthError("the identity's token was not ready in time") from None
-        return self.tokens.header() if self.tokens is not None else None
+        if self.tokens is not None:
+            await self.tokens.refresh_if_expired()
+            return self.tokens.header()
+        return None
 
     async def _schedule(self) -> None:
         if self.cfg.get("user_steps"):  # a users run: the users are the input, not a rate
@@ -618,7 +623,8 @@ class _Worker:
         session after another until the stage ends, so a slow server or long think time never
         opens more or fewer users. A stage ends when its users have finished their sessions."""
         n = self.n
-        for index, users, start_s, duration_s in self.cfg["user_steps"]:
+        stages = self.cfg["user_steps"]
+        for offset, (index, users, start_s, duration_s) in enumerate(stages):
             if self.stopping:
                 break
             step_t0 = self.t0 + start_s
@@ -632,7 +638,10 @@ class _Worker:
                     "raise max_sessions or the number of workers"
                 )
             end = step_t0 + duration_s
-            loops = [asyncio.create_task(self._user_loop(index, end)) for _ in range(share)]
+            session_end = end if offset < len(stages) - 1 else None
+            loops = [
+                asyncio.create_task(self._user_loop(index, end, session_end)) for _ in range(share)
+            ]
             await self._sleep_until(end)
             now = time.perf_counter()
             partial = self.stopping and now < end - 1e-3
@@ -641,7 +650,7 @@ class _Worker:
             await asyncio.gather(*loops, return_exceptions=True)  # sessions in progress finish
             self._maybe_done(index)
 
-    async def _user_loop(self, index: int, end: float) -> None:
+    async def _user_loop(self, index: int, end: float, session_end: float | None) -> None:
         """One virtual user: a session after another until ``end`` (a stop ends it sooner)."""
         while not self.stopping:
             now = time.perf_counter()
@@ -660,7 +669,7 @@ class _Worker:
                 self.sessions += 1
             acc.arrivals += 1
             self.inflight_by_step[index] += 1
-            await self._one(now, index, item)
+            await self._one(now, index, item, session_end)
 
     async def _drain(self, grace_s: float) -> None:
         if self.tasks:
@@ -705,41 +714,27 @@ class _Worker:
         ``extract`` or ``empty``)."""
         sent_at: float | None = None
         try:
-            lookup, variables = ctx.lookup, ctx.variables
-            headers = dict(ctx.headers)
-            headers.update(
-                {
-                    k: render_vars(render_data(v, lookup), variables)
-                    for k, v in req.get("headers", {}).items()
-                }
+            method, path, headers, content = build_request(
+                req, ctx.headers, ctx.lookup, ctx.variables, self.rng
             )
-            pair = await self._auth_header(ctx)  # last: it wins over an identity's headers
-            if pair:
-                headers[pair[0]] = pair[1]
-            headers["X-Redline-Run"] = ctx.run_value + self.recording_part + flow_tag
+            replace_header(headers, "X-Redline-Run", ctx.run_value + self.recording_part + flow_tag)
             if ctx.jar:
-                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in ctx.jar.items())
-            kwargs: dict[str, Any] = {"headers": headers}
-            if req.get("has_json"):
-                body = render_vars_value(render_value(req["json"], lookup), variables)
-                kwargs["content"] = jsonlib.dumps(body).encode()
-                headers.setdefault("Content-Type", "application/json")
-            elif req.get("body") is not None:
-                kwargs["content"] = render_vars(
-                    render_data(req["body"], lookup), variables
-                ).encode()
-            path = render_path(req["path"], self.rng, lookup, variables)
+                replace_header(headers, "Cookie", "; ".join(f"{k}={v}" for k, v in ctx.jar.items()))
+            kwargs = {"headers": headers, "content": content}
             kind = req.get("type") or "http"
+            if kind in {"websocket", "stream"}:
+                if pair := await self._auth_header(ctx):
+                    replace_header(headers, *pair)
             if kind == "websocket":
                 return await self._websocket(req, ctx, headers, path)
             if kind == "stream":
                 return await self._stream(req, ctx, path, kwargs)
             async with self.sem:
+                if pair := await self._auth_header(ctx):
+                    replace_header(headers, *pair)
                 self._stamp_send(headers)
                 sent_at = time.perf_counter()
-                async with (ctx.client or self.client).stream(
-                    req["method"], path, **kwargs
-                ) as response:
+                async with (ctx.client or self.client).stream(method, path, **kwargs) as response:
                     first_byte = time.perf_counter()
                     await response.aread()
                 end = time.perf_counter()
@@ -755,13 +750,8 @@ class _Worker:
             return type(exc).__name__, sent_at
         if self.cookies == "per_user":
             _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
-        status = response.status_code
-        expect = req.get("expect_status")
-        self.completed += 1
-        if status == 401 and not (expect and 401 in expect):
-            self.rejected += 1
-        if not (status in expect if expect else status < 400):
-            return str(status), sent_at
+        if self._unexpected_status(req, response.status_code):
+            return str(response.status_code), sent_at
         rules = req.get("expect") or ()
         if rules and check_expect(rules, response.headers, response.content) is not None:
             return "assertion", sent_at
@@ -778,6 +768,14 @@ class _Worker:
             except ExtractError:
                 return "extract", sent_at
         return None, sent_at
+
+    def _unexpected_status(self, req: dict[str, Any], status: int) -> bool:
+        expect = req.get("expect_status")
+        unexpected = status not in expect if expect else status >= 400
+        self.completed += 1
+        if unexpected and status == 401:
+            self.rejected += 1
+        return unexpected
 
     async def _stream(
         self, req: dict[str, Any], ctx: _Ctx, path: str, kwargs: dict[str, Any]
@@ -797,12 +795,13 @@ class _Worker:
         first = end = sent_at
         try:
             self._stamp_send(kwargs["headers"])
-            async with self.client.stream(req["method"], path, **kwargs) as response:
+            async with (ctx.client or self.client).stream(
+                req["method"], path, **kwargs
+            ) as response:
                 first = time.perf_counter()
                 if self.cookies == "per_user":
                     _absorb_set_cookies(ctx.jar, response.headers.get_list("set-cookie"))
-                expect = req.get("expect_status")
-                if not (response.status_code in expect if expect else response.status_code < 400):
+                if self._unexpected_status(req, response.status_code):
                     return str(response.status_code), sent_at
                 sse = "text/event-stream" in response.headers.get("content-type", "")
 
@@ -901,7 +900,13 @@ class _Worker:
         ctx.observed_end = connected
         return None, sent_at
 
-    async def _one(self, scheduled: float, step: int, item: tuple[str, dict[str, Any]]) -> None:
+    async def _one(
+        self,
+        scheduled: float,
+        step: int,
+        item: tuple[str, dict[str, Any]],
+        session_end: float | None = None,
+    ) -> None:
         kind, spec = item
         sent_at: float | None = None
         failure: str | None = None
@@ -911,7 +916,7 @@ class _Worker:
             if kind == "req":
                 failure, sent_at = await self._send(spec, ctx)
             else:
-                failure, sent_at = await self._flow(scheduled, spec, ctx)
+                failure, sent_at = await self._flow(scheduled, spec, ctx, session_end)
         except asyncio.CancelledError:
             failure = "Cancelled"
             raise
@@ -940,7 +945,11 @@ class _Worker:
             self._maybe_done(step)
 
     async def _flow(
-        self, scheduled: float, flow: dict[str, Any], ctx: _Ctx
+        self,
+        scheduled: float,
+        flow: dict[str, Any],
+        ctx: _Ctx,
+        session_end: float | None = None,
     ) -> tuple[str | None, float | None]:
         """Run a flow's steps in order; the first failure ends it and counts once.
 
@@ -951,6 +960,7 @@ class _Worker:
 
         name, n_steps = flow["name"], len(flow["steps"])
         think = flow.get("think_s")
+        waited = 0.0
         first_sent: float | None = None
         failure: str | None = None
         own: Any = None
@@ -967,10 +977,17 @@ class _Worker:
                     headers={"User-Agent": "redline-load"},
                 )
             for index, req in enumerate(flow["steps"]):
+                origin = scheduled if index == 0 else time.perf_counter()
                 if index and think:
-                    await self._think(self.rng.uniform(think[0], think[1]))
+                    pause = self.rng.uniform(think[0], think[1])
+                    until = origin + pause
+                    await self._think(min(until, session_end) if session_end is not None else until)
+                    waited += time.perf_counter() - origin
+                    origin = until
                     if self.stopping:
                         break  # a stop during a pause: the remaining steps are not sent
+                if index and session_end is not None and time.perf_counter() >= session_end:
+                    return failure, first_sent  # the next stage should not wait for a user's pause
                 tag = f";flow={identity_tag(flow['name'])};fstep={index + 1}"
                 started = time.perf_counter()
                 ctx.observed_end = None
@@ -978,7 +995,6 @@ class _Worker:
                 ended = ctx.observed_end if ctx.observed_end is not None else time.perf_counter()
                 # a request's latency runs from its own start (the first step from the
                 # arrival's schedule), never through think time
-                origin = scheduled if index == 0 else started
                 self._count_flow_request(ctx.step, origin, ended, sent_at, failure)
                 if first_sent is None:
                     first_sent = sent_at
@@ -986,7 +1002,8 @@ class _Worker:
                 stats = self._flow_acc(name, n_steps)
                 step_stats = stats.steps[index]
                 step_stats.count += 1
-                step_stats.hist.record((time.perf_counter() - started) * 1000.0)
+                if sent_at is not None:
+                    step_stats.hist.record((ended - started) * 1000.0)
                 if failure is not None:
                     step_stats.errors += 1
                     stats.breakdown[failure] += 1
@@ -997,7 +1014,9 @@ class _Worker:
                 await own.aclose()
         stats = self._flow_acc(name, n_steps)
         stats.count += 1
-        stats.hist.record((time.perf_counter() - scheduled) * 1000.0)
+        elapsed = time.perf_counter() - scheduled
+        stats.hist.record(elapsed * 1000.0)
+        stats.active_hist.record(max(0.0, elapsed - waited) * 1000.0)
         if failure is not None:
             stats.errors += 1
         return failure, first_sent
@@ -1022,9 +1041,8 @@ class _Worker:
             acc.errors += 1
             acc.breakdown[failure] += 1
 
-    async def _think(self, seconds: float) -> None:
+    async def _think(self, deadline: float) -> None:
         """Sleep like a user between steps; a stop cuts it short."""
-        deadline = time.perf_counter() + seconds
         while not self.stopping:
             left = deadline - time.perf_counter()
             if left <= 0:

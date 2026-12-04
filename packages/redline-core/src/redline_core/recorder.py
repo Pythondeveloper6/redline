@@ -143,8 +143,7 @@ class OverflowGroup:
 
 def current() -> TraceBuilder | None:
     """The trace being recorded in this context, or ``None``."""
-    builder = _trace.get()
-    return None if builder is None or builder.finished else builder
+    return _live_builder()
 
 
 #: Why the hook takes the builder and not the span: it is asked where a span goes before the
@@ -226,6 +225,7 @@ class TraceBuilder:
         "started_at",
         "t0",
         "tags",
+        "thread_id",
         "thread_work",
         "view",
     )
@@ -287,6 +287,7 @@ class TraceBuilder:
         #: ``time.monotonic()`` when the request finished, and whether the store keeps it
         self.finished_at = 0.0
         self.kept = False
+        self.thread_id = threading.get_ident()
         #: thread or pool work started by this request and not yet done (see contrib.threads)
         self.thread_work = 0
         self.spans: list[Span] = []
@@ -402,6 +403,8 @@ class TraceBuilder:
         counters so query totals and N+1 detection stay exact.
         """
         label = _thread_label.get()
+        if label is None and threading.get_ident() != self.thread_id:
+            label = threading.current_thread().name
         if label is not None and "thread" not in span.data:
             span.data["thread"] = label
         estimate = (
@@ -410,6 +413,8 @@ class TraceBuilder:
             + 2048
         )
         with self._lock:
+            if self.finished:
+                return
             within_bytes = self.retained_bytes + estimate <= self.recorder.settings.max_trace_bytes
             if span.kind == "sql":
                 self.query_count += 1
@@ -566,10 +571,11 @@ class Recorder:
                 builder.profiler = prof
             except Exception as exc:  # missing extra, or another profiler running
                 builder.tags["profile_error"] = type(exc).__name__
-        from .run_metrics import request_started
+        if builder.method != "TASK":
+            from .run_metrics import request_started
 
-        request_started()  # holds a server worker until finish_trace
-        builder.counted = True
+            request_started()  # holds a server worker until finish_trace
+            builder.counted = True
         return builder
 
     def _run_is_known(self, run_id: str) -> bool:
@@ -628,7 +634,7 @@ class Recorder:
             request_finished()
         started = time.perf_counter()
         try:
-            trace = self._finish_trace(
+            trace, dropped = self._finish_trace(
                 builder,
                 status=status,
                 headers=headers,
@@ -676,10 +682,10 @@ class Recorder:
                     except Exception:
                         _capture_failure("Redline failed to enqueue failure metadata")
             return trace
-        self._note_recording(trace, (time.perf_counter() - started) * 1000.0)
+        self._note_recording(trace, (time.perf_counter() - started) * 1000.0, dropped=dropped)
         return trace
 
-    def _note_recording(self, trace: Trace, ms: float) -> None:
+    def _note_recording(self, trace: Trace, ms: float, *, dropped: bool) -> None:
         """Count one tagged request of a known run and what the recorder spent on it.
 
         Only requests that went through the run budget are *seen* (their reason is absent or
@@ -691,7 +697,8 @@ class Recorder:
         if not self.settings.run_metrics or not self._run_is_known(trace.tags["run_id"]):
             return
         reason = trace.tags.get("sampled_by")
-        if reason not in (None, "run"):
+        budgeted = reason in (None, "run")
+        if not budgeted and not dropped:
             return
         try:
             from .run_metrics import sampler_for
@@ -699,7 +706,12 @@ class Recorder:
             sampler = sampler_for(self.store)
             if sampler is not None:
                 sampler.note_recording(
-                    trace.tags["run_id"], trace.tags.get("step"), kept=reason == "run", ms=ms
+                    trace.tags["run_id"],
+                    trace.tags.get("step"),
+                    budgeted=budgeted,
+                    kept=reason == "run" and not dropped,
+                    dropped=dropped,
+                    ms=ms,
                 )
         except Exception:  # metrics cannot fail the recorded request
             pass
@@ -717,7 +729,7 @@ class Recorder:
         error: BaseException | Mapping[str, Any] | None = None,
         path_params: Mapping[str, Any] | None = None,
         request_object: Any = None,
-    ) -> Trace:
+    ) -> tuple[Trace, bool]:
         """Stop recording and return the finished trace (stored if sampling keeps it).
 
         Response ``headers``/``body`` are redacted like the request's. ``error`` is the
@@ -739,8 +751,10 @@ class Recorder:
         if builder.tags.get("nested.framework"):
             route, view = builder.route, builder.view
         end = _perf()
-        builder.finished = True
-        builder.finished_at = time.monotonic()
+        with builder._lock:
+            builder.finished_at = time.monotonic()
+            builder.finished = True
+            late_thread_work = builder.thread_work
         _reset(builder)
         builder.set_route(route, view, path_params)
         try:
@@ -805,7 +819,7 @@ class Recorder:
                     }
                 tb = tb.tb_next
         if not builder.active:
-            return trace
+            return trace, False
         with builder._lock:
             trace.logs = list(builder.logs)
             trace.logs_dropped = builder.logs_dropped
@@ -835,9 +849,9 @@ class Recorder:
         from .privacy import correlate
 
         correlate(trace, builder.req_headers, headers, self.settings)
-        if builder.thread_work:
+        if late_thread_work:
             # thread work the request started was still running when it ended
-            trace.tags["late_thread_work"] = str(builder.thread_work)
+            trace.tags["late_thread_work"] = str(late_thread_work)
         reason = self.sampler.keep(
             rolled=builder.rolled,
             status=trace.status,
@@ -878,7 +892,7 @@ class Recorder:
                 trace.tags["test_name"] = self.redactor.text(capture[0])
         builder.kept = reason is not None
         if reason is None:
-            return trace
+            return trace, False
         from .runtime_info import target_runtime
 
         trace.runtime = dict(target_runtime(trace.framework))
@@ -929,17 +943,17 @@ class Recorder:
             self._note_capture_loss()
             if capture is not None:
                 capture[1].append(safe)
-            return safe
+            return safe, False
         trace = safe
         if capture is not None:
             capture[1].append(trace)
         if self.store is not None:
             try:
-                self.store.save(trace)
+                return trace, self.store.save(trace) is False
             except Exception:
                 self._note_capture_loss()
                 _capture_failure("Redline failed to enqueue recording")
-        return trace
+        return trace, False
 
     def _persist_lifecycle(self) -> None:
         """Flush bounded process gauges when the store supports persisted history."""

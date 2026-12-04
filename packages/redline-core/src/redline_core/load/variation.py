@@ -25,6 +25,7 @@ import base64
 import binascii
 import csv
 import importlib
+import inspect
 import json
 import math
 import os
@@ -77,6 +78,10 @@ _DATA_REF = re.compile(r"^data:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$")
 
 class AuthError(RuntimeError):
     """A token could not be obtained or refreshed."""
+
+
+class DataColumnError(ValueError):
+    """A requested data column does not exist."""
 
 
 # ---------------------------------------------------------------------------- identities
@@ -402,7 +407,7 @@ class DataFeed:
             try:
                 return row[column]
             except KeyError:
-                raise ValueError(f"data source {source!r} has no column {column!r}") from None
+                raise DataColumnError(f"data source {source!r} has no column {column!r}") from None
 
         return lookup
 
@@ -620,8 +625,7 @@ def _render_identity_json(value: Any, identity: Identity | None) -> Any:
 
 
 def _jwt_lifetime(token: str) -> float | None:
-    """Seconds until a JWT's ``exp`` claim, read without checking the signature. ``None`` for
-    anything that is not a JWT with a numeric ``exp``. An ``exp`` already past gives 1 s."""
+    """Seconds until a JWT's ``exp`` claim, read without checking the signature."""
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -632,7 +636,7 @@ def _jwt_lifetime(token: str) -> float | None:
     exp = payload.get("exp") if isinstance(payload, dict) else None
     if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
         return None
-    return max(float(exp) - time.time(), 1.0)
+    return float(exp) - time.time()
 
 
 class TokenPool:
@@ -660,25 +664,21 @@ class TokenPool:
     async def header(self, identity: Identity) -> tuple[str, str] | None:
         """The identity's current header; fetched first when it has none or it has expired."""
         manager = self._manager(identity)
-
-        def stale() -> bool:
-            return manager.value is None or (
-                manager.expires_at is not None and time.monotonic() >= manager.expires_at
-            )
-
-        if stale():
+        if manager.expired():
             async with self._gate_for_refresh():
-                if stale():
-                    await manager.refresh(identity)
+                await manager.refresh_if_expired(identity)
         return manager.header()
 
     async def refresh_due(self) -> None:
         """Refresh every identity whose token is due. Raises :class:`AuthError` on a failure."""
         for name, manager in list(self._managers.items()):
             wait = manager.due_in()
-            if wait is not None and wait <= 0:
+            if wait is not None and wait <= 0 and manager.used_recently():
                 async with self._gate_for_refresh():
-                    await manager.refresh(self._identities[name])
+                    try:
+                        await manager.refresh_if_due(self._identities[name])
+                    except AuthError as exc:
+                        raise AuthError(f"identity {name}: {exc}") from None
 
 
 def _dig(obj: Any, path: str) -> Any:
@@ -702,11 +702,38 @@ class TokenManager:
         self.expires_at: float | None = None  # monotonic
         self.lifetime: float | None = None  # seconds the current token was given
         self.issued_at: float | None = None  # monotonic time it was fetched
+        self.last_used: float | None = None
+        self._refresh_lock = asyncio.Lock()
 
     def header(self) -> tuple[str, str] | None:
         if self.value is None:
             return None
+        self.last_used = time.monotonic()
         return self.spec.header, f"{self.spec.prefix}{self.value}"
+
+    def expired(self) -> bool:
+        return self.value is None or (
+            self.expires_at is not None and time.monotonic() >= self.expires_at
+        )
+
+    def used_recently(self) -> bool:
+        return (
+            self.last_used is not None
+            and self.lifetime is not None
+            and time.monotonic() - self.last_used < self.lifetime
+        )
+
+    async def refresh_if_expired(self, identity: Identity | None = None) -> None:
+        if self.expired():
+            async with self._refresh_lock:
+                if self.expired():
+                    await self.refresh(identity)
+
+    async def refresh_if_due(self, identity: Identity | None = None) -> None:
+        async with self._refresh_lock:
+            wait = self.due_in()
+            if wait is not None and wait <= 0:
+                await self.refresh(identity)
 
     def due_in(self) -> float | None:
         """Seconds until the next refresh is needed (``None``: the token does not expire).
@@ -716,32 +743,40 @@ class TokenManager:
         if self.expires_at is None:
             return None
         now = time.monotonic()
-        if self.lifetime is not None and self.lifetime < self.spec.refresh_before_s:
+        if self.lifetime is not None and self.lifetime <= self.spec.refresh_before_s:
             issued = self.issued_at if self.issued_at is not None else now
             return max(0.0, issued + max(1.0, self.lifetime / 2) - now)
         return max(0.0, self.expires_at - self.spec.refresh_before_s - now)
 
     async def refresh(self, identity: Identity | None = None) -> None:
         spec = self.spec
+        started = time.monotonic()
         try:
             if spec.provider == "command":
                 raw = await self._run_command(identity)
             elif spec.provider == "request":
                 raw = await self._call_request(identity)
             else:
-                raw = await self._call_python()
+                raw = await asyncio.wait_for(self._call_python(identity), spec.timeout_s)
         except AuthError:
             raise
         except Exception as exc:  # never include the message: it may quote the credential
             raise AuthError(f"{spec.provider} provider failed: {type(exc).__name__}") from None
-        token, lifetime = self._parse(raw)
-        self.value = token
+        token, lifetime = self._parse(raw, infer_jwt=False)
         ttl = lifetime if lifetime is not None else spec.ttl_s
-        self.issued_at = time.monotonic()
+        now = time.monotonic()
+        if ttl is None:
+            ttl = _jwt_lifetime(token)
+            started = now
+        expires_at = started + ttl if ttl is not None else None
+        if expires_at is not None and expires_at <= now:
+            raise AuthError("the provider returned an expired token")
+        self.value = token
+        self.issued_at = started
         self.lifetime = ttl
-        self.expires_at = self.issued_at + ttl if ttl else None
+        self.expires_at = expires_at
 
-    def _parse(self, raw: Any) -> tuple[str, float | None]:
+    def _parse(self, raw: Any, *, infer_jwt: bool = True) -> tuple[str, float | None]:
         spec = self.spec
         lifetime: float | None = None
         if isinstance(raw, tuple):  # python provider: (token, ttl_s)
@@ -764,7 +799,7 @@ class TokenManager:
         if lifetime is not None and not math.isfinite(lifetime):
             lifetime = None
         token = token.strip()
-        if lifetime is None:  # a JWT says when it expires
+        if infer_jwt and lifetime is None:  # a JWT says when it expires
             lifetime = _jwt_lifetime(token)
         return token, lifetime
 
@@ -808,9 +843,18 @@ class TokenManager:
             raise AuthError(f"the token endpoint answered HTTP {response.status_code}")
         return response.text
 
-    async def _call_python(self) -> Any:
+    async def _call_python(self, identity: Identity | None = None) -> Any:
         module, _, attr = str(self.spec.callable).partition(":")
         fn = getattr(importlib.import_module(module), attr)
+        args = ()
+        if identity is not None:
+            payload = {**identity.fields, "name": identity.name}
+            try:
+                inspect.signature(fn).bind(payload)
+            except (TypeError, ValueError):
+                pass  # zero-argument providers remain supported
+            else:
+                args = (payload,)
         if asyncio.iscoroutinefunction(fn):
-            return await fn()
-        return await asyncio.get_running_loop().run_in_executor(None, fn)
+            return await fn(*args)
+        return await asyncio.get_running_loop().run_in_executor(None, fn, *args)

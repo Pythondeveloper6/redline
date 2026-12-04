@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import gc
 import sqlite3
 import time
 import types
+from contextlib import closing
 from sqlite3 import dbapi2
 
 from sqlalchemy import create_engine, text
@@ -239,10 +239,27 @@ def test_record_mode_does_not_duplicate_engine_statements(tracer, tmp_path):
         uninstrument_dbapi(dbapi2)
 
 
+async def test_record_mode_does_not_duplicate_async_engine_statements(tracer):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    driver = engine.sync_engine.dialect.dbapi
+    assert instrument_dbapi(driver, engine_connections="record")
+    try:
+        instrument_engine(engine)
+        builder = tracer.start()
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
+        (sql,) = _statement_spans(tracer, builder)
+        assert sql.data.get("source") != "raw_cursor"
+    finally:
+        await engine.dispose()
+        uninstrument_dbapi(driver)
+
+
 def test_uninstrumented_engine_is_still_recorded_through_the_proxy(tracer, tmp_path):
     path = tmp_path / "bare.db"
-    # engines from earlier tests may still be alive; drop them so no engine is instrumented
-    gc.collect()
+    registered = _engine(tmp_path)
     _sqlite_driver_instrumented()
     try:
         engine = create_engine(f"sqlite:///{path}")
@@ -254,6 +271,7 @@ def test_uninstrumented_engine_is_still_recorded_through_the_proxy(tracer, tmp_p
         assert spans[0].data["source"] == "raw_cursor"
         engine.dispose()
     finally:
+        registered.dispose()
         uninstrument_dbapi(dbapi2)
 
 
@@ -302,6 +320,25 @@ def test_fetchall_sets_rows_and_fetch_time(tracer, tmp_path):
     assert sql.data["fetch_s"] >= 0
 
 
+def test_fetchval_capability_matches_driver():
+    with closing(sqlite3.connect(":memory:")) as raw:
+        cur = RawCursor(raw.cursor(), "sqlite", "default")
+        assert not hasattr(cur, "fetchval")
+
+
+def test_fetchval_does_not_count_an_ambiguous_none_as_a_row(tracer):
+    class ScalarCursor(_SlowFetchCursor):
+        def fetchval(self):
+            return self._rows.pop(0) if self._rows else None
+
+    b = tracer.start()
+    cur = RawCursor(ScalarCursor([0, None]), "mssql", "default")
+    cur.execute("SELECT amount FROM invoice")
+    assert [cur.fetchval(), cur.fetchval(), cur.fetchval()] == [0, None, None]
+    (sql,) = [s for s in tracer.finish(b) if s.kind == "sql"]
+    assert sql.data["rows"] == 1
+
+
 def test_iteration_and_fetchone_count_rows(tracer, tmp_path):
     from redline_core.contrib._rawcursor import RawCursor
 
@@ -320,18 +357,18 @@ def test_iteration_and_fetchone_count_rows(tracer, tmp_path):
 
 
 def test_fetch_time_is_covered_by_a_fetch_span(tracer):
-    from redline_core.contrib._rawcursor import RawCursor
-
-    b = tracer.start()
+    b = tracer.recorder.start_trace(framework="fastapi", method="GET", path="/")
     cur = RawCursor(_SlowFetchCursor([(1,), (2,)], delay=0.2), "sqlite", "default")
     cur.execute("SELECT 1")
     cur.fetchall()
-    spans = tracer.finish(b)
-    (sql,) = [s for s in spans if s.kind == "sql"]
-    (fetch,) = [s for s in spans if s.kind == "custom" and s.name == "fetch"]
+    trace = tracer.recorder.finish_trace(b, status=200)
+    (sql,) = [s for s in trace.spans if s.kind == "sql"]
+    (fetch,) = [s for s in trace.spans if s.kind == "custom" and s.name == "fetch"]
+    assert fetch.parent_id == sql.id
     assert fetch.duration_ms >= 150
     assert sql.data["fetch_s"] >= 0.15
     assert sql.data["rows"] == 2
+    assert all(issue.kind != "unattributed_time" for issue in trace.issues)
 
 
 def test_small_fetch_gets_no_child_span(tracer):

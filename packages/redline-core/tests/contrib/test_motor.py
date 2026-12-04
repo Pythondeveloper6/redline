@@ -91,3 +91,37 @@ def test_real_motor_collection_is_wrapped_and_restored():
     finally:
         uninstrument_motor()
     assert AsyncIOMotorCollection.find_one is before
+
+
+@pytest.mark.parametrize("operation", ["find", "aggregate"])
+async def test_real_motor_records_cursor_batches(tracer, operation):
+    pytest.importorskip("motor")
+    mockupdb = pytest.importorskip("mockupdb")
+    from motor.motor_asyncio import AsyncIOMotorClient
+
+    server = mockupdb.MockupDB(auto_ismaster=True, max_wire_version=17)
+    server.run()
+    server.autoresponds(
+        mockupdb.OpMsg(operation, "orders"),
+        cursor={"id": 42, "ns": "shop.orders", "firstBatch": [{"id": 1}]},
+    )
+    server.autoresponds(
+        mockupdb.OpMsg("getMore", 42),
+        cursor={"id": 0, "ns": "shop.orders", "nextBatch": [{"id": 2}]},
+    )
+    assert instrument_motor()
+    client = AsyncIOMotorClient(server.uri, serverSelectionTimeoutMS=2000, socketTimeoutMS=2000)
+    try:
+        builder = tracer.start()
+        collection = client.shop.orders
+        cursor = collection.find() if operation == "find" else collection.aggregate([])
+        result = cursor.to_list(None)
+        assert isinstance(result, asyncio.Future)
+        assert await result == [{"id": 1}, {"id": 2}]
+        spans = tracer.finish(builder)
+    finally:
+        client.close()
+        uninstrument_motor()
+        server.stop()
+
+    assert [(s.data["op"], s.data["target"]) for s in spans] == [(operation, "shop.orders")] * 2

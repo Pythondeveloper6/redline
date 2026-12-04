@@ -117,6 +117,11 @@ class SQLAlchemyFixSuggester:
         if issue.kind != "n_plus_one" or not spans:
             return None
         sql = str(spans[0].data.get("sql", ""))
+        from .rawfix import procedure_reason
+
+        reason = procedure_reason(sql)
+        if reason:
+            return Suggestion(summary=reason, code="", confidence="low", docs_url=DOCS_RAW)
         filters, _tables = _param_filters(sql)
         if not filters:
             return None
@@ -133,7 +138,7 @@ class SQLAlchemyFixSuggester:
             fix = self._raw_fix(issue, spans, callsite, filters[0][0], filters[0][1])
             if fix is None:
                 # dynamic or unusual statement written with text(): the batched form as a block
-                if self._calls_text(callsite):
+                if self._calls_text(callsite) or spans[0].data.get("source") == "raw_cursor":
                     return self._raw_sql(issue, spans, filters, _tables, callsite)
                 return None
             return Suggestion(
@@ -219,11 +224,15 @@ class SQLAlchemyFixSuggester:
                 f"; {where} bound parameters per statement, so send the ids in chunks above that"
             )
         code = (
-            "from sqlalchemy import bindparam, text\n"
-            "\n"
-            f'stmt = text("SELECT ... FROM {table} WHERE {column} IN :ids")\n'
-            'stmt = stmt.bindparams(bindparam("ids", expanding=True))\n'
-            'session.execute(stmt, {"ids": ids})'
+            ""
+            if many or (reason and reason != REASON_DYNAMIC)
+            else (
+                "from sqlalchemy import bindparam, text\n"
+                "\n"
+                f'stmt = text("SELECT ... FROM {table} WHERE {column} IN :ids")\n'
+                'stmt = stmt.bindparams(bindparam("ids", expanding=True))\n'
+                'session.execute(stmt, {"ids": ids})'
+            )
         )
         return Suggestion(
             summary=(

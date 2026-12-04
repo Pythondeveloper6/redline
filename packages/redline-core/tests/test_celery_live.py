@@ -20,14 +20,19 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-pytest.importorskip("celery")
-pytest.importorskip("redis")
+for dependency in ("celery", "redis"):
+    if os.environ.get("REDLINE_TEST_LIVE_BROKER"):
+        import_module(dependency)
+    else:
+        pytest.importorskip(dependency)
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -107,16 +112,20 @@ class _Live:
 @pytest.fixture
 def live(broker, tmp_path, monkeypatch):
     store_path = str(tmp_path / "live.db")
+    queue = "redline-live-" + uuid.uuid4().hex
     monkeypatch.setenv("REDLINE_TEST_LIVE_BROKER", broker)
     monkeypatch.setenv("REDLINE_TEST_LIVE_STORE", store_path)
+    monkeypatch.setenv("REDLINE_TEST_LIVE_QUEUE", queue)
     monkeypatch.syspath_prepend(str(TESTS_DIR))
+    monkeypatch.delitem(sys.modules, "celery_live_app", raising=False)
     import celery_live_app as app_module
 
     log = open(tmp_path / "worker.log", "ab")  # the workers' output, kept for a failing run
     workers: list[subprocess.Popen[bytes]] = []
 
     def start_worker() -> subprocess.Popen[bytes]:
-        env = {**os.environ, "PYTHONPATH": str(TESTS_DIR)}
+        pythonpath = os.pathsep.join(filter(None, (str(TESTS_DIR), os.environ.get("PYTHONPATH"))))
+        env = {**os.environ, "PYTHONPATH": pythonpath}
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -127,7 +136,7 @@ def live(broker, tmp_path, monkeypatch):
                 "worker",
                 "--pool=prefork",
                 "--concurrency=2",
-                "--queues=redline-live",
+                f"--queues={queue}",
                 "--loglevel=INFO",
                 "--without-gossip",
                 "--without-mingle",
@@ -146,12 +155,18 @@ def live(broker, tmp_path, monkeypatch):
         proc.wait(timeout=60)
 
     handle = _Live(app_module, store_path, start_worker, stop_worker)
-    yield handle
-    for proc in workers:
-        if proc.poll() is None:
-            stop_worker(proc)
-    log.close()
-    app_module.store.close()
+    try:
+        yield handle
+    finally:
+        try:
+            for proc in workers:
+                if proc.poll() is None:
+                    stop_worker(proc)
+        finally:
+            log.close()
+            app_module.integration.uninstall()
+            app_module.app.close()
+            app_module.store.close()
 
 
 def _wait_for(fn: Callable[[], Any], timeout: float = 60.0) -> Any:
@@ -182,10 +197,15 @@ def test_retry_produces_one_job_per_attempt_with_the_attempt_number(live):
     worker = live.start_worker()
     with live.recorder.recording(method="POST", path="/retry"):
         result = live.module.flaky.delay("order-7")
+    request = live.recorder.last_trace
     assert result.get(timeout=60) == "order-7"
     jobs = live.jobs_for(result.id, count=2)
     attempts = {j.tags["job.attempt"]: j.tags["job.outcome"] for j in jobs}
     assert attempts == {"0": "retry", "1": "succeeded"}
+    first, second = sorted(jobs, key=lambda j: j.tags["job.attempt"])
+    assert first.tags["parent_trace_id"] == request.id
+    assert second.tags["parent_trace_id"] == first.id
+    assert all(len(j.sql_spans()) == 1 for j in jobs)
     live.stop_worker(worker)
 
 
@@ -237,8 +257,24 @@ def _stored_ids(live: _Live, ids: list[str]) -> list[str]:
 
 def test_scheduled_task_without_a_parent_request_is_a_root_job(live):
     worker = live.start_worker()
-    result = live.app.send_task("live.add", args=(4, 4), queue="redline-live")
+    result = live.app.send_task("live.add", args=(4, 4))
     assert result.get(timeout=60) == 8
     (job,) = live.jobs_for(result.id)
     assert "parent_trace_id" not in job.tags
     live.stop_worker(worker)
+
+
+def test_late_acknowledged_task_is_redelivered_after_child_is_killed(live, tmp_path):
+    worker = live.start_worker()
+    marker = tmp_path / "first-child"
+    with live.recorder.recording(method="POST", path="/redelivery"):
+        result = live.module.redeliver.delay(str(marker))
+    request = live.recorder.last_trace
+    child = int(_wait_for(lambda: marker.exists() and marker.read_text()))
+    assert child not in (os.getpid(), worker.pid)
+    os.kill(child, signal.SIGKILL)
+    assert result.get(timeout=60) != child
+    live.stop_worker(worker)
+    (job,) = live.jobs_for(result.id)
+    assert job.tags["parent_trace_id"] == request.id
+    assert job.tags["job.outcome"] == "succeeded"

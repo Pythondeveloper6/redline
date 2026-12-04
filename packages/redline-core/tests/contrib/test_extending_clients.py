@@ -42,7 +42,9 @@ def test_a_method_returning_an_awaitable_is_timed_until_it_completes(tracer):
     restore = instrument_client_method(client, "fetch", client="acme", target="things")
 
     async def main():
-        return await client.fetch("x")
+        future = client.fetch("x")
+        assert isinstance(future, asyncio.Future)
+        return await future
 
     try:
         builder = tracer.start()
@@ -203,6 +205,9 @@ def fake_pymongo(monkeypatch):
             self.collection = collection
 
         def _refresh(self):
+            return self._send_message(None)
+
+        def _send_message(self, operation):
             return 3
 
     class Collection:

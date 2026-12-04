@@ -278,3 +278,52 @@ def test_probe_names_the_application_that_did_not_record(tmp_path):
         multi.finish("g2", "done", {})
         for store, _ in apps:
             store.close()
+
+
+def test_cli_pairs_direct_probe_targets_with_their_registered_stores(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from redline_core import cli
+    from redline_core.load import probe
+    from redline_core.load.scenario import parse_scenario
+    from redline_core.load.sinks import HttpSink, MultiSink, RunMeta
+
+    apps = [_tagged_app(tmp_path, name) for name in ("a", "b")]
+    sinks = [
+        HttpSink(f"http://admin-{name}/_redline", "tok", client=_client(api)[0])
+        for name, (_, api) in zip("ab", apps, strict=True)
+    ]
+    run = MultiSink(sinks)
+    urls = ["http://app-a", "http://app-b"]
+    args = Namespace(
+        no_probe=False,
+        probe=True,
+        require_recording=True,
+        probe_timeout=0.1,
+        probe_url=urls,
+        quiet=True,
+    )
+    scenario = parse_scenario(
+        {"name": "shop", "base_url": "http://balancer", "requests": [{"path": "/orders"}]}
+    )
+    calls = []
+
+    def request(target, run_id, find_trace, **_kwargs):
+        calls.append(target.base_url)
+        store = apps[urls.index(target.base_url)][0]
+        _tag_trace(store, run_id, "SELECT 1")
+        assert find_trace(run_id)
+        return SimpleNamespace(recorded=True)
+
+    monkeypatch.setattr(probe, "run_probe_result", request)
+    try:
+        run.start(RunMeta(id="g3", name="gen", created_at=50.0, config={"requests": []}))
+        cli._make_probe(args, scenario, "g3", sinks, StringIO())()
+        assert calls == urls
+        assert run.has_run_trace("g3")
+    finally:
+        run.finish("g3", "done", {})
+        for store, _ in apps:
+            store.close()

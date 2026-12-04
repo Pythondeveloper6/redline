@@ -38,7 +38,10 @@ def _patched_names(integration: str) -> list[tuple[str, str, list[str]]]:
     """The (module, class, names) an integration patches, read from the integration itself."""
     if integration == "pymongo":
         mod = importlib.import_module("redline_core.contrib.pymongo")
-        return [("pymongo.collection", "Collection", list(mod._COLLECTION_OPS))]
+        return [
+            ("pymongo.collection", "Collection", list(mod._COLLECTION_OPS)),
+            ("pymongo.database", "Database", ["command", "aggregate"]),
+        ]
     if integration == "google_cloud_storage":
         from redline_core.contrib.google_cloud_storage import _DOWNLOADS, _UPLOADS
 
@@ -46,7 +49,10 @@ def _patched_names(integration: str) -> list[tuple[str, str, list[str]]]:
     if integration == "azure_blob":
         from redline_core.contrib.azure_blob import _OPS
 
-        return [("azure.storage.blob", "BlobClient", list(_OPS))]
+        return [
+            ("azure.storage.blob", "BlobClient", list(_OPS)),
+            ("azure.storage.blob.aio", "BlobClient", list(_OPS)),
+        ]
     return [(owner, cls, list(names)) for owner, cls, names in CONTRACTS[integration][1]]
 
 
@@ -176,20 +182,23 @@ def test_one_call_yields_one_span_azure_blob(tracer):
     assert integration._missing == []
 
 
-def test_removed_real_client_method_is_reported_as_partial(monkeypatch):
+def test_removed_real_client_method_is_reported_as_partial(monkeypatch, caplog):
     pika = pytest.importorskip("pika.adapters.blocking_connection")
     from redline_core.contrib import pika as integration
-    from redline_core.integration_status import integration_status
+    from redline_core.integration_status import _warned_targets, integration_status
+
+    monkeypatch.setattr("redline_core.integration_status._warned_targets", _warned_targets.copy())
 
     with monkeypatch.context() as patch:
         patch.delattr(pika.BlockingChannel, "basic_publish")
         try:
             assert integration.instrument_pika()
+            assert integration.instrument_pika()
             row = next(row for row in integration_status() if row["name"] == "pika")
             assert row["partial"] and row["missing"] == ["BlockingChannel.basic_publish"]
+            assert caplog.text.count("pika instrumentation is partial") == 1
         finally:
             integration.uninstrument_pika()
-            integration._missing.clear()
 
 
 def test_aggregation_records_initial_and_subsequent_batches(tracer):

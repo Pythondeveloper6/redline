@@ -474,35 +474,37 @@ class SQLStore(CheckStoreMixin):
             "writer_alive": alive,
         }
 
-    def _enqueue(self, item: Any) -> None:
+    def _enqueue(self, item: Any) -> bool:
         with self._admission_lock:
             if self._closed:
                 self._drop("closed")
-                return
+                return False
             try:
                 self._ensure_writer().put_nowait(item)
             except queue.Full:
                 self._drop("queue_full")
+                return False
             except Exception:
                 self._drop("enqueue_failure")
                 raise
+            return True
 
     # writing ---------------------------------------------------------------
-    def save(self, trace: Trace) -> None:
-        """Enqueue ``trace`` (never blocks); dropped and counted when the queue is full."""
+    def save(self, trace: Trace) -> bool:
+        """Save the trace or enqueue it without waiting. Return false if admission failed."""
         self._check_pid()
         if self.background:
-            self._enqueue(trace)
-        else:
-            with self._admission_lock:
-                if self._closed:
-                    self._drop("closed")
-                    return
-                try:
-                    self._write([trace])
-                except Exception as exc:
-                    self._drop("write_failure", error=exc)
-                    raise
+            return self._enqueue(trace)
+        with self._admission_lock:
+            if self._closed:
+                self._drop("closed")
+                return False
+            try:
+                self._write([trace])
+            except Exception as exc:
+                self._drop("write_failure", error=exc)
+                raise
+            return True
 
     @property
     def dropped_by_reason(self) -> dict[str, int]:

@@ -517,7 +517,8 @@ def test_step_latency_excludes_think_time(shop):
     result = run(url, data, rps=3, duration=3)
     assert result.steps[0].p(95) < 200  # one request, about 10 ms
     flow = result.summary["flows"]["browse"]
-    assert flow["p95_ms"] > 1000  # the whole journey includes two think pauses
+    assert flow["p95_ms"] > 1000  # the whole journey includes the think pause
+    assert flow["active_p95_ms"] < 300
 
 
 def test_request_and_arrival_counts(shop):

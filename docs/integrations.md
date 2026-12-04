@@ -164,10 +164,11 @@ SQL that bypasses the engine is recorded too. With an instrumented SQLAlchemy en
 `executemany` and `callproc` become `sql` spans with `source="raw_cursor"`. An `executemany`
 is one span with a `batch_size`, not one span per row.
 
-Fetching is counted too. `fetchone`, `fetchmany`, `fetchall` and iteration add the rows read
+Fetching is counted too. `fetchone`, `fetchmany`, `fetchall`, `fetchval` and iteration add the rows read
 to the statement's span as `rows`, and the time spent in the driver's fetch calls as `fetch_s`.
 Once that fetch time reaches 5 ms, a `custom` child span named `fetch` is recorded, so a slow
 read of a large result is attributed instead of appearing as unattributed time.
+For `fetchval`, a null result is ambiguous, so only non-null values add to the row count.
 
 For a driver used with no engine at all, opt in once at startup:
 
@@ -201,8 +202,9 @@ Use `"record"` for that mix.
 pymssql, oracledb, cx_Oracle) as `dbapi:<driver>: active` or `inactive`. Inactive means SQL
 sent through that driver's own `connect()` is not recorded. Set `auto_instrument="on"`
 to wrap drivers already loaded when Redline installs. Or call `instrument_dbapi(module)`
-after importing a driver. Engine event instrumentation and raw cursor recording suppress
-duplicate spans when both observe a statement.
+after importing a driver. Django connections use Django’s execute wrapper. Automatic
+instrumentation also leaves SQLAlchemy’s psycopg2 connections native for driver setup.
+Direct DB-API connections are still wrapped.
 
 ## Marshmallow
 
@@ -235,25 +237,23 @@ URLs and credentials are never captured, and an error is recorded as its class n
 
 | Integration | What a span covers | Target | Size | Tested with |
 |---|---|---|---|---|
-| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and `Database.command`, named by the command's first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
+| pymongo | `Collection` writes, `find_one`, `count_documents`, `distinct`, `bulk_write`, `aggregate`, `aggregate_raw_batches`, `list_indexes`, index creation and deletion, `drop` and `rename`; each network batch of a `find()` cursor (`op="find"`); each further batch of an aggregation or `list_indexes` cursor, named after the call that made the cursor (`op="aggregate"`); and database-level `aggregate` and `command`, with `command` named by its first key (`op="dbStats"`). Pipelines, filters and command values are never recorded | `database.collection`, or the database for `command` | none | pymongo 4.6.0 to <5 |
 | kafka-python | `KafkaProducer.send` (`op="publish"`). `send` only enqueues, so the span is the time the caller waited, not delivery | topic | value, when bytes | kafka-python 2.0.2 to <3 |
 | pika | `BlockingChannel.basic_publish` (`op="publish"`) | `exchange/routing_key` | body | pika 1.3.0 to <2 |
 | Google Cloud Storage | `Blob.upload_from_*` and `download_*` | bucket | upload data (`upload_from_string`) and downloaded bytes or text | google-cloud-storage 2.10.0 to <4 |
 | Azure Blob Storage | `BlobClient.upload_blob`, `download_blob`, `delete_blob`, sync and `aio`. `download_blob` covers starting the download; the stream is read later | container | upload data | azure-storage-blob 12.19.0 to <13 |
 
-The contract matrix tests the minimum version and the latest version within each range. A
-library that renames a patched method makes `instrument_*()` report `partial` in
-`integration_status()` and `redline doctor`, listing the names it lacks.
+The contract matrix tests supported minimum and latest versions against installed client
+libraries. It runs on pull requests and weekly. When an expected method is missing,
+`integration_status()` and `redline instrumentation` report `partial` and list the missing targets.
 
 For any other client, wrap it yourself with `instrument_client_method`
 ([Extending](extending.md#instrumenting-a-client)). `auto_instrument="on"` also instruments
 these when they are installed; the default `"warn"` lists them if installed and inactive.
-The asynchronous MongoDB driver, motor, is covered by `instrument_motor()` (in the pymongo
-module): each awaited collection call is one span that lasts until its result arrives. Its
-cursor batches are not separate spans, and it was checked against a stand-in library in the
-test suite, not against a live motor install (motor is not in the CI job). Motor runs each call
-in a worker thread, so with `instrument_threads()` and `instrument_pymongo()` both on, the same
-call is also recorded as a pymongo span; use `instrument_motor()` alone for a motor application.
+Call `instrument_motor()` for Motor. It records awaited operations, fetches from find,
+aggregate, raw aggregation and index-list cursors, and database-level aggregate calls.
+The latest-version contract checks include Motor. Use Motor instrumentation alone for
+a Motor application to keep its internal PyMongo calls from producing duplicate spans.
 aiokafka is not covered; wrap its coroutine methods with the helper.
 
 ## Threads and pools

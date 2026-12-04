@@ -36,7 +36,7 @@ load test that shows which query broke.
   <img alt="Redline showing an N+1 on order items in the Django demo shop: 30 queries from one line, with a prefetch_related diff" src="docs/assets/screenshots/django-n-plus-one-light.png">
 </picture>
 
-> **Development release: `0.5.0b2` (beta).** This branch includes the next release's
+> **Development release: `0.5.0b3` (beta).** This branch includes the next release's
 > features; published packages can be an earlier version. Start with development or
 > staging. Production use requires validation of your actual framework, database driver,
 > traffic and process model: see the [deployment gate](docs/production.md).
@@ -395,8 +395,10 @@ span/log stream. [CLI reference](docs/cli.md) · [HTTP API](docs/http-api.md).
 
 The [Flask](examples/flask/README.md), [FastAPI](examples/fastapi/README.md),
 [Django](examples/django/README.md) and [Litestar](examples/litestar/README.md) demos include
-seeded data and deliberately problematic endpoints. The Flask playground adds caught SQL
-errors, job stages, mixed apps, privacy controls and guarded optional driver probes.
+seeded data and deliberately problematic endpoints. Try the examples for
+[mixed SQLAlchemy and DB-API capture](examples/dbapi_mixed.py),
+[load scenarios](examples/load), and
+[one load run across multiple application instances](examples/multi_application/README.md).
 
 ```bash
 # From a checkout with uv sync --all-packages completed:
