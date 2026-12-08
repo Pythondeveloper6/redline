@@ -1696,8 +1696,15 @@
           "name": [
             "--store"
           ],
-          "required": true,
-          "help": "path to an existing redline store"
+          "required": false,
+          "help": "path to an existing redline SQLite store (or use --store-url / REDLINE_STORAGE_URL)"
+        },
+        {
+          "name": [
+            "--store-url"
+          ],
+          "required": false,
+          "help": "postgresql:// URL of a shared redline store (defaults to REDLINE_STORAGE_URL)"
         },
         {
           "name": [
@@ -1781,6 +1788,75 @@
           ],
           "required": false,
           "help": ""
+        }
+      ]
+    },
+    {
+      "command": "redline watch",
+      "help": "stream newly recorded requests, slow endpoints and issues live in the terminal",
+      "arguments": [
+        {
+          "name": [
+            "--store"
+          ],
+          "required": false,
+          "help": "path to a redline SQLite store (default: .redline/redline.db or REDLINE_STORAGE_URL)"
+        },
+        {
+          "name": [
+            "--store-url"
+          ],
+          "required": false,
+          "help": "postgresql:// URL of a shared redline store (defaults to REDLINE_STORAGE_URL)"
+        },
+        {
+          "name": [
+            "--slow-ms"
+          ],
+          "required": false,
+          "help": "only print requests taking at least this many milliseconds"
+        },
+        {
+          "name": [
+            "--only-issues"
+          ],
+          "required": false,
+          "help": "only print requests with at least one detected issue (N+1, slow query, error, ...)"
+        },
+        {
+          "name": [
+            "--route"
+          ],
+          "required": false,
+          "help": "only print requests whose route or path contains this substring"
+        },
+        {
+          "name": [
+            "--tail"
+          ],
+          "required": false,
+          "help": "number of recent traces to print before following live (default: 10)"
+        },
+        {
+          "name": [
+            "--interval"
+          ],
+          "required": false,
+          "help": "poll interval in seconds (default: 0.5)"
+        },
+        {
+          "name": [
+            "--json"
+          ],
+          "required": false,
+          "help": "emit one JSON object per line instead of formatted text"
+        },
+        {
+          "name": [
+            "--once"
+          ],
+          "required": false,
+          "help": "print the matching tail and exit without polling"
         }
       ]
     }

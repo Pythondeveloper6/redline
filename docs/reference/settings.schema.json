@@ -97,6 +97,10 @@
       "type": "boolean",
       "default": true
     },
+    "capture_memory": {
+      "type": "boolean",
+      "default": false
+    },
     "capture_request_body": {
       "type": "boolean",
       "default": true
@@ -152,6 +156,10 @@
     },
     "features": {
       "default": {}
+    },
+    "high_memory_bytes": {
+      "type": "integer",
+      "default": 10000000
     },
     "history_retention_days": {
       "type": "integer",
@@ -308,6 +316,17 @@
     },
     "profile": {
       "default": "opt_in"
+    },
+    "profile_ignore_frames": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "profile_min_ms": {
+      "type": "number",
+      "default": 0.0
     },
     "profile_sample_rate": {
       "type": "number",

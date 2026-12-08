@@ -103,6 +103,9 @@ def install() -> None:
         install_connection(conn)
     install_cache_handler()
     _install_templates()
+    from ._tasks import install_tasks
+
+    install_tasks()
     _install_view_hook()
     install_drf()
     from .transactions import install_atomic
@@ -605,10 +608,20 @@ def _wrap_render(cls: type, attr: str) -> None:
 
     @functools.wraps(original)
     def render(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if current() is None:
+        builder = current()
+        if builder is None:
             return original(self, *args, **kwargs)
         name = _template_name(self)
-        with SpanContext(name, "template", {"template": name}):
+        origin_file = _template_origin(self)
+        data: dict[str, Any] = {"template": name}
+        callsite = None
+        if origin_file is not None:
+            rel = builder.recorder.capturer.classify(origin_file) or origin_file
+            data["template_file"] = rel
+            from redline_core.model import Callsite, Frame
+
+            callsite = Callsite(file=rel, line=1, function=name, stack=(Frame(rel, 1, name),))
+        with SpanContext(name, "template", data, callsite=callsite):
             return original(self, *args, **kwargs)
 
     render._redline = True  # type: ignore[attr-defined]
@@ -627,3 +640,15 @@ def _template_name(template: Any) -> str:
     if inner is not None and getattr(inner, "name", None):
         return str.__str__(str(inner.name))
     return "<string>"
+
+
+def _template_origin(template: Any) -> str | None:
+    """Resolved filesystem path of ``template`` for open-in-editor links, else ``None``."""
+    origin = getattr(template, "origin", None)
+    path = getattr(origin, "name", None)
+    if not path:
+        inner = getattr(template, "template", None)
+        path = getattr(inner, "filename", None)
+    if isinstance(path, str) and path and not path.startswith("<"):
+        return path
+    return None

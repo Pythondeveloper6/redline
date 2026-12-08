@@ -17,6 +17,7 @@ promise; production readiness still depends on the [deployment validation gate](
 | 0.5 | Jobs, schema and the remaining report items | Planned; several items already landed in 0.4 |
 | **0.5.0b2** | Full performance testing of a multi-user application: realistic offered load (identities, data feeds, token refresh, flows, think time), spike/soak profiles, resource metrics, raw-SQL capture and fixes, SQL Server permissions, shared-store and remote runs, remote generator agents, streams and WebSockets, full MCP tool set | **Built** on the release branch; live managed-SQL-Server and shared-PostgreSQL qualification pending |
 | **0.5.0b3** | Load and recording fixes, data-growth checks, and query-plan baselines | Released |
+| **0.5.0b4** | Differential flamegraphs, live `redline watch`, opt-in memory tracking, HypoPG what-if index verification, MCP Postgres/protocol parity and redaction hardening | Development |
 | 0.6 | OpenTelemetry, more workers, Postgres store and AI policy | Planned; several items already landed in 0.4 |
 | 1.0 | Hardened production mode and the long tail | Planned |
 
@@ -101,8 +102,8 @@ not silently treated as finished.
 | OTLP span/log export with explicit SQL opt-in | **Landed in 0.4** |
 | Raw-SQL N+1 batching advice | **Landed in 0.4** |
 | Log capture allowlist (`capture_loggers` / `ignore_loggers`) | **Landed in 0.4** |
-| RQ and Dramatiq integrations | Open |
-| `redline_core.dbapi.wrap` for non-SQLAlchemy projects | Open |
+| RQ and Dramatiq integrations | **Landed in 0.5** |
+| `redline_core.dbapi.wrap` / `instrument_dbapi` for non-SQLAlchemy projects | **Landed in 0.5** |
 | Postgres store (`storage_url = "postgresql://..."`, see [Storage](storage.md)) | **Landed in 0.5** |
 | AI-diagnosis policy, as a separate package if built | Open; never sends trace data without explicit opt-in |
 
@@ -127,10 +128,10 @@ Be realistic about gaps that are not on the list above:
 - Frameworks other than Django, FastAPI, Flask and Litestar (Falcon, Sanic, Pyramid).
 - ORMs other than the Django ORM and SQLAlchemy (you can write a
   [FixSuggester](extending.md#fixsuggester)).
-- Non-SQL data stores beyond Redis and Django's cache API (MongoDB).
+- Non-SQL data stores beyond Redis, Django's cache API and MongoDB/pymongo.
 - Cross-service distributed tracing.
 - Alerting.
-- Distributed load generation, browsers and WebSockets in the load tester.
+- Real-browser load generation (distributed load agents and WebSockets landed in 0.5).
 
 ## How the roadmap is decided
 

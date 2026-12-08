@@ -66,7 +66,7 @@ Packages: [Django](https://pypi.org/project/django-redline/),
 it was tested with. Keep that pair aligned when adding core extras such as
 `redline-core[profile,load]`.
 
-To try **this branch's 0.4 features** before publication, use the local workspace:
+To try **this branch's development features** before publication, use the local workspace:
 
 ```bash
 git clone https://github.com/Pythondeveloper6/redline
