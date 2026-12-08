@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import re
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any
@@ -37,7 +38,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 
 from .conf import Settings
 
-__all__ = ["MASK", "TOKEN_PATH_PARAMS", "Redactor", "json_safe"]
+__all__ = ["MASK", "TOKEN_PATH_PARAMS", "BodyCapture", "Redactor", "json_safe"]
 
 MASK = "[redacted]"
 _MAX_PARAM_CHARS = 500
@@ -116,14 +117,63 @@ _NOT_ALIAS = frozenset(
 _AUTH_APP_PREFIX = re.compile(r"^auth_", re.IGNORECASE)
 
 
+#: Matches ``"key": value`` pairs inside a truncated JSON body, including an unclosed
+#: trailing quoted string cut off at the buffer boundary so multi-word secrets never leak.
+_TRUNCATED_JSON_PAIR = re.compile(
+    r'("(?:[^"\\]|\\.)*")(\s*:\s*)("(?:[^"\\]|\\.)*(?:"|$)|[^,}\]\s]+)'
+)
+
+
+class BodyCapture:
+    """A byte buffer that keeps at most ``limit + 1`` bytes (the +1 lets core flag truncation).
+
+    Shared by ASGI/WSGI adapters so truncated JSON bodies have secret keys masked before
+    reaching :meth:`Redactor.body`.
+    """
+
+    __slots__ = ("buf", "limit", "total")
+
+    def __init__(self, limit: int) -> None:
+        self.buf = bytearray()
+        self.limit = limit
+        self.total = 0
+
+    def add(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        room = self.limit + 1 - len(self.buf)
+        if room > 0 and chunk:
+            self.buf += chunk[:room]
+
+    def value(self, recorder: Any, content_type: str | None) -> bytes:
+        data = bytes(self.buf)
+        if len(data) > self.limit and content_type and "json" in content_type.lower():
+            # A cut JSON document cannot be parsed by core's key-based masking; mask the
+            # visible "key": value pairs (including an unclosed trailing string) so a secret
+            # in the first bytes never leaks.
+            redactor = recorder.redactor
+            text = data.decode("utf-8", errors="ignore")
+            text = _TRUNCATED_JSON_PAIR.sub(
+                lambda m: (
+                    f'{m.group(1)}{m.group(2)}"{MASK}"'
+                    if redactor.is_secret_key(m.group(1)[1:-1])
+                    else m.group(0)
+                ),
+                text,
+            )
+            data = text.encode("utf-8")
+        return data
+
+
 def json_safe(value: Any, *, limit: int = _MAX_PARAM_CHARS) -> Any:
     """A JSON-serialisable rendition of a driver parameter."""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return value if len(value) <= limit else value[:limit] + "…"
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<{len(bytes(value))} bytes>"
+    if isinstance(value, memoryview):
+        return f"<{value.nbytes} bytes>"
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)} bytes>"
     if isinstance(value, Mapping):
         return {str(k): json_safe(v, limit=limit) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -172,33 +222,44 @@ class Redactor:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
         self._headers = frozenset(h.lower() for h in self.settings.redact_headers)
-        from .privacy import profile_keys
+        from .privacy import profile_keys, profile_tables
 
-        self._keys = [
+        self._keys = tuple(
             re.compile(p)
             for p in (*self.settings.redact_keys, *profile_keys(self.settings.redact_profiles))
-        ]
+        )
+        self._tables = tuple(
+            re.compile(p)
+            for p in (*self.settings.redact_tables, *profile_tables(self.settings.redact_profiles))
+        )
         # Column and field names repeat endlessly (every query binds the same few), so the
-        # regex scan is memoised per distinct name.
-        self.is_secret_key = lru_cache(maxsize=2048)(self._is_secret_key)
+        # regex scan is memoised per distinct name. Closing over ``keys`` (not ``self``)
+        # avoids a reference cycle through the lru_cache wrapper.
+        keys = self._keys
+
+        @lru_cache(maxsize=2048)
+        def _is_secret_key(key: str) -> bool:
+            return any(p.search(key) for p in keys)
+
+        self.is_secret_key = _is_secret_key
         # Which placeholders of a statement are secret: memoised per SQL text.
-        self._sql_mask = lru_cache(maxsize=1024)(self._sql_mask_uncached)
+        self_ref = weakref.ref(self)
+
+        @lru_cache(maxsize=1024)
+        def _sql_mask(sql: str) -> tuple[bool, ...]:
+            owner = self_ref()
+            return owner._sql_mask_uncached(sql) if owner is not None else ()
+
+        self._sql_mask = _sql_mask
 
     # keys ------------------------------------------------------------------
     def _is_secret_key(self, key: str) -> bool:
         return any(p.search(key) for p in self._keys)
 
     def _is_secret_table(self, table: str) -> bool:
-        from .privacy import profile_tables
-
         basename = table.rsplit(".", 1)[-1]
         return self.is_secret_key(_AUTH_APP_PREFIX.sub("", basename)) or any(
-            re.search(pattern, name)
-            for pattern in (
-                *self.settings.redact_tables,
-                *profile_tables(self.settings.redact_profiles),
-            )
-            for name in (table, basename)
+            pattern.search(name) for pattern in self._tables for name in (table, basename)
         )
 
     def text(self, text: str) -> str:

@@ -29,6 +29,7 @@ import hashlib
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from typing import Any
@@ -61,11 +62,18 @@ def mask_url(url: str) -> str:
         prefix = f"{name}:***@" if ":" in user else f"{name}@"
     else:
         prefix = ""
-    netloc, slash, tail = rest.partition("/")
+    # Split query/fragment even when the URL omits a "/" path (e.g. host:5432?password=x).
+    for sep_ch in ("/", "?", "#"):
+        if sep_ch in rest:
+            idx = min(rest.index(c) for c in ("/", "?", "#") if c in rest)
+            netloc, tail = rest[:idx], rest[idx:]
+            break
+    else:
+        netloc, tail = rest, ""
     # query secrets: password=, pwd=, uid=, and a whole ODBC connection string (which holds PWD=)
-    tail = re.sub(r"(?i)((?:password|pwd|uid|secret|token)=)[^&;]*", r"\1***", tail)
-    tail = re.sub(r"(?i)(odbc_connect=)[^&]*", r"\1***", tail)
-    return f"{scheme}{sep}{prefix}{netloc}{slash}{tail}"
+    tail = re.sub(r"(?i)((?:password|pwd|uid|secret|token)=)[^&;#]*", r"\1***", tail)
+    tail = re.sub(r"(?i)(odbc_connect=)[^&#]*", r"\1***", tail)
+    return f"{scheme}{sep}{prefix}{netloc}{tail}"
 
 
 def _import_psycopg() -> Any:
@@ -420,7 +428,10 @@ class PostgresStore(SQLStore):
             kwargs["gssencmode"] = "disable"
         if self.schema:
             kwargs["options"] = f"-c search_path={self.schema}"
-        kwargs.update(self._connect_kwargs)
+        extra = dict(self._connect_kwargs)
+        if self.schema and "options" in extra:
+            extra["options"] = f"{kwargs['options']} {extra['options']}".strip()
+        kwargs.update(extra)
         return psycopg.connect(self.url, **kwargs)
 
     def _connect(self) -> _Connection:
@@ -469,10 +480,31 @@ class PostgresStore(SQLStore):
         rows = self._query("SELECT value FROM meta WHERE key = 'schema_version'")
         return int(rows[0][0]) if rows else 0
 
-    # Load and check runs launched from the UI are tracked by pid files beside a SQLite
-    # store; there is no such directory here, so there is nothing to reap.
-    def _reap_dead_runs(self) -> None:
-        return None
+    # Load runs on a shared PostgreSQL store have no local pid files; reap runs that have
+    # been stuck in 'running' without recording any step progress past ``stale_after_s``.
+    _STALE_RUN_S = 3600.0
+
+    def _reap_dead_runs(self, *, stale_after_s: float | None = None) -> None:
+        ttl = self._STALE_RUN_S if stale_after_s is None else stale_after_s
+        if ttl <= 0:
+            return
+        now = time.time()
+        cutoff = now - ttl
+        with self._lock:
+            c = self._conn
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "UPDATE runs SET status = 'failed', finished_at = ? "
+                    "WHERE status = 'running' AND COALESCE("
+                    "(SELECT MAX(COALESCE(ended_at, started_at)) FROM run_steps "
+                    "WHERE run_steps.run_id = runs.id), created_at) < ?",
+                    (now, cutoff),
+                )
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
 
     def _reap_dead_check_runs(self) -> None:
         return None

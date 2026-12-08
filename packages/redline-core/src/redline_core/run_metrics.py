@@ -84,12 +84,12 @@ def _take_inflight() -> tuple[int, int]:
         return current, peak
 
 
-def _gc_callback(phase: str, info: dict[str, Any]) -> None:
+def _gc_callback(phase: str, info: dict[str, Any], _perf: Any = time.perf_counter) -> None:
     global _gc_started, _gc_pause_ms
     if phase == "start":
-        _gc_started = time.perf_counter()
-    elif _gc_started:
-        _gc_pause_ms += (time.perf_counter() - _gc_started) * 1000.0
+        _gc_started = _perf()
+    elif _gc_started and _gc_pause_ms is not None:
+        _gc_pause_ms += (_perf() - _gc_started) * 1000.0
         _gc_started = 0.0
 
 
