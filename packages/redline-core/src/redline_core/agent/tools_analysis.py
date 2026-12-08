@@ -62,6 +62,10 @@ def _compare_traces(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     return api_get(store, "api/compare", _params(args, "a", "b"))
 
 
+def _diff_profiles(store: Any, args: dict[str, Any]) -> dict[str, Any]:
+    return api_get(store, "api/profiles/diff", _params(args, "a", "b", "limit"))
+
+
 def _search_sql(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     return _list_of(store, "api/sql", args, "q", "window", "limit")
 
@@ -292,6 +296,13 @@ ANALYSIS_TOOLS: tuple[Tool, ...] = (
         "appeared, vanished or changed.",
         obj({"a": _SHORT, "b": _SHORT}, ("a", "b")),
         _compare_traces,
+    ),
+    Tool(
+        "diff_profiles",
+        "Compare flamegraph profiles of two recorded requests (trace ids a and b) to see "
+        "which Python functions gained or lost self-time.",
+        obj({"a": _SHORT, "b": _SHORT, "limit": _LIMIT}, ("a", "b")),
+        _diff_profiles,
     ),
     Tool(
         "search_sql",

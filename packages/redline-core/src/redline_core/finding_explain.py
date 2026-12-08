@@ -78,6 +78,10 @@ _RULES: dict[str, tuple[str, str]] = {
         "Time between spans in one trace for the route; wrapper spans (view, middleware, "
         "transaction) do not count as coverage.",
     ),
+    "high_memory_allocation": (
+        "Traced Python heap allocations during this request exceeded the configured byte budget.",
+        "Process-wide tracemalloc delta and peak measured across one request for the route.",
+    ),
     "large_response": (
         "A response was larger than the configured byte limit.",
         "One response per trace for the route.",

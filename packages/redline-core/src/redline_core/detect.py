@@ -183,6 +183,11 @@ _GENERIC_V02: dict[str, tuple[str, str]] = {
         "span() around the code, so the time is named.",
         "low",
     ),
+    "high_memory_allocation": (
+        "Stream or paginate large querysets/payloads, avoid materializing whole ORM result "
+        "sets or large buffers in memory, and inspect the reported top allocation site.",
+        "low",
+    ),
     "retry_storm": (
         "Cap retries, add exponential backoff with jitter, and use a circuit breaker so a "
         "failing service cannot multiply your latency.",

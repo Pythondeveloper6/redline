@@ -27,6 +27,7 @@ from . import (  # noqa: E402
     external,
     json_decode,
     llm,
+    memory,
     patterns,
     results,
     serializers,
@@ -47,5 +48,6 @@ REGISTRY.extend(
         json_decode.detect,
         llm.detect,
         unattributed.detect,
+        memory.detect,
     ]
 )
