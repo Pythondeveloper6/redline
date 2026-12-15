@@ -106,6 +106,11 @@ not silently treated as finished.
 | `redline_core.dbapi.wrap` / `instrument_dbapi` for non-SQLAlchemy projects | **Landed in 0.5** |
 | Postgres store (`storage_url = "postgresql://..."`, see [Storage](storage.md)) | **Landed in 0.5** |
 | AI-diagnosis policy, as a separate package if built | Open; never sends trace data without explicit opt-in |
+| PR-scoped `--changed-files` + GitHub SARIF output (`analyze`, `check-sql`) | Open |
+| `CODEOWNERS` team ownership tagging for issues, digest and MCP | Open |
+| `access = "proxy_header"` SSO mode behind `trusted_proxies` | Open |
+| Dynamic runtime pause/resume and TTL route capture override | Open |
+| Weekly release health scorecard (`redline digest --weekly`) and published overhead SLA table | Open |
 
 ## v1.0
 
