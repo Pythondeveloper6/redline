@@ -459,6 +459,9 @@ class Recorder:
         self.settings = settings or Settings()
         self.store = store
         self.dropped_capture = 0
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_trips = 0
         self._counter_pid = os.getpid()
         self._counter_lock = threading.Lock()
         _RECORDERS.add(self)
@@ -482,6 +485,9 @@ class Recorder:
     def _reset_counter_after_fork(self) -> None:
         self._counter_lock = threading.Lock()
         self.dropped_capture = 0
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_trips = 0
         self._counter_pid = os.getpid()
 
     def _check_counter_pid(self) -> None:
@@ -492,23 +498,73 @@ class Recorder:
         self._check_counter_pid()
         with self._counter_lock:
             self.dropped_capture += 1
+        self._note_cb_failure("capture_failure")
+
+    def _note_cb_success(self) -> None:
+        if self._cb_failures:
+            with self._counter_lock:
+                self._cb_failures = 0
+
+    def _note_cb_failure(self, reason: str) -> None:
+        threshold = self.settings.circuit_breaker_threshold
+        if threshold <= 0:
+            return
+        self._check_counter_pid()
+        tripped = False
+        cooldown = float(self.settings.circuit_breaker_cooldown_s)
+        with self._counter_lock:
+            self._cb_failures += 1
+            if self._cb_failures >= threshold:
+                self._cb_failures = 0
+                self._cb_trips += 1
+                self._cb_open_until = time.monotonic() + cooldown
+                tripped = True
+        if tripped:
+            logger.warning(
+                "Redline circuit breaker tripped (%s); pausing recording for %.1fs",
+                reason,
+                cooldown,
+            )
+
+    def circuit_breaker_state(self) -> dict[str, Any]:
+        """Current state of the self-protecting recording circuit breaker."""
+        self._check_counter_pid()
+        now = time.monotonic()
+        with self._counter_lock:
+            remaining = max(0.0, self._cb_open_until - now)
+            return {
+                "open": remaining > 0.0,
+                "trips": self._cb_trips,
+                "consecutive_failures": self._cb_failures,
+                "cooldown_remaining_s": round(remaining, 3),
+            }
 
     def operational_health(self) -> dict[str, Any]:
         self._check_counter_pid()
         with self._counter_lock:
             failures = self.dropped_capture
-        status = "disabled" if not self.settings.enabled else "degraded" if failures else "ok"
+        cb = self.circuit_breaker_state()
+        status = (
+            "disabled"
+            if not self.settings.enabled
+            else "degraded"
+            if failures or cb["open"]
+            else "ok"
+        )
         return {
             "status": status,
             "scope": "process",
             "pid": self._counter_pid,
             "enabled": self.settings.enabled,
             "capture_failures": failures,
+            "circuit_breaker": cb,
         }
 
     # lifecycle -------------------------------------------------------------
     def should_record(self, path: str) -> bool:
-        """``False`` when Redline is disabled or ``path`` is in ``ignore_paths``."""
+        """``False`` when Redline is disabled, circuit-broken, or ``path`` is ignored."""
+        if self._cb_open_until and time.monotonic() < self._cb_open_until:
+            return False
         return not self.sampler.ignored(path)
 
     def start_trace(
@@ -702,6 +758,12 @@ class Recorder:
                     except Exception:
                         _capture_failure("Redline failed to enqueue failure metadata")
             return trace
+        overhead_ms = (time.perf_counter() - started) * 1000.0 + builder._overhead_ms
+        budget = self.settings.overhead_budget_ms
+        if budget > 0 and overhead_ms > budget:
+            self._note_cb_failure("overhead_budget")
+        else:
+            self._note_cb_success()
         self._note_recording(trace, (time.perf_counter() - started) * 1000.0, dropped=dropped)
         return trace
 
@@ -791,9 +853,12 @@ class Recorder:
             if builder.view:
                 title += f" \u2014 {builder.view}"
             try:
-                profile = builder.profiler.stop(
-                    title, extra_markers=self.settings.profile_ignore_frames
-                )
+                if self.settings.profile_ignore_frames:
+                    profile = builder.profiler.stop(
+                        title, extra_markers=self.settings.profile_ignore_frames
+                    )
+                else:
+                    profile = builder.profiler.stop(title)
             except Exception as exc:  # pragma: no cover - defensive
                 builder.tags["profile_error"] = type(exc).__name__
         if builder.memory_tracker is not None:

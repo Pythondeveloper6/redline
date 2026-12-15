@@ -82,9 +82,16 @@ separately. See [installation and optional integrations](docs/getting-started.md
 
 ## Connect your app
 
-These examples are for local development. Make a request to your application, then open
-the Redline mount. An explicit `access="local"` permits loopback access only; it is not
-a configuration for a public reverse proxy.
+To try Redline locally **without editing any application code**, wrap your dev server:
+
+```bash
+redline run -- uvicorn myapp.main:app --reload
+# Or: redline run -- flask --app myapp run
+```
+
+Or connect explicitly (recommended for repeatable team setups). Make a request to your
+application, then open the Redline mount. An explicit `access="local"` permits loopback
+access only; it is not a configuration for a public reverse proxy.
 
 ### Django
 
@@ -217,7 +224,9 @@ Detailed APIs, support boundaries and UI paths are in [Real-world workflows](doc
 
 | Capability | Evidence and boundaries |
 |---|---|
-| Safer setup | `redline init` writes a starter `redline.toml` and ignores the store; `install_if_dev(...)` in every adapter refuses to attach when the environment looks like production |
+| Safer setup | `redline init` writes a starter `redline.toml` and ignores the store (`--mcp` also registers `.mcp.json`); `redline run -- <cmd>` auto-attaches in local dev with zero code changes; `install_if_dev(...)` in every adapter refuses to attach when the environment looks like production |
+| Runtime safeguards | Self-protecting circuit breaker (`overhead_budget_ms`, `circuit_breaker_threshold`, `circuit_breaker_cooldown_s`) pauses recording automatically on repeated overhead/capture breaches; `max_disk_mb` caps SQLite store growth on disk; `redline_overhead_ms` reports Redline's own per-request cost |
+| Profiling & DB | Differential flamegraphs (`diff_profiles`, `GET api/profiles/diff`, MCP `diff_profiles`) with `profile_ignore_frames` / `profile_min_ms`; opt-in `tracemalloc` memory tracking (`capture_memory`, `high_memory_allocation`); PostgreSQL `HypoPG` what-if index verification; `redline watch` live terminal stream; Django 6 `django.tasks` instrumentation, template editor links, and HTMX/Turbo live badge updates |
 | CI gates | A composite GitHub Action runs `redline check` and keeps one sticky PR comment; `redline check ratchet` and pytest `--redline-ratchet` store per-endpoint query/latency baselines that only tighten |
 | Shared store | `storage_url = "postgresql://..."` stores recordings for several workers or hosts in one PostgreSQL database; `redline doctor` flags a single SQLite file shared by workers or on a network filesystem |
 | Runtime engines | `engines="auto"` captures SQLAlchemy engines created per user or per request; stored procedures (`EXEC`, `CALL`) are their own query kind, and session housekeeping (`sp_set_session_context`, `SET ...`) is ignored by default (`ignore_sql`) |
@@ -240,8 +249,10 @@ Stability promises for these and older APIs are in [API stability](docs/api-stab
 ## Built for AI agents
 
 ```bash
+redline init --mcp                               # write redline.toml, .gitignore and .mcp.json
 redline agent-skill --write ~/.claude/skills     # teach a coding agent to find, fix and verify
-redline mcp --store .redline/redline.db          # tools over MCP, read-only by default (add to .mcp.json)
+redline mcp --store .redline/redline.db          # tools over MCP, read-only by default (or --store-url postgresql://...)
+redline watch --only-issues                      # stream slow requests and N+1s live in the terminal
 redline fix-prompt ISSUE_ID --store .redline/redline.db > brief.md
 redline check compare check.toml --json report.json
 redline check verify report.json --kind n_plus_one   # exit 0 only when the finding is gone

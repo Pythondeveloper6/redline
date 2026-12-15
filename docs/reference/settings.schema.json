@@ -115,6 +115,14 @@
     "checks_from_ui": {
       "default": "auto"
     },
+    "circuit_breaker_cooldown_s": {
+      "type": "number",
+      "default": 60.0
+    },
+    "circuit_breaker_threshold": {
+      "type": "integer",
+      "default": 5
+    },
     "cookie_secure": {
       "default": "auto"
     },
@@ -259,6 +267,10 @@
       "type": "integer",
       "default": 20000
     },
+    "max_disk_mb": {
+      "type": "integer",
+      "default": 0
+    },
     "max_login_attempts": {
       "type": "integer",
       "default": 10
@@ -305,6 +317,10 @@
     "orm_instances_threshold": {
       "type": "integer",
       "default": 500
+    },
+    "overhead_budget_ms": {
+      "type": "number",
+      "default": 0.0
     },
     "pool_wait_ms": {
       "type": "number",

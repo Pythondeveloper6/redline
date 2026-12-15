@@ -1220,6 +1220,13 @@
         },
         {
           "name": [
+            "--mcp"
+          ],
+          "required": false,
+          "help": "also write or update .mcp.json so Claude Code / Cursor can query redline over MCP"
+        },
+        {
+          "name": [
             "--force"
           ],
           "required": false,
@@ -1733,6 +1740,33 @@
           ],
           "required": false,
           "help": "also offer delete_load_run (removes a finished run from the store)"
+        }
+      ]
+    },
+    {
+      "command": "redline run",
+      "help": "launch an app in local dev mode with redline auto-attached (no code changes)",
+      "arguments": [
+        {
+          "name": [
+            "--store"
+          ],
+          "required": false,
+          "help": "path to the redline SQLite store (sets REDLINE_STORAGE_PATH)"
+        },
+        {
+          "name": [
+            "--preset"
+          ],
+          "required": false,
+          "help": "redline preset to apply in the child process (default: dev)"
+        },
+        {
+          "name": [
+            "cmd"
+          ],
+          "required": false,
+          "help": "command to run (prefix with --, e.g. redline run -- uvicorn app:app)"
         }
       ]
     },

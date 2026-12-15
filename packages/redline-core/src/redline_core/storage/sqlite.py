@@ -332,17 +332,20 @@ class SQLStore(CheckStoreMixin):
         prune_every: int,
         batch_size: int,
         history_retention_s: float | None,
+        max_disk_bytes: int | None = None,
     ) -> None:
         for name, value in (
             ("max_rows", max_rows),
             ("max_age_s", max_age_s),
             ("history_retention_s", history_retention_s),
+            ("max_disk_bytes", max_disk_bytes),
         ):
             if value is not None and value < 0:
                 raise ValueError(f"{name} must not be negative (use 0 or None to disable it).")
         #: Retention rules; ``0``/``None`` disables a rule.
         self.max_rows = max_rows or None
         self.max_age_s = max_age_s or None
+        self.max_disk_bytes = max_disk_bytes or None
         #: How long rollups, releases, the issue index and runs are kept (``None``: forever).
         self.history_retention_s = history_retention_s or None
         self.prune_every = max(1, prune_every)
@@ -350,6 +353,7 @@ class SQLStore(CheckStoreMixin):
         self.background = background
         self.queue_size = max(1, queue_size)
         self.dropped = 0
+        self.disk_quota_drops = 0
         self.written = 0
         self._since_prune = 0
         self._closed = False
@@ -678,10 +682,34 @@ class SQLStore(CheckStoreMixin):
             out.append(t)
         return out
 
+    def disk_usage_bytes(self) -> int:
+        """Total bytes on disk for a file-backed store (DB + WAL + SHM); 0 for non-file stores."""
+        path = getattr(self, "path", "")
+        if (
+            not path
+            or path == ":memory:"
+            or path.startswith(("file:", "postgresql://", "postgres://"))
+        ):
+            return 0
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                total += os.path.getsize(path + suffix)
+            except OSError:
+                pass
+        return total
+
     def _write(self, traces: list[Trace]) -> None:
         traces = self._check_check_tags(self._check_run_tags(traces))
         if not traces:
             return
+        if self.max_disk_bytes and self.disk_usage_bytes() >= self.max_disk_bytes:
+            self.prune()
+            if self.disk_usage_bytes() >= self.max_disk_bytes:
+                with self._health_lock:
+                    self.dropped += len(traces)
+                    self.disk_quota_drops += len(traces)
+                return
         rows: builtins.list[tuple[Any, ...]] = []
         tags: builtins.list[tuple[str, str, str]] = []
         issues: builtins.list[tuple[Any, ...]] = []
@@ -2077,6 +2105,7 @@ class SQLiteStore(SQLStore):
         prune_every: int = 200,
         batch_size: int = 50,
         history_retention_s: float | None = 90 * 86_400.0,
+        max_disk_mb: int | None = None,
     ) -> None:
         path = os.fspath(path)
         self._init_common(
@@ -2087,6 +2116,7 @@ class SQLiteStore(SQLStore):
             prune_every=prune_every,
             batch_size=batch_size,
             history_retention_s=history_retention_s,
+            max_disk_bytes=(int(max_disk_mb) * 1_048_576) if max_disk_mb else None,
         )
         self.path = path
         if path != ":memory:" and not path.startswith("file:"):
@@ -2149,6 +2179,7 @@ class SQLiteStore(SQLStore):
             queue_size=settings.writer_queue_size,
             max_rows=settings.max_rows,
             max_age_s=settings.max_age_s,
+            max_disk_mb=getattr(settings, "max_disk_mb", 0) or None,
             **kwargs,
         )
 

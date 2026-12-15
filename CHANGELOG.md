@@ -44,6 +44,17 @@ version is below `1.0` the public API may change between minor versions.
   `diff_profiles`; `Settings.profile_min_ms` filters low-signal frames in `diff_profiles`.
 - **Per-request self-overhead visibility**: kept traces record `redline_overhead_ms` in
   `trace.tags` so operators can inspect Redline's own per-request processing time.
+- **Self-protecting circuit breaker**: `Settings.overhead_budget_ms`,
+  `circuit_breaker_threshold` and `circuit_breaker_cooldown_s` automatically pause
+  recording for a cooldown window on repeated overhead breaches or capture failures,
+  surfaced via `Recorder.circuit_breaker_state()` and `operational_health()`.
+- **SQLite disk quota (`Settings.max_disk_mb`)**: caps total DB + WAL + SHM disk usage,
+  pruning first and dropping new writes (`disk_quota_drops`) rather than filling the disk.
+- **Zero-code local launcher (`redline run -- <cmd>`)**: auto-attaches Redline to
+  FastAPI, Flask, Litestar and SQLAlchemy engines in local dev mode via a temporary
+  `sitecustomize.py`, refusing to attach in production environments.
+- **One-command MCP onboarding (`redline init --mcp`)**: writes or merges a `.mcp.json`
+  entry for Claude Code / Cursor alongside `redline.toml` and `.gitignore`.
 
 ### Fixed
 

@@ -288,6 +288,14 @@ class Settings:
     #: 0 disables the detector) *and* at least ``unattributed_time_ms`` is covered by no span.
     unattributed_time_ratio: float = 0.5
     unattributed_time_ms: float = 100.0
+    #: Hard SQLite store disk quota in megabytes (DB + WAL + SHM); 0 disables the cap.
+    max_disk_mb: int = 0
+    #: Self-protecting circuit breaker: pause recording for ``circuit_breaker_cooldown_s``
+    #: when per-request recording overhead exceeds ``overhead_budget_ms`` (0 disables the
+    #: overhead check) or capture failures happen ``circuit_breaker_threshold`` times in a row.
+    overhead_budget_ms: float = 0.0
+    circuit_breaker_threshold: int = 5
+    circuit_breaker_cooldown_s: float = 60.0
     #: Opt-in per-request Python memory allocation tracking via stdlib ``tracemalloc``
     #: (off by default; zero overhead when disabled).
     capture_memory: bool = False
@@ -643,6 +651,8 @@ def _validate(s: Settings) -> None:
         "large_response_bytes",
         "large_cache_bytes",
         "high_memory_bytes",
+        "max_disk_mb",
+        "circuit_breaker_threshold",
         "max_body_bytes",
         "n_plus_one_threshold",
         "duplicate_threshold",
@@ -693,6 +703,8 @@ def _validate(s: Settings) -> None:
         "run_sample_rate",
         "profile_sample_rate",
         "profile_min_ms",
+        "overhead_budget_ms",
+        "circuit_breaker_cooldown_s",
         "always_keep_slower_than_ms",
         "round_trip_ms",
         "pool_wait_ms",
@@ -729,7 +741,6 @@ def _validate(s: Settings) -> None:
     for name in (
         "sample_rate",
         "profile_sample_rate",
-        "profile_min_ms",
         "unattributed_time_ratio",
         "run_sample_rate",
     ):
