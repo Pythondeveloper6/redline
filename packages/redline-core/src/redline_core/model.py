@@ -98,6 +98,7 @@ IssueKind = Literal[
     "json_decode_hotspot",
     "slow_cache_decode",
     "unattributed_time",
+    "high_memory_allocation",
 ]
 Severity = Literal["info", "warning", "critical"]
 Framework = Literal["django", "fastapi", "flask", "litestar", "other"]
@@ -159,6 +160,7 @@ ISSUE_KINDS: tuple[str, ...] = (
     "json_decode_hotspot",
     "slow_cache_decode",
     "unattributed_time",
+    "high_memory_allocation",
 )
 SEVERITIES: tuple[str, ...] = ("info", "warning", "critical")
 FRAMEWORKS: tuple[str, ...] = ("django", "fastapi", "flask", "litestar", "other")

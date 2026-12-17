@@ -19,6 +19,7 @@ from .tools import call_tool, visible_tools
 __all__ = ["serve"]
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 MAX_LINE = 1_048_576
 
 
@@ -37,11 +38,13 @@ def _handle(
     if method == "initialize":
         from .. import __version__
 
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": id_,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "redline", "version": __version__},
             },
@@ -63,11 +66,23 @@ def _handle(
             "jsonrpc": "2.0",
             "id": id_,
             "result": {
-                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                "content": [
+                    {"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}
+                ],
                 "isError": "error" in result,
             },
         }
     return _error(id_, -32601, f"Method not found: {str(method)[:60]}")
+
+
+def _open_store(store_path: str) -> Any:
+    from ..storage.postgres import PostgresStore, is_postgres_url
+
+    if is_postgres_url(store_path):
+        return PostgresStore(store_path, background=False)
+    from ..storage.multiple import TraceReader
+
+    return TraceReader(store_path)
 
 
 def serve(
@@ -78,10 +93,11 @@ def serve(
     audit_path: str | None = None,
     options: ServerOptions | None = None,
 ) -> None:
-    """Serve until ``stdin`` closes. ``store_path`` must be an existing redline store."""
-    from ..storage.multiple import TraceReader
+    """Serve until ``stdin`` closes.
 
-    store = TraceReader(store_path)
+    ``store_path`` is an existing SQLite store or ``postgresql://`` URL.
+    """
+    store = _open_store(store_path)
     options = options or ServerOptions()
     if options.store_path is None:
         options = replace(options, store_path=store_path)
@@ -98,21 +114,34 @@ def serve(
             elif not line.strip():
                 continue
             else:
+                req_id: Any = None
                 try:
-                    reply = _handle(json.loads(line), store, audit, options)
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        req_id = parsed.get("id")
+                    reply = _handle(parsed, store, audit, options)
                 except json.JSONDecodeError:
                     reply = _error(None, -32700, "Parse error")
                 except RecursionError:
                     reply = _error(None, -32600, "Request too deeply nested")
+                except Exception as exc:
+                    reply = _error(req_id, -32603, f"Internal error: {str(exc)[:200]}")
             if reply is not None:
-                stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                stdout.write(json.dumps(reply, ensure_ascii=False, default=str) + "\n")
                 stdout.flush()
     finally:
         store.close()
 
 
 def configure(parser: Any) -> None:
-    parser.add_argument("--store", required=True, help="path to an existing redline store")
+    parser.add_argument(
+        "--store",
+        help="path to an existing redline SQLite store (or use --store-url / REDLINE_STORAGE_URL)",
+    )
+    parser.add_argument(
+        "--store-url",
+        help="postgresql:// URL of a shared redline store (defaults to REDLINE_STORAGE_URL)",
+    )
     parser.add_argument("--audit", metavar="FILE", help="append a JSONL record of each tool call")
     parser.add_argument(
         "--allow-load",
@@ -135,8 +164,16 @@ def command(args: Any, out: TextIO, err: TextIO) -> int:
     import os
     import sys
 
-    if not os.path.isfile(args.store):
-        err.write(f"redline mcp: store not found: {args.store}\n")
+    from ..storage.postgres import is_postgres_url
+
+    store_ref = (
+        getattr(args, "store_url", None) or args.store or os.environ.get("REDLINE_STORAGE_URL")
+    )
+    if not store_ref:
+        err.write("redline mcp: pass --store PATH or --store-url postgresql://...\n")
+        return 2
+    if not is_postgres_url(store_ref) and not os.path.isfile(store_ref):
+        err.write(f"redline mcp: store not found: {store_ref}\n")
         return 2
     target = args.load_target
     if args.allow_load or target:
@@ -152,10 +189,10 @@ def command(args: Any, out: TextIO, err: TextIO) -> int:
             err.write(f"redline mcp: {exc}\n")
             return 2
     options = ServerOptions(
-        store_path=args.store,
+        store_path=store_ref,
         allow_load=bool(args.allow_load),
         load_target=target if args.allow_load else None,
         allow_delete_runs=bool(args.allow_delete_runs),
     )
-    serve(args.store, sys.stdin, out, audit_path=args.audit, options=options)
+    serve(store_ref, sys.stdin, out, audit_path=args.audit, options=options)
     return 0

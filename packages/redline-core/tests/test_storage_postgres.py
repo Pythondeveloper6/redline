@@ -368,3 +368,26 @@ def test_store_from_settings_selects_postgres(schema):
         assert isinstance(s, PostgresStore)
     finally:
         s.close()
+
+
+def test_reap_dead_runs_respects_created_at_and_recent_steps(store):
+    now = time.time()
+    # Recent run with synthetic/relative step timestamps must stay running.
+    fresh = Run(id="fresh-rel", name="fresh", created_at=now)
+    fresh.steps = [RunStep(step=0, target_rps=5.0, started_at=1.0, ended_at=31.0)]
+    store.save_run(fresh)
+
+    # Old run with recent step activity must also stay running.
+    active_long = Run(id="long-active", name="soak", created_at=now - 7200)
+    active_long.steps = [RunStep(step=0, target_rps=5.0, started_at=now - 120, ended_at=now - 30)]
+    store.save_run(active_long)
+
+    # Truly stale run (both created_at and last step older than 1h) is reaped as failed.
+    stale = Run(id="stale-run", name="crashed", created_at=now - 7200)
+    stale.steps = [RunStep(step=0, target_rps=5.0, started_at=now - 7100, ended_at=now - 7000)]
+    store.save_run(stale)
+
+    assert store.get_run("fresh-rel").status == "running"
+    assert store.get_run("long-active").status == "running"
+    reaped = store.get_run("stale-run")
+    assert reaped.status == "failed" and reaped.finished_at is not None

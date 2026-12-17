@@ -87,7 +87,35 @@
   pill.onpointerup = function () { if (!d) return; var m = moved; d = 0; if (!m) col ? collapse(0) : open(); };
   pill.onpointercancel = function () { d = 0; };
 
+  // Update live on hypermedia partial swaps (htmx v2/v4, Turbo) from Server-Timing.
+  function fromTiming(header, status) {
+    if (!header) return;
+    var m = /redline;desc="([^"]+)"/.exec(header);
+    if (!m || !m[1] || m[1] === id) return;
+    id = m[1];
+    var dur = /total;dur=([0-9.]+)/.exec(header);
+    var db = /db;[^,]*desc="(\d+)\s+quer/.exec(header);
+    sum = {
+      duration_ms: dur ? parseFloat(dur[1]) : null,
+      query_count: db ? parseInt(db[1], 10) : 0,
+      status: status || 200
+    };
+    n = 0; kinds = []; started = 0; tip.textContent = '';
+    render();
+  }
+  document.addEventListener('htmx:afterOnLoad', function (e) {
+    var xhr = e && e.detail && e.detail.xhr;
+    if (xhr && xhr.getResponseHeader) fromTiming(xhr.getResponseHeader('Server-Timing'), xhr.status);
+  });
+  document.addEventListener('turbo:before-fetch-response', function (e) {
+    var r = e && e.detail && e.detail.fetchResponse && e.detail.fetchResponse.response;
+    if (r && r.headers) fromTiming(r.headers.get('Server-Timing'), r.status);
+  });
+
   render();
-  function add() { (document.body || document.documentElement).appendChild(host); }
+  function add() {
+    var attach = function () { (document.body || document.documentElement).appendChild(host); };
+    window.requestAnimationFrame ? window.requestAnimationFrame(attach) : attach();
+  }
   document.body ? add() : document.addEventListener('DOMContentLoaded', add);
 })();

@@ -20,7 +20,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any, TextIO
 
-from . import diagnose, digest, instrumentation_report, operations, project_init
+from . import diagnose, digest, instrumentation_report, operations, project_init, runner, watch
 from .agent import fixprompt as agent_fixprompt
 from .agent import mcp as agent_mcp
 from .agent import skill as agent_skill
@@ -2693,6 +2693,18 @@ COMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None], Handle
         "detect the framework and write a starter redline.toml (never overwrites without --force)",
         project_init.configure,
         project_init.command,
+        {},
+    ),
+    "run": (
+        "launch an app in local dev mode with redline auto-attached (no code changes)",
+        runner.configure,
+        runner.command,
+        {},
+    ),
+    "watch": (
+        "stream newly recorded requests, slow endpoints and issues live in the terminal",
+        watch.configure,
+        watch.command,
         {},
     ),
     "digest": (

@@ -236,6 +236,11 @@ class Settings:
     # profiling
     profile: ProfileMode = "opt_in"
     profile_sample_rate: float = 0.0
+    #: Extra path fragments collapsed into ``[framework]`` alongside built-in framework
+    #: markers when building flamegraphs, and ignored in ``diff_profiles``.
+    profile_ignore_frames: tuple[str, ...] = ()
+    #: Minimum frame self-time (ms) to keep in ``diff_profiles`` output (0 keeps all).
+    profile_min_ms: float = 0.0
 
     # explain
     explain_analyze: bool = False
@@ -283,6 +288,20 @@ class Settings:
     #: 0 disables the detector) *and* at least ``unattributed_time_ms`` is covered by no span.
     unattributed_time_ratio: float = 0.5
     unattributed_time_ms: float = 100.0
+    #: Hard SQLite store disk quota in megabytes (DB + WAL + SHM); 0 disables the cap.
+    max_disk_mb: int = 0
+    #: Self-protecting circuit breaker: pause recording for ``circuit_breaker_cooldown_s``
+    #: when per-request recording overhead exceeds ``overhead_budget_ms`` (0 disables the
+    #: overhead check) or capture failures happen ``circuit_breaker_threshold`` times in a row.
+    overhead_budget_ms: float = 0.0
+    circuit_breaker_threshold: int = 5
+    circuit_breaker_cooldown_s: float = 60.0
+    #: Opt-in per-request Python memory allocation tracking via stdlib ``tracemalloc``
+    #: (off by default; zero overhead when disabled).
+    capture_memory: bool = False
+    #: ``high_memory_allocation``: flag a request whose traced allocation exceeds this byte
+    #: budget (default 10 MB; 0 disables the detector).
+    high_memory_bytes: int = 10_000_000
     #: LLM-call detectors (0 disables each): identical prompt repeated N times in a request,
     #: N back-to-back calls, N calls in one request, and an Anthropic prompt of N characters
     #: sent without prompt caching.
@@ -502,6 +521,7 @@ class Settings:
 _SEQ_FIELDS = {
     "extra_stores",
     "redact_profiles",
+    "profile_ignore_frames",
     "redact_tables",
     "capture_loggers",
     "ignore_loggers",
@@ -597,6 +617,7 @@ def _validate(s: Settings) -> None:
         "detect_blocking",
         "capture_logs",
         "capture_locals",
+        "capture_memory",
         "capture_error_details",
         "load_from_ui",
         "accept_remote_runs",
@@ -629,6 +650,9 @@ def _validate(s: Settings) -> None:
         "llm_prompt_cache_chars",
         "large_response_bytes",
         "large_cache_bytes",
+        "high_memory_bytes",
+        "max_disk_mb",
+        "circuit_breaker_threshold",
         "max_body_bytes",
         "n_plus_one_threshold",
         "duplicate_threshold",
@@ -678,6 +702,9 @@ def _validate(s: Settings) -> None:
         "sample_rate",
         "run_sample_rate",
         "profile_sample_rate",
+        "profile_min_ms",
+        "overhead_budget_ms",
+        "circuit_breaker_cooldown_s",
         "always_keep_slower_than_ms",
         "round_trip_ms",
         "pool_wait_ms",

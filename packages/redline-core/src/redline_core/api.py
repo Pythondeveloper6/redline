@@ -48,6 +48,7 @@ from .finding_explain import explain_issue
 from .impact import rank_by_impact
 from .index_advisor import advise
 from .model import ISSUE_KINDS, Trace
+from .profiler import diff_profiles as _diff_profiles
 from .profiler import is_available as profiler_available
 from .storage.base import FilterError, Filters, Store, parse_period, parse_window, percentile
 from .storage.derive import fingerprint_key
@@ -261,6 +262,7 @@ class RedlineAPI:
             return self.metrics() if method == "GET" else _not_allowed()
         get_routes: dict[str, Callable[[Mapping[str, Any]], Response]] = {
             "api/compare": self.compare,
+            "api/profiles/diff": self.profile_diff,
             "api/sql": self.sql,
             "api/indexes": self.indexes,
             "api/cache": self.cache,
@@ -813,6 +815,22 @@ class RedlineAPI:
         def brief(i: Any) -> dict[str, Any]:
             return {"id": i.id, "kind": i.kind, "severity": i.severity, "title": i.title}
 
+        profile_diff = None
+        if (
+            summaries[0]["has_profile"]
+            and summaries[1]["has_profile"]
+            and self.settings.feature("profile")
+        ):
+            prof_a = self.store.get_profile(a.id)
+            prof_b = self.store.get_profile(b.id)
+            if prof_a is not None and prof_b is not None:
+                profile_diff = _diff_profiles(
+                    prof_a,
+                    prof_b,
+                    ignore_frames=self.settings.profile_ignore_frames,
+                    min_ms=self.settings.profile_min_ms,
+                )
+
         return 200, {
             "a": summaries[0],
             "b": summaries[1],
@@ -828,6 +846,41 @@ class RedlineAPI:
                 "only_b": [brief(i) for k, i in ib.items() if k not in ia],
                 "both": [brief(i) for k, i in ib.items() if k in ia],
             },
+            "profile_diff": profile_diff,
+        }
+
+    def profile_diff(self, params: Mapping[str, Any]) -> Response:
+        if not self.settings.feature("profile"):
+            return error(404, "feature_disabled", "Profiling is disabled.")
+        a_id, b_id = (
+            _str_param(params, "a") or _str_param(params, "before"),
+            _str_param(params, "b") or _str_param(params, "after"),
+        )
+        if not a_id or not b_id:
+            return error(400, "invalid_filter", "Both a and b (trace ids) are required.")
+        prof_a = self.store.get_profile(a_id)
+        if prof_a is None:
+            return error(404, "profile_not_found", f"No profile for trace {a_id!r}.")
+        prof_b = self.store.get_profile(b_id)
+        if prof_b is None:
+            return error(404, "profile_not_found", f"No profile for trace {b_id!r}.")
+        raw_limit = _str_param(params, "limit")
+        limit = 30
+        if raw_limit:
+            try:
+                limit = max(1, min(200, int(raw_limit)))
+            except ValueError:
+                return error(400, "invalid_filter", "limit must be a positive integer.")
+        return 200, {
+            "a": a_id,
+            "b": b_id,
+            **_diff_profiles(
+                prof_a,
+                prof_b,
+                limit=limit,
+                ignore_frames=self.settings.profile_ignore_frames,
+                min_ms=self.settings.profile_min_ms,
+            ),
         }
 
     def sql(self, params: Mapping[str, Any]) -> Response:

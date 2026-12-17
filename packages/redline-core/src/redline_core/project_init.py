@@ -8,14 +8,22 @@ directory to ``.gitignore``. Existing files are never overwritten without ``--fo
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from .conf import Settings
 
-__all__ = ["FRAMEWORKS", "command", "configure", "detect_framework", "render_config"]
+__all__ = [
+    "FRAMEWORKS",
+    "command",
+    "configure",
+    "detect_framework",
+    "render_config",
+    "render_mcp_config",
+]
 
 #: Distribution name -> framework, in detection priority order.
 FRAMEWORKS: dict[str, tuple[str, str]] = {
@@ -140,6 +148,18 @@ def _ignored(text: str, entry: str) -> bool:
     )
 
 
+def render_mcp_config(storage_path: str, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build or merge a ``.mcp.json`` dict registering the read-only ``redline`` MCP server."""
+    doc: dict[str, Any] = dict(existing or {})
+    servers = dict(doc.get("mcpServers") or {}) if isinstance(doc.get("mcpServers"), dict) else {}
+    servers["redline"] = {
+        "command": "redline",
+        "args": ["mcp", "--store", storage_path],
+    }
+    doc["mcpServers"] = servers
+    return doc
+
+
 def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dir", default=".", metavar="DIR", help="project directory (default .)")
     parser.add_argument(
@@ -151,6 +171,11 @@ def configure(parser: argparse.ArgumentParser) -> None:
         "--pyproject",
         action="store_true",
         help="append a [tool.redline] table to pyproject.toml instead of writing redline.toml",
+    )
+    parser.add_argument(
+        "--mcp",
+        action="store_true",
+        help="also write or update .mcp.json so Claude Code / Cursor can query redline over MCP",
     )
     parser.add_argument("--force", action="store_true", help="overwrite an existing redline.toml")
     parser.add_argument("--dry-run", action="store_true", help="print what would be written")
@@ -194,6 +219,24 @@ def command(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         writes.append((gitignore, "a", f"{prefix}# Redline recordings\n{entry}\n"))
     else:
         out.write(f".gitignore already ignores {entry}\n")
+
+    if getattr(args, "mcp", False):
+        mcp_path = root / ".mcp.json"
+        existing_mcp: dict[str, Any] = {}
+        if mcp_path.is_file():
+            try:
+                parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    existing_mcp = parsed
+            except (OSError, ValueError):
+                err.write(f"redline init: {mcp_path} is not valid JSON; left unchanged\n")
+                return 2
+        existing_servers = existing_mcp.get("mcpServers")
+        if isinstance(existing_servers, dict) and "redline" in existing_servers and not args.force:
+            out.write(".mcp.json already configures redline: left unchanged (use --force)\n")
+        else:
+            merged = render_mcp_config(storage, existing_mcp)
+            writes.append((mcp_path, "w", json.dumps(merged, indent=2) + "\n"))
 
     for path, mode, content in writes:
         verb = "append to" if mode == "a" else "write"

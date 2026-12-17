@@ -97,6 +97,10 @@
       "type": "boolean",
       "default": true
     },
+    "capture_memory": {
+      "type": "boolean",
+      "default": false
+    },
     "capture_request_body": {
       "type": "boolean",
       "default": true
@@ -110,6 +114,14 @@
     },
     "checks_from_ui": {
       "default": "auto"
+    },
+    "circuit_breaker_cooldown_s": {
+      "type": "number",
+      "default": 60.0
+    },
+    "circuit_breaker_threshold": {
+      "type": "integer",
+      "default": 5
     },
     "cookie_secure": {
       "default": "auto"
@@ -152,6 +164,10 @@
     },
     "features": {
       "default": {}
+    },
+    "high_memory_bytes": {
+      "type": "integer",
+      "default": 10000000
     },
     "history_retention_days": {
       "type": "integer",
@@ -251,6 +267,10 @@
       "type": "integer",
       "default": 20000
     },
+    "max_disk_mb": {
+      "type": "integer",
+      "default": 0
+    },
     "max_login_attempts": {
       "type": "integer",
       "default": 10
@@ -298,6 +318,10 @@
       "type": "integer",
       "default": 500
     },
+    "overhead_budget_ms": {
+      "type": "number",
+      "default": 0.0
+    },
     "pool_wait_ms": {
       "type": "number",
       "default": 50.0
@@ -308,6 +332,17 @@
     },
     "profile": {
       "default": "opt_in"
+    },
+    "profile_ignore_frames": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "profile_min_ms": {
+      "type": "number",
+      "default": 0.0
     },
     "profile_sample_rate": {
       "type": "number",

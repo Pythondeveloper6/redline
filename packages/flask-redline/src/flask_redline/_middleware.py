@@ -25,7 +25,6 @@ contextvar, so both halves write into the same trace.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
@@ -35,6 +34,7 @@ from werkzeug.wsgi import FileWrapper, get_path_info
 from redline_core import Recorder, ui
 from redline_core.diagnostics import capture_failure
 from redline_core.recorder import TraceBuilder
+from redline_core.redact import BodyCapture as _Capture
 from redline_core.sampling import profile_requested
 
 __all__ = ["ERROR_KEY", "PASSTHROUGH_KEY", "RedlineMiddleware"]
@@ -44,43 +44,6 @@ logger = logging.getLogger("redline")
 #: ``environ`` keys the Flask hooks use to talk to the middleware.
 ERROR_KEY = "redline.error"
 PASSTHROUGH_KEY = "redline.passthrough"
-
-_JSON_PAIR = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:\s*)("(?:[^"\\]|\\.)*"|[^,}\]\s]+)')
-
-
-class _Capture:
-    """A byte buffer that keeps at most ``limit + 1`` bytes (the +1 lets core flag truncation)."""
-
-    __slots__ = ("buf", "limit", "total")
-
-    def __init__(self, limit: int) -> None:
-        self.buf = bytearray()
-        self.limit = limit
-        self.total = 0
-
-    def add(self, chunk: bytes) -> None:
-        self.total += len(chunk)
-        room = self.limit + 1 - len(self.buf)
-        if room > 0 and chunk:
-            self.buf += chunk[:room]
-
-    def value(self, recorder: Recorder, content_type: str | None) -> bytes:
-        data = bytes(self.buf)
-        if len(data) > self.limit and content_type and "json" in content_type:
-            # A cut JSON document cannot be parsed by core's key-based masking; mask the
-            # visible "key": value pairs so a secret in the first bytes never leaks.
-            redactor = recorder.redactor
-            text = data.decode("utf-8", errors="ignore")
-            text = _JSON_PAIR.sub(
-                lambda m: (
-                    f'{m.group(1)}{m.group(2)}"[redacted]"'
-                    if redactor.is_secret_key(m.group(1)[1:-1])
-                    else m.group(0)
-                ),
-                text,
-            )
-            data = text.encode("utf-8")
-        return data
 
 
 class _TeeInput:

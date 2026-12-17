@@ -8,6 +8,68 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the
 version is below `1.0` the public API may change between minor versions.
 
+## 0.5.0b4 (2026-12-17)
+
+### Added
+
+- **Differential flamegraph comparison**: `redline_core.profiler.diff_profiles` (and
+  `GET api/profiles/diff`, automatic `profile_diff` in `GET api/compare`, and the
+  `diff_profiles` MCP tool) compares two Speedscope profiles to report per-function
+  self-time and total-time deltas (`added`, `removed`, `regressed`, `improved`).
+- **Live terminal watch mode (`redline watch`)**: streams newly recorded requests, slow
+  endpoints, errors and detected issues directly in the terminal, supporting both SQLite
+  and PostgreSQL stores (`--store-url`), filters (`--slow-ms`, `--only-issues`, `--route`),
+  NDJSON (`--json`) and single-shot tail (`--once`).
+- **Opt-in per-request memory tracking**: `Settings.capture_memory` (off by default) uses
+  reference-counted stdlib `tracemalloc` to record net and peak traced allocations plus the
+  top allocation callsite, with a new `high_memory_allocation` detector
+  (`Settings.high_memory_bytes`, default 10 MB).
+- **PostgreSQL `HypoPG` what-if index verification**: `redline_core.hypopg.verify_hypothetical_index`
+  tests suggested `CREATE INDEX` statements without disk writes or locks, reporting planner
+  index adoption and predicted cost reduction and always resetting hypothetical indexes.
+- **`redline mcp` upgrades**: supports PostgreSQL stores via `--store-url` /
+  `REDLINE_STORAGE_URL` and negotiates MCP protocol versions (`2024-11-05`, `2025-03-26`,
+  `2025-06-18`).
+- **Django 6.0+ `django.tasks` instrumentation**: `django-redline` connects to
+  `django.tasks.signals` (`task_enqueued`, `task_started`, `task_finished`) when present,
+  recording enqueue spans on the originating request and linking executed tasks in the
+  Jobs UI.
+- **Template open-in-editor links**: Django `template` spans capture the resolved template
+  origin path as a clickable callsite.
+- **Hypermedia live badge updates**: `badge.js` listens to `htmx:afterOnLoad` and
+  `turbo:before-fetch-response`, updating the floating badge live from `Server-Timing`, and
+  defers initial DOM attachment to `requestAnimationFrame`.
+- **Customizable profiler frame filtering**: `Settings.profile_ignore_frames` collapses
+  extra path patterns alongside built-in framework markers and excludes them from
+  `diff_profiles`; `Settings.profile_min_ms` filters low-signal frames in `diff_profiles`.
+- **Per-request self-overhead visibility**: kept traces record `redline_overhead_ms` in
+  `trace.tags` so operators can inspect Redline's own per-request processing time.
+- **Self-protecting circuit breaker**: `Settings.overhead_budget_ms`,
+  `circuit_breaker_threshold` and `circuit_breaker_cooldown_s` automatically pause
+  recording for a cooldown window on repeated overhead breaches or capture failures,
+  surfaced via `Recorder.circuit_breaker_state()` and `operational_health()`.
+- **SQLite disk quota (`Settings.max_disk_mb`)**: caps total DB + WAL + SHM disk usage,
+  pruning first and dropping new writes (`disk_quota_drops`) rather than filling the disk.
+- **Zero-code local launcher (`redline run -- <cmd>`)**: auto-attaches Redline to
+  FastAPI, Flask, Litestar and SQLAlchemy engines in local dev mode via a temporary
+  `sitecustomize.py`, refusing to attach in production environments.
+- **One-command MCP onboarding (`redline init --mcp`)**: writes or merges a `.mcp.json`
+  entry for Claude Code / Cursor alongside `redline.toml` and `.gitignore`.
+
+### Fixed
+
+- **Truncated JSON secret redaction**: shared `BodyCapture` in `redline_core.redact`
+  replaces duplicated adapter buffers in FastAPI, Flask and Litestar and masks unclosed
+  trailing secret strings containing whitespace at the `max_body_bytes` cut boundary.
+- **`PostgresStore` hardening**: `mask_url()` now redacts query-string secrets even when
+  the URL has no `/` path; `_open()` preserves `search_path` when `connect_kwargs` also
+  supplies `options`; `_reap_dead_runs()` marks stale `"running"` load runs as failed.
+- **`redline mcp` stability**: serializes non-JSON-native tool outputs with `default=str`
+  and catches unexpected handler errors as JSON-RPC `-32603` responses instead of exiting.
+- **`Redactor` hot-path cleanup**: avoids copying `bytearray`/`memoryview` in `json_safe`,
+  precompiles `redact_tables` regexes in `__init__`, and eliminates bound-method `lru_cache`
+  reference cycles.
+
 ## 0.5.0b3 (2026-12-04)
 
 ### Added

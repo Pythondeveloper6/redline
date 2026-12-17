@@ -182,6 +182,7 @@ class TraceBuilder:
 
     __slots__ = (
         "_lock",
+        "_overhead_ms",
         "_parent_token",
         "_token",
         "active",
@@ -201,6 +202,7 @@ class TraceBuilder:
         "logs",
         "logs_dropped",
         "max_spans",
+        "memory_tracker",
         "method",
         "nested_error",
         "on_finish",
@@ -304,10 +306,12 @@ class TraceBuilder:
         self.sent_ms: int | None = None
         self.t0 = _perf()
         self.profiler: Any = None
+        self.memory_tracker: Any = None
         #: Callbacks run at the start of :meth:`Recorder.finish_trace` (e.g. the event-loop
         #: monitor flushing a stall that is still in progress); ``None`` when there are none.
         self.on_finish: list[Callable[[TraceBuilder], None]] | None = None
         self._lock = threading.Lock()
+        self._overhead_ms = 0.0
         self._token: Token[TraceBuilder | None] | None = None
         self._parent_token: Token[str | None] | None = None
 
@@ -455,6 +459,9 @@ class Recorder:
         self.settings = settings or Settings()
         self.store = store
         self.dropped_capture = 0
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_trips = 0
         self._counter_pid = os.getpid()
         self._counter_lock = threading.Lock()
         _RECORDERS.add(self)
@@ -478,6 +485,9 @@ class Recorder:
     def _reset_counter_after_fork(self) -> None:
         self._counter_lock = threading.Lock()
         self.dropped_capture = 0
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_trips = 0
         self._counter_pid = os.getpid()
 
     def _check_counter_pid(self) -> None:
@@ -488,23 +498,73 @@ class Recorder:
         self._check_counter_pid()
         with self._counter_lock:
             self.dropped_capture += 1
+        self._note_cb_failure("capture_failure")
+
+    def _note_cb_success(self) -> None:
+        if self._cb_failures:
+            with self._counter_lock:
+                self._cb_failures = 0
+
+    def _note_cb_failure(self, reason: str) -> None:
+        threshold = self.settings.circuit_breaker_threshold
+        if threshold <= 0:
+            return
+        self._check_counter_pid()
+        tripped = False
+        cooldown = float(self.settings.circuit_breaker_cooldown_s)
+        with self._counter_lock:
+            self._cb_failures += 1
+            if self._cb_failures >= threshold:
+                self._cb_failures = 0
+                self._cb_trips += 1
+                self._cb_open_until = time.monotonic() + cooldown
+                tripped = True
+        if tripped:
+            logger.warning(
+                "Redline circuit breaker tripped (%s); pausing recording for %.1fs",
+                reason,
+                cooldown,
+            )
+
+    def circuit_breaker_state(self) -> dict[str, Any]:
+        """Current state of the self-protecting recording circuit breaker."""
+        self._check_counter_pid()
+        now = time.monotonic()
+        with self._counter_lock:
+            remaining = max(0.0, self._cb_open_until - now)
+            return {
+                "open": remaining > 0.0,
+                "trips": self._cb_trips,
+                "consecutive_failures": self._cb_failures,
+                "cooldown_remaining_s": round(remaining, 3),
+            }
 
     def operational_health(self) -> dict[str, Any]:
         self._check_counter_pid()
         with self._counter_lock:
             failures = self.dropped_capture
-        status = "disabled" if not self.settings.enabled else "degraded" if failures else "ok"
+        cb = self.circuit_breaker_state()
+        status = (
+            "disabled"
+            if not self.settings.enabled
+            else "degraded"
+            if failures or cb["open"]
+            else "ok"
+        )
         return {
             "status": status,
             "scope": "process",
             "pid": self._counter_pid,
             "enabled": self.settings.enabled,
             "capture_failures": failures,
+            "circuit_breaker": cb,
         }
 
     # lifecycle -------------------------------------------------------------
     def should_record(self, path: str) -> bool:
-        """``False`` when Redline is disabled or ``path`` is in ``ignore_paths``."""
+        """``False`` when Redline is disabled, circuit-broken, or ``path`` is ignored."""
+        if self._cb_open_until and time.monotonic() < self._cb_open_until:
+            return False
         return not self.sampler.ignored(path)
 
     def start_trace(
@@ -529,6 +589,7 @@ class Recorder:
         in :meth:`finish_trace`, never stored raw. For an ignored path the returned
         builder is inert (nothing is recorded or stored).
         """
+        t_start = _perf()
         active = self.should_record(path)
         builder = TraceBuilder(
             self,
@@ -571,11 +632,21 @@ class Recorder:
                 builder.profiler = prof
             except Exception as exc:  # missing extra, or another profiler running
                 builder.tags["profile_error"] = type(exc).__name__
+        if self.settings.capture_memory:
+            try:
+                from .memory import MemoryTracker
+
+                tracker = MemoryTracker()
+                tracker.start()
+                builder.memory_tracker = tracker
+            except Exception as exc:
+                builder.tags["memory_error"] = type(exc).__name__
         if builder.method != "TASK":
             from .run_metrics import request_started
 
             request_started()  # holds a server worker until finish_trace
             builder.counted = True
+        builder._overhead_ms += (_perf() - t_start) * 1000.0
         return builder
 
     def _run_is_known(self, run_id: str) -> bool:
@@ -655,6 +726,11 @@ class Recorder:
                     builder.profiler.stop("[capture-unavailable]")
                 except Exception:
                     pass
+            if builder.memory_tracker is not None:
+                try:
+                    builder.memory_tracker.abort()
+                except Exception:
+                    pass
             from .trace_safety import enforce_trace_limits, minimal_trace
 
             seed = Trace(builder.id, builder.framework, builder.method, "")
@@ -682,6 +758,12 @@ class Recorder:
                     except Exception:
                         _capture_failure("Redline failed to enqueue failure metadata")
             return trace
+        overhead_ms = (time.perf_counter() - started) * 1000.0 + builder._overhead_ms
+        budget = self.settings.overhead_budget_ms
+        if budget > 0 and overhead_ms > budget:
+            self._note_cb_failure("overhead_budget")
+        else:
+            self._note_cb_success()
         self._note_recording(trace, (time.perf_counter() - started) * 1000.0, dropped=dropped)
         return trace
 
@@ -736,6 +818,7 @@ class Recorder:
         unhandled exception, if any. ``path_params`` are the route's parameters: values of
         secret-looking ones are masked in the stored path (:meth:`Redactor.path`).
         """
+        t_finish = _perf()
         if request_object is not None:
             from .privacy import resolve_user
 
@@ -770,9 +853,25 @@ class Recorder:
             if builder.view:
                 title += f" \u2014 {builder.view}"
             try:
-                profile = builder.profiler.stop(title)
+                if self.settings.profile_ignore_frames:
+                    profile = builder.profiler.stop(
+                        title, extra_markers=self.settings.profile_ignore_frames
+                    )
+                else:
+                    profile = builder.profiler.stop(title)
             except Exception as exc:  # pragma: no cover - defensive
                 builder.tags["profile_error"] = type(exc).__name__
+        if builder.memory_tracker is not None:
+            try:
+                mem = builder.memory_tracker.stop()
+                if mem is not None:
+                    builder.tags["memory_delta_bytes"] = str(mem["delta_bytes"])
+                    builder.tags["memory_peak_bytes"] = str(mem["peak_bytes"])
+                    top = mem.get("top_alloc")
+                    if top is not None:
+                        builder.tags["memory_top_alloc"] = f"{top['file']}:{top['line']}"
+            except Exception as exc:  # pragma: no cover - defensive
+                builder.tags["memory_error"] = type(exc).__name__
         duration = (end - builder.t0) * 1000.0
         trace = Trace(
             id=builder.id,
@@ -897,6 +996,9 @@ class Recorder:
 
         trace.runtime = dict(target_runtime(trace.framework))
         trace.tags["sampled_by"] = reason
+        trace.tags["redline_overhead_ms"] = (
+            f"{builder._overhead_ms + (_perf() - t_finish) * 1000.0:.3f}"
+        )
         if (
             isinstance(error, BaseException)
             and self.settings.capture_locals
@@ -1464,14 +1566,20 @@ class SpanContext:
     creates a fresh instance per call, so decorated functions are safe everywhere.
     """
 
-    __slots__ = ("_builder", "_id", "_prev", "_start", "_token", "data", "kind", "name")
+    __slots__ = ("_builder", "_id", "_prev", "_start", "_token", "callsite", "data", "kind", "name")
 
     def __init__(
-        self, name: str | None, kind: SpanKind = "custom", data: dict[str, Any] | None = None
+        self,
+        name: str | None,
+        kind: SpanKind = "custom",
+        data: dict[str, Any] | None = None,
+        *,
+        callsite: Callsite | None = None,
     ):
         self.name = name
         self.kind = kind
         self.data = data or {}
+        self.callsite = callsite
         self._builder: TraceBuilder | None = None
 
     # context manager -------------------------------------------------------
@@ -1528,7 +1636,7 @@ class SpanContext:
                     name=name,
                     start_ms=round(max(0.0, (self._start - builder.t0) * 1000.0), 3),
                     duration_ms=round((end - self._start) * 1000.0, 3),
-                    callsite=None,
+                    callsite=self.callsite,
                     data=data,
                 )
             )
