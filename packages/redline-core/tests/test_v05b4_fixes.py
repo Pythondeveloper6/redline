@@ -178,3 +178,22 @@ def test_mcp_command_accepts_store_url_and_missing_store_errors(
     _Args.store_url = None
     assert mcp.command(_Args(), out, err) == 2
     assert "--store" in err.getvalue()
+
+
+def test_postgres_reap_dead_runs_uses_greatest_created_at_and_step_time() -> None:
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            executed.append((sql, params))
+
+    import threading
+
+    store = PostgresStore.__new__(PostgresStore)
+    store._lock = threading.RLock()
+    store._conn = _FakeConn()
+    store._reap_dead_runs(stale_after_s=120.0)
+
+    update_sql, update_params = next((s, p) for s, p in executed if s.startswith("UPDATE runs"))
+    assert "GREATEST(created_at" in update_sql
+    assert pytest.approx(120.0, abs=1.0) == update_params[0] - update_params[1]

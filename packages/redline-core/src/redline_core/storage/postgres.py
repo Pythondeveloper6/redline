@@ -496,9 +496,9 @@ class PostgresStore(SQLStore):
             try:
                 c.execute(
                     "UPDATE runs SET status = 'failed', finished_at = ? "
-                    "WHERE status = 'running' AND COALESCE("
+                    "WHERE status = 'running' AND GREATEST(created_at, COALESCE("
                     "(SELECT MAX(COALESCE(ended_at, started_at)) FROM run_steps "
-                    "WHERE run_steps.run_id = runs.id), created_at) < ?",
+                    "WHERE run_steps.run_id = runs.id), created_at)) < ?",
                     (now, cutoff),
                 )
                 c.execute("COMMIT")
